@@ -1,4 +1,5 @@
 use crate::config::snapshot::SNAPSHOT_SCHEMA_VERSION;
+use crate::providers::codex::models::{validate_context_overrides, CONTEXT_OVERRIDES};
 use crate::runtime::clock::unix_millis;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -23,6 +24,11 @@ pub(crate) fn compile_config_document(
     let root = config
         .as_object()
         .ok_or_else(|| "uni-api configuration must be a mapping".to_owned())?;
+    validate_context_overrides(
+        root.get("preferences")
+            .and_then(|p| p.get(CONTEXT_OVERRIDES)),
+        true,
+    )?;
     crate::routing::unknown_400::validate(
         root.get("preferences")
             .and_then(|p| p.get(crate::routing::unknown_400::KEY)),

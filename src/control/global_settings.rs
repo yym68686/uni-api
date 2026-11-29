@@ -1,6 +1,7 @@
 //! Global preference intent shares the encrypted console settings journal and
 //! atomic restore contract. The reserved scope is never a routable provider.
 use super::settings::{merge, ProviderSettings};
+use crate::providers::codex::models::{validate_context_overrides, CONTEXT_OVERRIDES};
 use serde_json::{json, Map, Value};
 
 pub(crate) const SCOPE: &str = "__uni_console_global_preferences__";
@@ -14,6 +15,7 @@ pub(crate) const KEYS: &[&str] = &[
     "api_key_quota_cooldown_period",
     "hedging",
     "unknown_upstream_400_retries",
+    CONTEXT_OVERRIDES,
     crate::routing::service_tier::SWITCH,
 ];
 
@@ -27,6 +29,8 @@ pub(crate) fn schema() -> Value {
             json!({"path":format!("/preferences/{k}"),"group":"重试保护","type":"integer","minimum":0,"maximum":retry_max,"note":note(k)})
         } else if *k == crate::routing::service_tier::SWITCH {
             json!({"path":format!("/preferences/{k}"),"group":"路由","type":"boolean"})
+        } else if *k == CONTEXT_OVERRIDES {
+            json!({"path":format!("/preferences/{k}"),"group":"Codex 默认上下文","type":"json","note":note(k)})
         } else {
             json!({"path":format!("/preferences/{k}"),"group":if *k=="hedging"{"并行请求"}else{"超时与冷却"},"type":if k.ends_with("cooldown_period"){"number"}else{"json"}})
         }
@@ -44,16 +48,22 @@ pub(crate) fn default_value(key: &str) -> Option<Value> {
             json!({"enabled":false,"max_inflight_attempts":1,"winner_policy":"first_valid_success"})
         }
         "unknown_upstream_400_retries" => json!(0),
+        CONTEXT_OVERRIDES => json!({}),
         crate::routing::service_tier::SWITCH => json!(true),
         _ => return None,
     })
 }
 pub(crate) fn validate(raw: &Value) -> Result<(), String> {
+    validate_preferences(raw, true)
+}
+
+fn validate_preferences(raw: &Value, complete: bool) -> Result<(), String> {
     let p = raw
         .get("preferences")
         .and_then(Value::as_object)
         .ok_or("Invalid global preferences")?;
     let numeric = |v: &Value| v.as_f64().is_some_and(|n| n >= 0.0 && n.is_finite());
+    validate_context_overrides(p.get(CONTEXT_OVERRIDES), complete)?;
     for (k, v) in p {
         if k == crate::routing::unknown_400::KEY {
             crate::routing::unknown_400::validate(Some(v))?;
@@ -152,11 +162,10 @@ pub(crate) fn validate_intent(settings: &ProviderSettings) -> Result<(), String>
             return Err("Unsupported global settings path".into());
         }
     }
-    validate(&merge(
-        &json!({"preferences":{}}),
-        &settings.set,
-        &settings.remove,
-    ))
+    validate_preferences(
+        &merge(&json!({"preferences":{}}), &settings.set, &settings.remove),
+        false,
+    )
 }
 pub(crate) fn overlay(
     base: &Map<String, Value>,
@@ -176,6 +185,7 @@ pub(crate) fn overlay(
 pub(crate) fn note(key: &str) -> &'static str {
     match key {
         "model_timeout" => "支持统一秒数或按模型设置；条件超时策略优先，具体请求值可在预览中核对。",
+        CONTEXT_OVERRIDES => "按公开模型 ID 调整 Codex 模型目录的默认窗口和压缩阈值。",
         "timeout_policy" => "全局规则先匹配，渠道规则再覆盖；未填写的超时项继续继承。",
         "unknown_upstream_400_retries" => "上游400的额外换渠道次数（默认0关闭），HTTP400与尚未提交实质输出的SSE语义400统一计数。此400预算独立于调用API key的AUTO_RETRY，但仍受总尝试次数限制；明确的加速档位拒绝按档位回退处理。定向请求及本地校验不重试；无其他可用渠道时结束。",
         "keepalive_interval" => "0 或大于当前模型超时的间隔不发送心跳。",
@@ -189,10 +199,14 @@ pub(crate) fn note(key: &str) -> &'static str {
 
 pub(crate) fn field_values(channel: &Value, global: &Map<String, Value>) -> Value {
     let mut out = Map::new();
-    for k in KEYS
-        .iter()
-        .filter(|k| !["hedging", crate::routing::unknown_400::KEY].contains(k))
-    {
+    for k in KEYS.iter().filter(|k| {
+        ![
+            "hedging",
+            crate::routing::unknown_400::KEY,
+            CONTEXT_OVERRIDES,
+        ]
+        .contains(k)
+    }) {
         let path = format!("/preferences/{k}");
         let configured = channel.pointer(&path);
         let inherited = global

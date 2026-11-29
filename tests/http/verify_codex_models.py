@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from verify_dispatch_timing import free_port
@@ -121,12 +122,12 @@ def verify(binary):
                    RUST_REQUEST_SPOOL_DISK_RESERVE_BPS="0", RUST_REQUEST_SPOOL_INODE_RESERVE_BPS="0",
                    NO_PROXY="127.0.0.1,localhost")
 
-        def call(path, key="business-fixture", body=None, headers=None):
+        def call(path, key="business-fixture", body=None, headers=None, method=None):
             connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
             request_headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
             request_headers.update(headers or {})
             try:
-                connection.request("GET" if body is None else "POST", path,
+                connection.request(method or ("GET" if body is None else "POST"), path,
                                    None if body is None else json.dumps(body), request_headers)
                 response = connection.getresponse()
                 raw = response.read()
@@ -246,6 +247,51 @@ def verify(binary):
                 assert status == 200 and excluded <= ids
                 assert "jev-latest" in ids and "blocked-model" in ids
 
+                scope = "__uni_console_global_preferences__"
+                context_preference = "/preferences/codex_model_context_overrides"
+                def context_settings():
+                    status, _, raw = call("/v1/channel-settings?provider=" + scope, "admin-fixture")
+                    assert status == 200, raw
+                    return json.loads(raw)
+
+                def change_context(changes, method="PATCH"):
+                    suffix = "/validate" if method == "POST" else ""
+                    return call("/v1/channel-settings" + suffix, "admin-fixture", {
+                        "revision": context_settings()["revision"], "operation_id": str(uuid.uuid4()),
+                        "changes": [{"provider": scope, **changes}],
+                    }, method=method)
+
+                view = context_settings()
+                assert view["codex_model_context_defaults"]["gemini-4-neon"]["context_window"] == 272000
+                assert "gpt-image-2.5" not in view["codex_model_context_defaults"]
+                assert call("/v1/channel-settings?provider=" + scope)[0] == 403
+                for setting in [{"context_window": 872001}, {"context_window": 200000, "auto_compact_token_limit": 180001},
+                                {"context_window": "200000"}, {"max_context_window": 200000}]:
+                    invalid = {"set": {context_preference: {"gemini-4-neon": setting}}}
+                    assert change_context(invalid, method="POST")[0] == 400, invalid
+
+                overrides = {"set": {context_preference: {
+                    "gemini-4-neon": {"context_window": 200000, "auto_compact_token_limit": 175000},
+                    "mixed-gemini": {"auto_compact_token_limit": 160000},
+                }}}
+                assert change_context(overrides, method="POST")[0] == 200
+                assert call("/v1/codex/models")[2] == baseline
+                status, _, raw = change_context(overrides)
+                assert status == 200, raw
+                for path in ["/v1/codex/models", "/v1/models?client_version=", "/v1/models?client_version=0.153.2"]:
+                    status, headers, raw = call(path, headers={"If-None-Match": baseline_etag})
+                    assert status == 200 and headers["etag"] != baseline_etag, (status, raw)
+                    expected_cards = [dict(card) for card in json.loads(baseline)["models"]]
+                    for card in expected_cards:
+                        card.update(overrides["set"][context_preference].get(card["slug"], {}))
+                    assert json.loads(raw) == {"models": expected_cards}
+                    assert call(path, headers={"If-None-Match": headers["etag"]})[0] == 304
+                assert slugs("restricted-fixture") == {"gpt-6-sol"}
+                assert call("/v1/models")[2] == ordinary
+                status, _, raw = change_context({"remove": [context_preference]})
+                assert status == 200, raw
+                assert call("/v1/codex/models", headers={"If-None-Match": baseline_etag})[0] == 304
+
                 def controls():
                     status, _, raw = call("/v1/channel-controls", "admin-fixture")
                     assert status == 200
@@ -297,7 +343,7 @@ def verify(binary):
                 print("PASS Codex catalog: per-key/nested grants, aliases, modality exclusions, "
                       "all client versions identical, 600k Astra, template metadata, ETag, "
                       "local disable/fallback/temporary scope, ordinary catalog unchanged, "
-                      "no discovery calls, Gemini 4 levels and exact fallback wire")
+                      "no discovery calls, Gemini 4 levels and exact fallback wire, context overrides and rollback")
             except Exception:
                 log.flush()
                 print((root / "gateway.log").read_text()[-6000:])

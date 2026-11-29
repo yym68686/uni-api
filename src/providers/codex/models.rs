@@ -3,10 +3,16 @@
 use crate::routing::service_tier::Tier;
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Response, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
+
+pub(crate) const CONTEXT_OVERRIDES: &str = "codex_model_context_overrides";
+const CONTEXT_FIELDS: [&str; 2] = ["context_window", "auto_compact_token_limit"];
+const GENERIC_CONTEXT_WINDOW: u64 = 272_000;
+const GENERIC_MAX_CONTEXT_WINDOW: u64 = 872_000;
+const DEFAULT_EFFECTIVE_CONTEXT_PERCENT: u64 = 95;
 
 fn templates() -> &'static [Value] {
     static MODELS: OnceLock<Vec<Value>> = OnceLock::new();
@@ -149,7 +155,10 @@ fn compact_codex_card(mut card: Value) -> Value {
     for (field, default) in [
         ("default_reasoning_summary", json!("auto")),
         ("web_search_tool_type", json!("text")),
-        ("effective_context_window_percent", json!(95)),
+        (
+            "effective_context_window_percent",
+            json!(DEFAULT_EFFECTIVE_CONTEXT_PERCENT),
+        ),
         ("input_modalities", json!(["text", "image"])),
     ] {
         if fields.get(field) == Some(&default) {
@@ -182,6 +191,131 @@ fn uses_codex_instructions(name: &str) -> bool {
     leaf.starts_with("gpt-") || leaf.starts_with("codex-")
 }
 
+fn fallback_template() -> &'static Value {
+    templates()
+        .iter()
+        .find(|model| model["slug"] == "gpt-5.6-sol")
+        .expect("generic Codex compatibility template")
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+struct ContextLimits {
+    context_window: Option<u64>,
+    max_context_window: Option<u64>,
+    auto_compact_token_limit: Option<u64>,
+    effective_context_window_percent: u64,
+}
+
+impl ContextLimits {
+    fn from_card(card: &Value) -> Self {
+        Self {
+            context_window: card["context_window"].as_u64(),
+            max_context_window: card["max_context_window"].as_u64(),
+            auto_compact_token_limit: card["auto_compact_token_limit"].as_u64(),
+            effective_context_window_percent: card["effective_context_window_percent"]
+                .as_u64()
+                .unwrap_or(DEFAULT_EFFECTIVE_CONTEXT_PERCENT),
+        }
+    }
+
+    fn for_slug(slug: &str) -> Self {
+        let template = templates()
+            .iter()
+            .find(|template| template["slug"].as_str() == Some(slug))
+            .or_else(|| uses_codex_instructions(slug).then(fallback_template));
+        match template {
+            Some(template) => Self::from_card(template),
+            None => Self {
+                context_window: Some(GENERIC_CONTEXT_WINDOW),
+                max_context_window: Some(GENERIC_MAX_CONTEXT_WINDOW),
+                auto_compact_token_limit: None,
+                effective_context_window_percent: DEFAULT_EFFECTIVE_CONTEXT_PERCENT,
+            },
+        }
+    }
+
+    fn validate_override(self, values: &Map<String, Value>) -> Result<(), String> {
+        let window = values.get("context_window").and_then(Value::as_u64);
+        if let Some(window) = window {
+            let ceiling = self.max_context_window.or(self.context_window);
+            if !ceiling.is_some_and(|ceiling| window <= ceiling) {
+                return Err(format!(
+                    "context_window exceeds the model card limit ({})",
+                    ceiling.unwrap_or(0)
+                ));
+            }
+        }
+        if let Some(compact) = values
+            .get("auto_compact_token_limit")
+            .and_then(Value::as_u64)
+        {
+            if let Some(window) = window.or(self.context_window).or(self.max_context_window) {
+                let ceiling =
+                    window.saturating_mul(self.effective_context_window_percent.min(90)) / 100;
+                if compact > ceiling {
+                    return Err(format!(
+                        "auto_compact_token_limit exceeds the allowed threshold ({ceiling})"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn context_defaults(models: impl IntoIterator<Item = String>) -> Value {
+    json!(models
+        .into_iter()
+        .map(|slug| {
+            let limits = ContextLimits::for_slug(&slug);
+            (slug, limits)
+        })
+        .collect::<BTreeMap<_, _>>())
+}
+
+pub(crate) fn validate_context_overrides(
+    value: Option<&Value>,
+    complete: bool,
+) -> Result<(), String> {
+    let Some(value) = value else {
+        return Ok(());
+    };
+    let error = |detail: &str| format!("Invalid global preference: {CONTEXT_OVERRIDES}: {detail}");
+    let overrides = value
+        .as_object()
+        .ok_or_else(|| error("expected a map by model slug"))?;
+    for (slug, values) in overrides {
+        if slug.is_empty()
+            || slug.len() > 200
+            || slug.trim() != slug
+            || slug.chars().any(char::is_control)
+        {
+            return Err(error("invalid model slug"));
+        }
+        let values = values
+            .as_object()
+            .filter(|values| !complete || !values.is_empty())
+            .ok_or_else(|| error(&format!("{slug}: expected at least one context setting")))?;
+        for (key, value) in values {
+            if !CONTEXT_FIELDS.contains(&key.as_str()) {
+                return Err(error(&format!("{slug}: unsupported context field")));
+            }
+            if !value
+                .as_u64()
+                .is_some_and(|n| (1..=i64::MAX as u64).contains(&n))
+            {
+                return Err(error(&format!("{slug}: {key} must be a positive integer")));
+            }
+        }
+        if complete {
+            ContextLimits::for_slug(slug)
+                .validate_override(values)
+                .map_err(|detail| error(&format!("{slug}: {detail}")))?;
+        }
+    }
+    Ok(())
+}
+
 fn generic_card(name: &str, priority: u64) -> Value {
     json!({
         "slug": name,
@@ -199,8 +333,8 @@ fn generic_card(name: &str, priority: u64) -> Value {
         )).trim_end(),
         // Retain the previous generic catalog's context/modality settings. They
         // are compatibility metadata, not inferred provider-specific limits.
-        "context_window": 272000,
-        "max_context_window": 872000,
+        "context_window": GENERIC_CONTEXT_WINDOW,
+        "max_context_window": GENERIC_MAX_CONTEXT_WINDOW,
         "apply_patch_tool_type": "freeform",
         "input_modalities": ["text", "image"],
         "supports_reasoning_summary_parameter": false,
@@ -213,6 +347,7 @@ fn generic_card(name: &str, priority: u64) -> Value {
 pub(crate) struct Capabilities {
     pub(crate) tiers: BTreeSet<Tier>,
     pub(crate) gemini_effort: Option<crate::providers::gemini_effort::Preset>,
+    pub(crate) context_override: Option<Value>,
 }
 
 fn catalog(models: &BTreeMap<String, Capabilities>) -> Value {
@@ -227,10 +362,7 @@ fn catalog(models: &BTreeMap<String, Capabilities>) -> Value {
             cards.push(template.clone());
         }
     }
-    let fallback = templates
-        .iter()
-        .find(|model| model["slug"] == "gpt-5.6-sol")
-        .expect("generic Codex compatibility template");
+    let fallback = fallback_template();
     let first_priority = templates
         .iter()
         .filter_map(|model| model["priority"].as_u64())
@@ -252,7 +384,25 @@ fn catalog(models: &BTreeMap<String, Capabilities>) -> Value {
         cards.push(card);
     }
     for card in &mut cards {
-        let capabilities = &models[card["slug"].as_str().expect("model card slug")];
+        let slug = card["slug"].as_str().expect("model card slug");
+        let capabilities = &models[slug];
+        // The active base and a retained overlay may have been authored against different revisions.
+        if let Some(values) = capabilities
+            .context_override
+            .as_ref()
+            .and_then(Value::as_object)
+        {
+            if ContextLimits::from_card(card)
+                .validate_override(values)
+                .is_ok()
+            {
+                for key in CONTEXT_FIELDS {
+                    if let Some(value) = values.get(key) {
+                        card[key] = value.clone();
+                    }
+                }
+            }
+        }
         if let Some(effort) = capabilities.gemini_effort {
             card["default_reasoning_level"] = json!(effort.default_level());
             card["supported_reasoning_levels"] = effort.options();

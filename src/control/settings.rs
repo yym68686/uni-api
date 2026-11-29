@@ -821,6 +821,8 @@ impl GatewayRuntime {
         ))?;
         let effective = state.overlay(base.clone());
         if provider == crate::control::global_settings::SCOPE {
+            use crate::providers::codex::models::{context_defaults, CONTEXT_OVERRIDES};
+
             let mut raw = crate::control::global_settings::document(&base.preferences);
             raw["provider"] = json!(provider);
             let mut merged = crate::control::global_settings::document(&effective.preferences);
@@ -830,8 +832,26 @@ impl GatewayRuntime {
                 let v=merged["preferences"].get(*k).cloned().or_else(||crate::control::global_settings::default_value(k));
                 (format!("/preferences/{k}"),json!({"value":v,"inherited_value":crate::control::global_settings::default_value(k),"inherited_source":"default","source":if merged["preferences"].get(*k).is_some(){"global"}else{"default"},"can_inherit":true,"note":crate::control::global_settings::note(k)}))
             }).collect::<serde_json::Map<_,_>>();
+            let mut models = BTreeSet::new();
+            for provider in effective.providers.iter() {
+                for model in provider.models.keys() {
+                    let provider =
+                        crate::config::model_protocol::effective(provider.clone(), model);
+                    if crate::routing::access::accepts_codex_catalog_model(&provider, model) {
+                        models.insert(model.clone());
+                    }
+                }
+            }
+            for preferences in [&base.preferences, &effective.preferences] {
+                if let Some(overrides) = preferences
+                    .get(CONTEXT_OVERRIDES)
+                    .and_then(Value::as_object)
+                {
+                    models.extend(overrides.keys().cloned());
+                }
+            }
             return Ok(
-                json!({"provider":provider,"kind":"global","revision":state.revision(&base),"base":raw,"effective":merged,"override_paths":settings.set.keys().chain(settings.remove.iter()).collect::<Vec<_>>(),"affected_keys":base.api_key_order.iter().map(|t|json!({"key_id":crate::routing::catalog::key_id(t),"models":[]})).collect::<Vec<_>>(),"available_keys":[],"global_preferences":{},"resolved_fields":fields,"schema":crate::control::global_settings::schema()}),
+                json!({"provider":provider,"kind":"global","revision":state.revision(&base),"base":raw,"effective":merged,"override_paths":settings.set.keys().chain(settings.remove.iter()).collect::<Vec<_>>(),"affected_keys":base.api_key_order.iter().map(|t|json!({"key_id":crate::routing::catalog::key_id(t),"models":[]})).collect::<Vec<_>>(),"available_keys":[],"global_preferences":{},"resolved_fields":fields,"schema":crate::control::global_settings::schema(),"codex_model_context_defaults":context_defaults(models)}),
             );
         }
         let p = effective
@@ -1439,6 +1459,49 @@ mod tests {
             snapshot.preferences
         );
         assert!(!valid_created_name(SCOPE));
+    }
+    #[tokio::test]
+    async fn codex_context_threshold_uses_base_window_when_restoring_overlay() {
+        use crate::control::global_settings::SCOPE;
+        use crate::providers::codex::models::CONTEXT_OVERRIDES;
+
+        let store = fixture().await;
+        let mut base = store.snapshot().await.unwrap().as_ref().clone();
+        Arc::make_mut(&mut base.preferences).insert(
+            CONTEXT_OVERRIDES.into(),
+            json!({"vendor/public":{"context_window":600000}}),
+        );
+        let base = Arc::new(base);
+        *store.current.write().await = Some(base.clone());
+        let path =
+            format!("/preferences/{CONTEXT_OVERRIDES}/vendor~1public/auto_compact_token_limit");
+        let view = store.settings_view(SCOPE).await.unwrap();
+        assert_eq!(
+            view["codex_model_context_defaults"]["vendor/public"]["context_window"],
+            272000
+        );
+        let mutation: Mutation = serde_json::from_value(json!({
+            "revision":view["revision"], "operation_id":"codex-threshold",
+            "changes":[{"provider":SCOPE,"set":{(path):500000}}]
+        }))
+        .unwrap();
+        store.settings_change(mutation, true).await.unwrap();
+        let exported = store.settings_export().await.unwrap();
+        let restored = fixture().await;
+        *restored.current.write().await = Some(base);
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer admin-token".parse().unwrap());
+        let revision = restored.controls_view(&headers).await.unwrap()["revision"].clone();
+        let mutation = serde_json::from_value(json!({
+            "revision":revision,
+            "snapshot":{"version":2,"rules":[],"temporary_channels":[],"channel_settings":exported["channel_settings"]}
+        })).unwrap();
+        restored.restore_controls(&headers, mutation).await.unwrap();
+        let restored = restored.settings_view(SCOPE).await.unwrap();
+        assert_eq!(
+            restored["effective"]["preferences"][CONTEXT_OVERRIDES]["vendor/public"],
+            json!({"context_window":600000,"auto_compact_token_limit":500000})
+        );
     }
     #[tokio::test]
     async fn large_channel_and_rule_snapshot_restores_atomically() {

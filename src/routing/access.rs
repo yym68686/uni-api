@@ -1,6 +1,6 @@
 use crate::config::snapshot::ApiKey;
 use crate::config::snapshot::Provider;
-use crate::providers::codex::models::Capabilities;
+use crate::providers::codex::models::{Capabilities, CONTEXT_OVERRIDES};
 use crate::routing::filters::provider_accepts_endpoint;
 use crate::routing::service_tier::{self, Tier};
 use crate::routing::types::AuthContext;
@@ -32,20 +32,15 @@ impl GatewayRuntime {
         let key_id = crate::routing::catalog::key_id(&token);
         let now = crate::runtime::clock::unix_seconds();
         let mut models = BTreeMap::<_, Capabilities>::new();
+        let context_overrides = snapshot
+            .preferences
+            .get(CONTEXT_OVERRIDES)
+            .and_then(Value::as_object);
         for (provider, model) in crate::routing::catalog::ordered_entries(&snapshot, key) {
             let provider = crate::config::model_protocol::effective(provider, &model);
             if !crate::control::channels::temporary_allowed(&provider, key)
-                || !provider_accepts_endpoint(&provider, service_tier::ENDPOINT)
-                || provider.excluded_endpoints.iter().any(|endpoint| {
-                    endpoint
-                        .trim_end_matches('/')
-                        .eq_ignore_ascii_case(service_tier::ENDPOINT)
-                })
+                || !accepts_codex_catalog_model(&provider, &model)
                 || controls.disabled(&key_id, &model, &provider.name)
-                || !crate::providers::codex::models::is_conversational_model(&model)
-                || !provider.models.get(&model).is_some_and(|upstream| {
-                    crate::providers::codex::models::is_conversational_model(upstream)
-                })
             {
                 continue;
             }
@@ -64,6 +59,9 @@ impl GatewayRuntime {
                 })
                 .or_insert_with(|| Capabilities {
                     gemini_effort: effort,
+                    context_override: context_overrides
+                        .and_then(|overrides| overrides.get(&model))
+                        .cloned(),
                     ..Default::default()
                 });
             let tiers = &mut capabilities.tiers;
@@ -372,6 +370,22 @@ impl GatewayRuntime {
         }
         Ok(())
     }
+}
+
+pub(crate) fn accepts_codex_catalog_model(provider: &Provider, model: &str) -> bool {
+    use crate::providers::codex::models::is_conversational_model;
+
+    provider_accepts_endpoint(provider, service_tier::ENDPOINT)
+        && !provider.excluded_endpoints.iter().any(|endpoint| {
+            endpoint
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(service_tier::ENDPOINT)
+        })
+        && is_conversational_model(model)
+        && provider
+            .models
+            .get(model)
+            .is_some_and(|upstream| is_conversational_model(upstream))
 }
 
 pub(crate) fn model_prices(preferences: &Map<String, Value>, model: &str) -> (f64, f64) {
