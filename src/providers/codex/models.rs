@@ -238,7 +238,7 @@ impl ContextLimits {
         let window = values.get("context_window").and_then(Value::as_u64);
         if let Some(window) = window {
             let ceiling = self.max_context_window.or(self.context_window);
-            if !ceiling.is_some_and(|ceiling| window <= ceiling) {
+            if ceiling.is_none_or(|ceiling| window > ceiling) {
                 return Err(format!(
                     "context_window exceeds the model card limit ({})",
                     ceiling.unwrap_or(0)
