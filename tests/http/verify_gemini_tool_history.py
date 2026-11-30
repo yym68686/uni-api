@@ -15,6 +15,7 @@ from verify_dispatch_timing import free_port
 
 SIG = 'fixture-real-opaque-signature'
 ENDPOINTS = ['/v1/chat/completions', '/v1/responses']
+SCREENSHOT = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF9sAAAAASUVORK5CYII='
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -164,6 +165,38 @@ def verify(binary):
                         assert [len(c['parts']) for c in multiwire] == [1, 3, 3, 1, 3, 3], multiwire
                         assert multiwire[:3] == wire and multiwire[4:] == wire[1:]
                         cases += 1
+                        # Codex sends images in structured tool results, not as user messages.
+                        # Exercise a mixed result and two parallel calls returning images.
+                        visual = copy.deepcopy(original)
+                        result_key = 'output' if collection == 'input' else 'content'
+                        text = {'type': 'input_text' if collection == 'input' else 'text', 'text': 'before'}
+                        url = 'data:image/png;base64,' + SCREENSHOT
+                        if collection == 'input':
+                            image = {'type': 'input_image', 'image_url': url}
+                            another = {'type': 'computer_screenshot', 'image_url': url}
+                        else:
+                            image = {'type': 'image_url', 'image_url': {'url': url}}
+                            another = image
+                        visual[collection][-1][result_key] = [text, image, {'arbitrary': 42}, another]
+                        visual[collection][-2][result_key] = [image]
+                        for model in ['gemini-fixture', 'vertex-fixture']:
+                            status, raw = call(endpoint, {**visual, 'stream': stream, 'model': model})
+                            assert status == 200, (status, raw)
+                            results = server.hits[-1]['contents'][2]['parts']
+                            assert [p['functionResponse']['id'] for p in results] == ['native-0', 'native-1', 'native-2']
+                            for i, indexes in enumerate([[1, 3], [0]]):
+                                function = results[i]['functionResponse']
+                                names = [f'uni-api-tool-image-{i}-{j}' for j in indexes]
+                                refs = [{'$ref': name} for name in names]
+                                expected = [text, refs[0], {'arbitrary': 42}, refs[1]] if i == 0 else refs
+                                assert function['response']['result'] == expected, function
+                                assert function['parts'] == [
+                                    {'inlineData': {'mimeType': 'image/png', 'data': SCREENSHOT, 'displayName': name}}
+                                    for name in names
+                                ], function
+                                assert SCREENSHOT not in json.dumps(function['response'])
+                            assert results[2] == wire[2]['parts'][2]
+                            cases += 1
                         for content in [None, [{'type': 'text', 'text': ''}], ' ', 'visible']:
                             if collection == 'messages':
                                 changed = copy.deepcopy(original); changed[collection][1]['content'] = content

@@ -712,7 +712,7 @@ fn validated_data_url_part(value: &str) -> Result<Option<Value>, String> {
     Ok(Some(part))
 }
 
-fn validated_image_data_url(value: &str) -> Result<(&str, &str), String> {
+pub(super) fn validated_image_data_url(value: &str) -> Result<(&str, &str), String> {
     let Some(data) = value.strip_prefix("data:") else {
         return Err("only image data URLs are supported by this adapter".into());
     };

@@ -132,6 +132,39 @@ pub(crate) fn call_part(tool: &Value, field: &str) -> Result<Value, String> {
     Ok(part)
 }
 
+fn tool_image(block: &Value) -> Option<(&str, &str)> {
+    let url = match block.get("type")?.as_str()? {
+        "input_image" | "computer_screenshot" => block["image_url"].as_str()?,
+        "image_url" => block.pointer("/image_url/url")?.as_str()?,
+        _ => return None,
+    };
+    let (mime, data) = super::gemini::validated_image_data_url(url).ok()?;
+    matches!(mime, "image/png" | "image/jpeg" | "image/webp").then_some((mime, data))
+}
+
+fn result_with_images(content: Option<&Value>, call_index: usize) -> (Value, Vec<Value>) {
+    let Some(blocks) = content.and_then(Value::as_array) else {
+        return (content.cloned().unwrap_or_else(|| json!("")), Vec::new());
+    };
+    let mut parts = Vec::new();
+    let mut result = Vec::with_capacity(blocks.len());
+    for (index, block) in blocks.iter().enumerate() {
+        if let Some((mime, data)) = tool_image(block) {
+            // Gemini treats response.result as JSON, not as multimodal input.
+            // Keep the image bytes only in the native part and preserve their
+            // position relative to text with a reference local to the result.
+            let name = format!("uni-api-tool-image-{call_index}-{index}");
+            parts.push(json!({"inlineData":{"mimeType":mime,"data":data,"displayName":name}}));
+            result.push(json!({"$ref":name}));
+        } else {
+            // Do not parse arbitrary tool JSON or fetch user-supplied URLs.
+            // Unrecognized/malformed blocks keep the existing wire behavior.
+            result.push(block.clone());
+        }
+    }
+    (Value::Array(result), parts)
+}
+
 #[derive(Default)]
 pub(crate) struct Batch {
     calls: Vec<(Value, Option<Value>)>,
@@ -192,7 +225,12 @@ impl Batch {
         if slot.is_some() {
             return Err(error(field, "duplicate tool result"));
         }
-        let mut response = json!({"functionResponse":{"name":call["name"],"response":{"result":message.get("content").cloned().unwrap_or(json!(""))}}});
+        let (result, media) = result_with_images(message.get("content"), index);
+        let mut response = json!({"functionResponse":{"name":call["name"],"response":{}}});
+        response["functionResponse"]["response"]["result"] = result;
+        if !media.is_empty() {
+            response["functionResponse"]["parts"] = Value::Array(media);
+        }
         if let Some(id) = call.get("id") {
             response["functionResponse"]["id"] = id.clone();
         }
@@ -419,6 +457,42 @@ mod tests {
         assert!(batch
             .result(&json!({"tool_call_id":"a"}), "tool_call_id")
             .is_err());
+    }
+
+    #[test]
+    fn only_recognized_inline_images_move_out_of_result_json() {
+        let input = json!([
+            {"type":"input_text","text":"data:image/png;base64,AAAA"},
+            {"type":"input_image","image_url":"https://example.invalid/image.png"},
+            {"type":"input_image","image_url":"data:image/png;base64,invalid!"},
+            {"type":"input_image","image_url":"data:image/svg+xml;base64,AAAA"},
+            {"arbitrary":{"type":"input_image","image_url":"data:image/png;base64,AAAA"}},
+            {"type":"input_image","image_url":"data:image/jpeg;base64,AQID"},
+            {"type":"computer_screenshot","image_url":"data:image/webp;base64,BAUG"}
+        ]);
+        let (result, images) = result_with_images(Some(&input), 0);
+        assert_eq!(
+            result.as_array().unwrap()[..5],
+            input.as_array().unwrap()[..5]
+        );
+        assert_eq!(result[5], json!({"$ref":"uni-api-tool-image-0-5"}));
+        assert_eq!(result[6], json!({"$ref":"uni-api-tool-image-0-6"}));
+        assert_eq!(
+            images,
+            vec![
+                json!({"inlineData":{"mimeType":"image/jpeg","data":"AQID","displayName":"uni-api-tool-image-0-5"}}),
+                json!({"inlineData":{"mimeType":"image/webp","data":"BAUG","displayName":"uni-api-tool-image-0-6"}}),
+            ]
+        );
+
+        for result in [
+            json!(null),
+            json!(""),
+            json!({"arbitrary":["data:image/png;base64,AAAA"]}),
+            json!([]),
+        ] {
+            assert_eq!(result_with_images(Some(&result), 0), (result, vec![]));
+        }
     }
 
     #[test]
