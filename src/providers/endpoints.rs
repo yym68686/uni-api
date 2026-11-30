@@ -122,11 +122,32 @@ pub(crate) fn responses_url(base: &str) -> String {
     }
 }
 
-pub(crate) fn messages_url(base: &str) -> String {
-    let base = base.trim_end_matches('/');
-    if base.ends_with("/messages") {
-        base.to_owned()
+pub(crate) fn messages_url(base: &str) -> Result<String, String> {
+    let mut target = Url::parse(base).map_err(|_| "Invalid Messages endpoint URL")?;
+    let path = target.path().trim_end_matches('/');
+    let path = if path.ends_with("/messages") {
+        path.to_owned()
     } else {
-        format!("{base}/messages")
-    }
+        format!("{path}/messages")
+    };
+    target.set_path(&path);
+    Ok(target.to_string())
+}
+
+pub(crate) fn preserve_messages_beta_query(target: &mut Url, incoming: &Uri) {
+    let Some((_, beta)) = url::form_urlencoded::parse(incoming.query().unwrap_or("").as_bytes())
+        .find(|(key, value)| key == "beta" && matches!(value.as_ref(), "true" | "false"))
+    else {
+        return;
+    };
+    let configured: Vec<_> = target
+        .query_pairs()
+        .filter(|(key, _)| key != "beta")
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect();
+    target
+        .query_pairs_mut()
+        .clear()
+        .extend_pairs(configured)
+        .append_pair("beta", &beta);
 }

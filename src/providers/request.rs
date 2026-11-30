@@ -19,6 +19,7 @@ use crate::providers::cloud::vertex_claude_url;
 use crate::providers::codex::CODEX_USER_AGENT;
 use crate::providers::endpoints::endpoint_url;
 use crate::providers::endpoints::messages_url;
+use crate::providers::endpoints::preserve_messages_beta_query;
 use crate::providers::endpoints::responses_url;
 use crate::providers::endpoints::typesafe_endpoint_url;
 use crate::providers::gemini::chat_to_gemini;
@@ -490,7 +491,7 @@ pub(crate) fn build_attempt(
             let target_model = target.get("model").and_then(Value::as_str).unwrap_or("");
             payload = chat_to_claude(&payload, target_model)?;
             (
-                messages_url(provider.base_url.as_ref()),
+                messages_url(provider.base_url.as_ref())?,
                 ResponseAdapter::ClaudeToChat,
                 provider_stream,
             )
@@ -559,7 +560,7 @@ pub(crate) fn build_attempt(
         "claude" if wire_path == "/v1/messages" => {
             set_model(&mut payload, original_model)?;
             (
-                messages_url(provider.base_url.as_ref()),
+                messages_url(provider.base_url.as_ref())?,
                 ResponseAdapter::Passthrough,
                 provider_stream,
             )
@@ -886,6 +887,24 @@ pub(crate) fn build_attempt(
             upstream_stream,
             None,
         )?
+    };
+    // A generic compatible channel can carry native Anthropic Messages too.
+    let url = if wire_path == "/v1/messages" && adapter == ResponseAdapter::Passthrough {
+        let mut target = Url::parse(&url).map_err(|_| "Invalid Messages endpoint URL")?;
+        if target.path().ends_with("/messages") {
+            for name in ["anthropic-version", "anthropic-beta"] {
+                if incoming_headers.contains_key(name) {
+                    headers.remove(name);
+                    for value in incoming_headers.get_all(name) {
+                        headers.append(name, value.clone());
+                    }
+                }
+            }
+            preserve_messages_beta_query(&mut target, uri);
+        }
+        target.to_string()
+    } else {
+        url
     };
     // Native Gemini accepts the provider key in a header; keep it out of the
     // probe URL (and never forward the console's x-goog-api-key).
