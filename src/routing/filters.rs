@@ -2,22 +2,32 @@ use crate::config::snapshot::Provider;
 use serde_json::{Map, Value};
 
 pub(crate) const ULTRAFAST_COMPACTION_ONLY: &str = "compaction_ultrafast_only";
+pub(crate) const ULTRAFAST_ONLY: &str = "ultrafast_only";
 
-pub(crate) fn ultrafast_compaction_only(provider: &Provider, request_type: Option<&str>) -> bool {
-    request_type == Some("compaction")
-        && provider
-            .preferences
-            .get(ULTRAFAST_COMPACTION_ONLY)
-            .and_then(Value::as_bool)
-            == Some(true)
+pub(crate) fn ultrafast_only(provider: &Provider) -> bool {
+    provider
+        .preferences
+        .get(ULTRAFAST_ONLY)
+        .and_then(Value::as_bool)
+        == Some(true)
 }
 
-pub(crate) fn provider_accepts_compaction_tier(
+pub(crate) fn requires_ultrafast(provider: &Provider, request_type: Option<&str>) -> bool {
+    ultrafast_only(provider)
+        || (request_type == Some("compaction")
+            && provider
+                .preferences
+                .get(ULTRAFAST_COMPACTION_ONLY)
+                .and_then(Value::as_bool)
+                == Some(true))
+}
+
+pub(crate) fn provider_accepts_requested_tier(
     provider: &Provider,
     request_type: Option<&str>,
     service_tier: Option<&str>,
 ) -> bool {
-    !ultrafast_compaction_only(provider, request_type) || service_tier == Some("ultrafast")
+    !requires_ultrafast(provider, request_type) || service_tier == Some("ultrafast")
 }
 
 pub(crate) fn provider_accepts_endpoint(provider: &Provider, endpoint: &str) -> bool {

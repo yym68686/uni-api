@@ -115,13 +115,19 @@ pub(crate) fn rejected(provider: &Provider, detail: &str) -> bool {
 }
 
 pub(crate) fn endpoint(provider: &Provider, model: &str) -> Option<String> {
+    if !crate::routing::filters::provider_accepts_request_type(provider, None) {
+        return None;
+    }
+    wire_endpoint(provider, model)
+}
+
+fn wire_endpoint(provider: &Provider, model: &str) -> Option<String> {
     let engine = provider.engine.as_ref();
     if !matches!(engine, "gpt" | "codex")
         || provider
             .excluded_endpoints
             .iter()
             .any(|e| e.trim_end_matches('/').eq_ignore_ascii_case(ENDPOINT))
-        || !crate::routing::filters::provider_accepts_request_type(provider, None)
         || provider
             .preferences
             .get("passthrough_request_headers")
@@ -300,7 +306,10 @@ pub(crate) fn supports(
     tier: Tier,
     now: i64,
 ) -> bool {
-    !disabled(provider, tier) && has_qualified_key(snapshot, provider, model, tier, now)
+    crate::routing::filters::provider_accepts_requested_tier(provider, None, Some(tier.wire()))
+        && crate::routing::filters::provider_accepts_request_type(provider, None)
+        && !disabled(provider, tier)
+        && has_qualified_key(snapshot, provider, model, tier, now)
 }
 
 fn has_qualified_key(
@@ -322,7 +331,12 @@ fn qualified_keys<'a>(
     now: i64,
 ) -> Option<impl Iterator<Item = &'a String> + 'a> {
     let evidence = provider.preferences.get(EVIDENCE)?;
-    let url = endpoint(provider, model)?;
+    let url = if tier == Tier::Ultrafast && crate::routing::filters::ultrafast_only(provider) {
+        // A receipt from a Responses probe remains valid when only compaction is allowed.
+        wire_endpoint(provider, model)?
+    } else {
+        endpoint(provider, model)?
+    };
     Some(provider.api_keys.iter().filter(move |key| {
         !key.is_empty()
             && !key.contains(',')

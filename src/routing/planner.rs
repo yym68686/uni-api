@@ -6,6 +6,7 @@ use crate::routing::filters::provider_accepts_body;
 use crate::routing::filters::provider_accepts_endpoint;
 use crate::routing::filters::provider_accepts_request_rules;
 use crate::routing::filters::provider_accepts_request_type;
+use crate::routing::service_tier::{self, Tier};
 use crate::routing::types::ResolvedRoute;
 use crate::routing::types::RouteResolutionError;
 use crate::runtime::scheduling::parse_rate_limits;
@@ -123,11 +124,12 @@ impl GatewayRuntime {
         let mut providers: Vec<_> = providers
             .into_iter()
             .filter(|provider| {
-                crate::routing::filters::provider_accepts_compaction_tier(
+                crate::routing::filters::provider_accepts_requested_tier(
                     provider,
                     facts.request_type,
                     facts.requested_service_tier,
-                )
+                ) && (!crate::routing::filters::ultrafast_only(provider)
+                    || !service_tier::disabled(provider, Tier::Ultrafast))
             })
             .collect();
         if providers.is_empty() {
@@ -234,11 +236,9 @@ impl GatewayRuntime {
             }
         }
         if prefer_verified {
-            // A tier-restricted compaction channel may participate in the
-            // verified tier phase, but must never receive a standard retry.
-            providers.retain(|p| {
-                !crate::routing::filters::ultrafast_compaction_only(p, facts.request_type)
-            });
+            // A standard retry would strip the tier required by these channels.
+            providers
+                .retain(|p| !crate::routing::filters::requires_ultrafast(p, facts.request_type));
         }
         let preferred_count = preferred.len();
         if preferred_count != 0 {
@@ -248,7 +248,7 @@ impl GatewayRuntime {
         if providers.is_empty() {
             return Err(reject(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "No verified Ultrafast compaction route is available",
+                "No verified Ultrafast route is available",
             ));
         }
         // A speculative ordinary attempt must not outrun a verified one.

@@ -141,6 +141,13 @@ pub(crate) async fn handle(state: &AppState, request: Request) -> Response<Body>
             }),
         )
     };
+    if !crate::routing::filters::provider_accepts_requested_tier(
+        &provider,
+        None,
+        Some(input.tier.wire()),
+    ) {
+        return unsupported_target();
+    }
     let Some(upstream_model) = provider.models.get(&input.model) else {
         return unsupported_target();
     };

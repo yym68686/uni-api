@@ -358,6 +358,7 @@ fn supported_paths() -> Vec<(&'static str, &'static str, &'static str)> {
         ("exclude_endpoints", "请求规则", "json"),
         ("only_request_types", "请求规则", "json"),
         ("exclude_request_types", "请求规则", "json"),
+        ("preferences/ultrafast_only", "请求规则", "boolean"),
         (
             "preferences/compaction_ultrafast_only",
             "请求规则",
@@ -496,6 +497,7 @@ pub(crate) fn compile(raw: &Value, previous: &Arc<Provider>) -> Result<Arc<Provi
         let p = p.as_object().ok_or(field_error("/preferences"))?;
         for key in [
             "explicit_cache_guard",
+            crate::routing::filters::ULTRAFAST_ONLY,
             crate::routing::filters::ULTRAFAST_COMPACTION_ONLY,
             crate::providers::interactions::THINKING_SUMMARIES,
         ] {
@@ -1252,7 +1254,7 @@ impl GatewayRuntime {
                 .or_else(|| input.sample.get("request_type").and_then(Value::as_str));
             let excluded_type =
                 !crate::routing::filters::provider_accepts_request_type(compiled, request_type)
-                    || !crate::routing::filters::provider_accepts_compaction_tier(
+                    || !crate::routing::filters::provider_accepts_requested_tier(
                         compiled,
                         request_type,
                         facts.requested_service_tier,
