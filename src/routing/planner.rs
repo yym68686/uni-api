@@ -121,6 +121,7 @@ impl GatewayRuntime {
                 "Nested runtime provider is not available",
             )
         })?;
+        let requested_tier = facts.requested_service_tier.and_then(Tier::from_wire);
         let mut providers: Vec<_> = providers
             .into_iter()
             .filter(|provider| {
@@ -128,8 +129,8 @@ impl GatewayRuntime {
                     provider,
                     facts.request_type,
                     facts.requested_service_tier,
-                ) && (!crate::routing::filters::ultrafast_only(provider)
-                    || !service_tier::disabled(provider, Tier::Ultrafast))
+                ) && (!crate::routing::filters::accelerated_only(provider)
+                    || requested_tier.is_some_and(|tier| !service_tier::disabled(provider, tier)))
             })
             .collect();
         if providers.is_empty() {
@@ -237,8 +238,9 @@ impl GatewayRuntime {
         }
         if prefer_verified {
             // A standard retry would strip the tier required by these channels.
-            providers
-                .retain(|p| !crate::routing::filters::requires_ultrafast(p, facts.request_type));
+            providers.retain(|p| {
+                !crate::routing::filters::requires_accelerated_tier(p, facts.request_type)
+            });
         }
         let preferred_count = preferred.len();
         if preferred_count != 0 {
@@ -248,7 +250,7 @@ impl GatewayRuntime {
         if providers.is_empty() {
             return Err(reject(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "No verified Ultrafast route is available",
+                "No verified route for the requested service tier is available",
             ));
         }
         // A speculative ordinary attempt must not outrun a verified one.

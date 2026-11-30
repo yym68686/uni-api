@@ -27,7 +27,11 @@ impl Tier {
         if endpoint.trim_end_matches('/') != ENDPOINT {
             return None;
         }
-        match payload?.get("service_tier")?.as_str()? {
+        Self::from_wire(payload?.get("service_tier")?.as_str()?)
+    }
+
+    pub(crate) fn from_wire(tier: &str) -> Option<Self> {
+        match tier {
             "fast" | "priority" => Some(Self::Fast),
             "ultrafast" => Some(Self::Ultrafast),
             _ => None,
@@ -331,7 +335,7 @@ fn qualified_keys<'a>(
     now: i64,
 ) -> Option<impl Iterator<Item = &'a String> + 'a> {
     let evidence = provider.preferences.get(EVIDENCE)?;
-    let url = if tier == Tier::Ultrafast && crate::routing::filters::ultrafast_only(provider) {
+    let url = if crate::routing::filters::accelerated_only(provider) {
         // A receipt from a Responses probe remains valid when only compaction is allowed.
         wire_endpoint(provider, model)?
     } else {

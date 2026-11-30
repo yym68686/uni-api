@@ -311,16 +311,25 @@ def main():
                 setting("verified", {ultra_path: ultra["checked_at"]}, "restore-ultrafast-evidence", [policy])
 
                 only_ultrafast = "/preferences/ultrafast_only"
-                setting("verified", {path: result["checked_at"], only_ultrafast: True}, "ultrafast-only")
-                assert_catalog(["ultrafast"], "verified-only")
-                before = len(upstream.hits)
-                assert call("POST", probe_path, req)[1]["status"] == "not_applicable"
-                assert len(upstream.hits) == before
+                _, schema = call("GET", "/v1/channel-settings/schema")
+                assert schema["ultrafast_only_supports_fast"] is True
+                setting("verified", {path: result["checked_at"], only_ultrafast: True}, "accelerated-only")
+                assert_catalog(["priority", "ultrafast"], "verified-only")
+                assert call("POST", probe_path, {**req, "verify_only": True})[1]["status"] == "ready"
                 fixtures = [{}, fixture, {**fixture, "endpoint": "/v1/responses/compact"}]
                 for request_fixture in fixtures:
-                    for tier in (None, "default", "fast", "priority", "flex", "auto"):
+                    for tier in (None, "default", "flex", "auto"):
                         check_route(tier, [], "verified-only", status=404, **request_fixture)
+                    for tier in ("fast", "priority"):
+                        wire_tier = tier if request_fixture.get("endpoint") == "/v1/responses/compact" else "fast"
+                        check_route(tier, [("verified", wire_tier)], "verified-only", **request_fixture)
                     check_route("ultrafast", [("verified", "ultrafast")], "verified-only", **request_fixture)
+                setting("verified", {policy: True}, "accelerated-only-with-ultrafast-compaction")
+                check_route("fast", [("verified", "fast")], "verified-only")
+                for request_fixture in fixtures[1:]:
+                    check_route("fast", [], "verified-only", status=404, **request_fixture)
+                    check_route("ultrafast", [("verified", "ultrafast")], "verified-only", **request_fixture)
+                setting("verified", {}, "clear-ultrafast-compaction", [policy])
                 check_route(None, [("peer", None)])
                 check_route(None, [], "verified-only", status=404,
                             endpoint="/v1/chat/completions", messages=[{"role": "user", "content": "test"}])
@@ -330,19 +339,27 @@ def main():
                 setting("verified", {"/only_request_types": ["compaction"]}, "compaction-only",
                         ["/exclude_request_types"])
                 check_route("ultrafast", [], "verified-only", status=404)
+                check_route("fast", [("verified", "fast")], "verified-only", **fixture)
                 check_route("ultrafast", [("verified", "ultrafast")], "verified-only", **fixture)
                 setting("verified", {}, "clear-compaction-only", ["/only_request_types"])
-                upstream.faults["verified", "ultrafast"] = rejection
-                for request_fixture in ({}, fixture):
-                    check_route("ultrafast", [("verified", "ultrafast"), ("peer", None)], **request_fixture)
-                    check_route("ultrafast", [("verified", "ultrafast")], "verified-only", status=400,
-                                **request_fixture)
+                for tier in ("fast", "ultrafast"):
+                    upstream.faults["verified", tier] = rejection
+                    for request_fixture in ({}, fixture):
+                        check_route(tier, [("verified", tier), ("peer", None)], **request_fixture)
+                        check_route(tier, [("verified", tier)], "verified-only", status=400, **request_fixture)
                 upstream.faults.clear()
                 ultrafast_disabled = "/preferences/service_tier_disabled/ultrafast"
                 setting("verified", {ultrafast_disabled: True}, "disable-ultrafast-tier")
                 for request_fixture in fixtures:
                     check_route("ultrafast", [], "verified-only", status=404, **request_fixture)
+                    check_route("fast", [("verified", "fast")], "verified-only", **request_fixture)
                 setting("verified", {}, "restore-ultrafast-tier", [ultrafast_disabled])
+                fast_disabled = "/preferences/service_tier_disabled/fast"
+                setting("verified", {fast_disabled: True}, "disable-fast-tier")
+                for request_fixture in fixtures:
+                    check_route("fast", [], "verified-only", status=404, **request_fixture)
+                    check_route("ultrafast", [("verified", "ultrafast")], "verified-only", **request_fixture)
+                setting("verified", {}, "restore-fast-tier", [fast_disabled])
                 setting("verified", {}, "unverified-ultrafast-only", [ultra_path])
                 check_route("ultrafast", [], "verified-only", status=503)
                 setting(global_scope, {"/preferences/service_tier_routing": False}, "unverified-routing-policy")
