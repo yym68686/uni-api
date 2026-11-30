@@ -702,6 +702,17 @@ pub(crate) fn data_url_part(value: &str) -> Option<Value> {
 }
 
 fn validated_data_url_part(value: &str) -> Result<Option<Value>, String> {
+    let (mime, body) = validated_image_data_url(value)?;
+    let mut part = json!({"inlineData":{"mimeType":mime,"data":body}});
+    if let Some(signature) = gemini_image_thought_signature(body) {
+        part.as_object_mut()
+            .expect("Gemini image part")
+            .insert("thoughtSignature".into(), Value::String(signature));
+    }
+    Ok(Some(part))
+}
+
+fn validated_image_data_url(value: &str) -> Result<(&str, &str), String> {
     let Some(data) = value.strip_prefix("data:") else {
         return Err("only image data URLs are supported by this adapter".into());
     };
@@ -713,21 +724,90 @@ fn validated_data_url_part(value: &str) -> Result<Option<Value>, String> {
     if !mime.starts_with("image/")
         || mime.len() <= 6
         || !metadata.split(';').any(|s| s == "base64")
-        || body.is_empty()
-        || body.len() > 16 * 1024 * 1024
-        || BASE64.decode(body).is_err()
+        || !valid_inline_media(body)
     {
         return Err(
             "image data URL requires an image MIME type and non-empty valid base64 data".into(),
         );
     }
-    let mut part = json!({"inlineData":{"mimeType":mime,"data":body}});
-    if let Some(signature) = gemini_image_thought_signature(body) {
-        part.as_object_mut()
-            .expect("Gemini image part")
-            .insert("thoughtSignature".into(), Value::String(signature));
+    Ok((mime, body))
+}
+
+fn valid_inline_media(data: &str) -> bool {
+    !data.is_empty() && data.len() <= 16 * 1024 * 1024 && BASE64.decode(data).is_ok()
+}
+
+pub(crate) fn compaction_compat_image(part: &Value) -> Option<Value> {
+    if !matches!(
+        part["type"].as_str(),
+        Some("input_image" | "computer_screenshot")
+    ) {
+        return None;
     }
-    Ok(Some(part))
+    let url = part["image_url"].as_str()?;
+    let (mime, _) = validated_image_data_url(url).ok()?;
+    if !matches!(mime, "image/png" | "image/jpeg" | "image/webp") {
+        return None;
+    }
+    Some(json!({"type":"input_image","image_url":url}))
+}
+
+pub(crate) fn compaction_media_part(part: &Value) -> Option<Value> {
+    match part["type"].as_str()? {
+        "input_image" | "computer_screenshot" => {
+            let (mime, data) = validated_image_data_url(part["image_url"].as_str()?).ok()?;
+            if !matches!(
+                mime,
+                "image/png" | "image/jpeg" | "image/webp" | "image/heic" | "image/heif"
+            ) {
+                return None;
+            }
+            // A summary uses a fresh user turn. Old model signatures belong
+            // to the original history, not to these user media parts.
+            Some(json!({"inlineData":{"mimeType":mime,"data":data}}))
+        }
+        "input_audio" => {
+            let normalized;
+            let part = if part.get("input_audio").is_some() {
+                part
+            } else {
+                normalized =
+                    json!({"input_audio":{"data":part.get("data")?, "format":part["format"]}});
+                &normalized
+            };
+            let media = input_audio_part(part).ok().flatten()?;
+            let mime = media
+                .pointer("/inlineData/mimeType")
+                .or_else(|| media.pointer("/fileData/mimeType"))?
+                .as_str()?;
+            mime.starts_with("audio/").then_some(media)
+        }
+        "input_file" => {
+            let mime = "application/pdf";
+            if let Some(file) = part["file_data"].as_str() {
+                let data = file
+                    .strip_prefix("data:application/pdf;base64,")
+                    .or_else(|| {
+                        let name = part["filename"].as_str()?;
+                        (!file.starts_with("data:") && has_file_extension(name, "pdf"))
+                            .then_some(file)
+                    })?;
+                return valid_inline_media(data)
+                    .then(|| json!({"inlineData":{"mimeType":mime,"data":data}}));
+            }
+            let uri = part["file_url"].as_str()?;
+            if uri.starts_with("gs://") && has_file_extension(uri, "pdf") {
+                return Some(json!({"fileData":{"mimeType":mime,"fileUri":uri}}));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn has_file_extension(name: &str, extension: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(extension))
 }
 
 pub(crate) fn input_audio_part(item: &Value) -> Result<Option<Value>, String> {

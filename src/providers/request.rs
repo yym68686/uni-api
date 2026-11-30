@@ -300,9 +300,33 @@ pub(crate) fn build_attempt(
     }
 
     let mut payload = input.payload.clone().unwrap_or_else(|| json!({}));
+    let mut summary_parts = None;
     if prompt_compaction {
         compaction::restore_history(&mut payload)?;
-        compaction::summary_request(&mut payload)?;
+        let gemini_wire = matches!(engine.as_str(), "gemini" | "vertex" | "vertex-gemini");
+        let gemini_compat_image =
+            !gemini_wire && super::gemini_effort::route(provider, original_model).is_some();
+        summary_parts = compaction::summary_request(&mut payload, |part| {
+            if gemini_wire {
+                super::gemini::compaction_media_part(part)
+            } else if gemini_compat_image {
+                super::gemini::compaction_compat_image(part)
+            } else {
+                None
+            }
+        })?;
+        if !gemini_wire {
+            if let Some(mut parts) = summary_parts.take() {
+                // Responses-shaped input lets OpenRouter and other compatible
+                // Gemini routes use their existing image conversions.
+                for part in &mut parts {
+                    if part.get("text").is_some() {
+                        part["type"] = json!("input_text");
+                    }
+                }
+                payload["input"] = json!([{"type":"message","role":"user","content":parts}]);
+            }
+        }
     } else if downstream_protocol == DownstreamProtocol::ResponsesCompat {
         if compaction::has_opaque_history(&payload) {
             return Err("This route cannot read the native compaction item".into());
@@ -462,6 +486,11 @@ pub(crate) fn build_attempt(
                     .as_ref()
                     .is_some_and(crate::providers::gemini::responses_allow_gemini_continuation);
             payload = chat_to_gemini(&payload, original_model, allow_continuation)?;
+            if let Some(parts) = summary_parts {
+                // The shared adapter built the summary's system instruction
+                // and generation settings. Supply its ordered user content.
+                payload["contents"] = json!([{"role":"user","parts":parts}]);
+            }
             (
                 if matches!(engine.as_str(), "vertex" | "vertex-gemini") {
                     vertex_gemini_url(provider, original_model, provider_key, provider_stream)?

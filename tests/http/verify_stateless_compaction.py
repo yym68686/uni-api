@@ -80,7 +80,7 @@ class Upstream(BaseHTTPRequestHandler):
                 if source == "claude":
                     events.append({"type": "message_stop"})
             return self.write_result(value, events)
-        if source in ("chat", "blank", "short", "false-tool", "no-usage"):
+        if source in ("chat", "chat-vision", "blank", "short", "false-tool", "no-usage"):
             text = "  " if source == "blank" else SUMMARY
             finish = "length" if source == "short" else "stop"
             msg = {"role": "assistant", "content": text}
@@ -131,6 +131,8 @@ def verify(binary, native):
                 provider("claude", "/v1/messages", "claude-test", "claude"),
                 provider("claude-truncated", "/v1/messages", "claude-truncated", "claude"),
                 provider("chat", "/v1/chat/completions", "arbitrary-chat", "gpt"),
+                provider("chat-vision", "/v1/chat/completions", [{"gemini-4-neon": "gemini-chat-test"}], "gpt"),
+                provider("response-vision", "/v1/responses", [{"gemini-4-neon": "gemini-responses-test"}], "gpt"),
                 provider("cohere", "/v1/chat", "cohere-text", "cohere"),
                 provider("cohere-truncated", "/v1/chat", "cohere-truncated", "cohere"),
                 {**provider("cloudflare", "", ["cloudflare-text", "cloudflare-truncated"], "cloudflare"),
@@ -181,7 +183,7 @@ def verify(binary, native):
                                 pass
                             time.sleep(.05)
                         else:
-                            raise AssertionError("gateway did not become ready")
+                            raise AssertionError(f"gateway did not become ready: {(runtime / 'runtime.log').read_text()[-3000:]}")
                         yield
                     finally:
                         proc.terminate()
@@ -234,11 +236,17 @@ def verify(binary, native):
                         assert body["max_tokens"] > 0, (path, body)
                     else:
                         assert "max_tokens" not in body, (path, body)
-                screenshot = "data:image/png;base64,c2NyZWVuc2hvdA=="
-                computer_screenshot = "data:image/png;base64,Y29tcHV0ZXI="
+                # Three valid, distinct 1x1 PNGs (red, green and blue).
+                screenshot = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+                computer_screenshot = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNg+M8AAAICAQB7CYF4AAAAAElFTkSuQmCC"
+                user_image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC"
                 file_data = "data:application/pdf;base64,Zml4dHVyZQ=="
                 audio_data = "YXVkaW8="
                 tool_history = [
+                    {"type": "message", "role": "user", "content": [
+                        {"type": "input_text", "text": "Text beside user image"},
+                        {"type": "input_image", "image_url": user_image},
+                    ]},
                     {"type": "function_call", "call_id": "call_fixture", "name": "review",
                      "arguments": '{"task":"inspect screenshot"}'},
                     {"type": "function_call_output", "call_id": "call_fixture", "output": [
@@ -246,24 +254,64 @@ def verify(binary, native):
                         {"type": "input_image", "image_url": screenshot},
                         {"type": "input_file", "file_data": file_data},
                         {"type": "input_audio", "input_audio": {"data": audio_data, "format": "wav"}},
+                        {"type": "input_image", "image_url": "data:image/png;base64,invalid!"},
                         {"type": "input_text", "text": "Text after screenshot"},
                     ]},
                     {"type": "computer_call_output", "call_id": "call_computer",
                      "output": {"type": "computer_screenshot", "image_url": computer_screenshot}},
                     {"type": "function_call_output", "call_id": "call_text", "output": "Plain tool result"},
                 ]
-                compact(GEMINI[0], tool_history)
-                _, body = server.hits[-1]
-                transcript = body["contents"][0]["parts"][0]["text"]
-                assert "call_fixture" in transcript and "inspect screenshot" in transcript
-                assert transcript.index("Text before screenshot") < transcript.index("Text after screenshot")
-                assert "call_computer" in transcript and "Plain tool result" in transcript
-                assert transcript.count("[Attachment omitted from text transcript]") == 4
-                assert all(data not in transcript for data in (screenshot, computer_screenshot, file_data, audio_data))
-                assert "maxOutputTokens" not in body["generationConfig"]
+                serialized_media = [
+                    {"mimeType": "image/png", "data": user_image.split(",", 1)[1]},
+                    {"mimeType": "image/png", "data": screenshot.split(",", 1)[1]},
+                    {"mimeType": "application/pdf", "data": file_data.split(",", 1)[1]},
+                    {"mimeType": "audio/wav", "data": audio_data},
+                    {"mimeType": "image/png", "data": computer_screenshot.split(",", 1)[1]},
+                ]
+                for stream, endpoint in [(True, "/v1/responses"), (False, "/v1/responses/compact")]:
+                    compact(GEMINI[0], tool_history, stream=stream, path=endpoint)
+                    _, body = server.hits[-1]
+                    content, = body["contents"]
+                    assert content["role"] == "user"
+                    parts = content["parts"]
+                    assert [part["inlineData"] for part in parts if "inlineData" in part] == serialized_media
+                    assert all(set(part) in ({"text"}, {"inlineData"}) for part in parts)
+                    transcript = "".join(part.get("text", "") for part in parts)
+                    assert "call_fixture" in transcript and "inspect screenshot" in transcript
+                    assert "call_computer" in transcript and "Plain tool result" in transcript
+                    assert "Text beside user image" in parts[0]["text"]
+                    assert "Text before screenshot" in parts[2]["text"]
+                    assert "Text after screenshot" in parts[8]["text"]
+                    assert transcript.count("[Attachment omitted from text transcript]") == 1
+                    assert "invalid!" not in transcript
+                    assert all(media["data"] not in transcript for media in serialized_media)
+                    assert "maxOutputTokens" not in body["generationConfig"]
+                    assert "tools" not in body and "toolConfig" not in body
 
-                compact("native-alias", tool_history)
-                assert server.hits[-1][1]["input"][1]["output"] == tool_history[1]["output"]
+                compact("arbitrary-chat", tool_history[1:])
+                _, body = server.hits[-1]
+                transcript = body["messages"][-1]["content"][0]["text"]
+                assert "Plain tool result" in transcript
+                assert transcript.count("[Attachment omitted from text transcript]") == 5
+                assert all(media["data"] not in transcript for media in serialized_media)
+
+                for model in ("gemini-chat-test", "gemini-responses-test"):
+                    compact(model, tool_history)
+                    _, body = server.hits[-1]
+                    if model == "gemini-chat-test":
+                        parts = body["messages"][-1]["content"]
+                        images = [p["image_url"]["url"] for p in parts if p["type"] == "image_url"]
+                    else:
+                        parts = body["input"][0]["content"]
+                        images = [p["image_url"] for p in parts if p["type"] == "input_image"]
+                    assert images == [user_image, screenshot, computer_screenshot]
+                    combined_text = "".join(p.get("text", "") for p in parts)
+                    assert "Text after screenshot" in combined_text
+                    assert combined_text.count("[Attachment omitted from text transcript]") == 3
+                    assert all(media["data"] not in combined_text for media in serialized_media)
+
+                compact("native-alias", tool_history[1:])
+                assert server.hits[-1][1]["input"][1]["output"] == tool_history[2]["output"]
                 for model in ["native-alias", "vendor-native"]:
                     compact(model)
                     assert TRIGGER in server.hits[-1][1]["input"]

@@ -77,28 +77,81 @@ fn is_attachment(part: &Value) -> bool {
     )
 }
 
-fn omit_tool_output_attachments(output: &mut Value) {
-    if let Some(parts) = output.as_array_mut() {
-        for part in parts.iter_mut().filter(|part| is_attachment(part)) {
-            *part = json!(ATTACHMENT_PLACEHOLDER);
+#[derive(Default)]
+struct Transcript {
+    text: String,
+    parts: Vec<Value>,
+}
+
+impl Transcript {
+    fn flush_text(&mut self) {
+        if !self.text.is_empty() {
+            self.parts
+                .push(json!({"text":std::mem::take(&mut self.text)}));
         }
-    } else if is_attachment(output) {
-        *output = json!(ATTACHMENT_PLACEHOLDER);
+    }
+
+    fn attachment(&mut self, part: &Value, media_part: impl Fn(&Value) -> Option<Value>) {
+        if let Some(part) = media_part(part) {
+            self.flush_text();
+            self.parts.push(part);
+        } else {
+            self.text.push_str(ATTACHMENT_PLACEHOLDER);
+        }
+    }
+
+    fn tool_output(&mut self, output: &Value, media_part: impl Fn(&Value) -> Option<Value> + Copy) {
+        if let Some(parts) = output
+            .as_array()
+            .filter(|parts| parts.iter().any(is_attachment))
+        {
+            // Keep the surrounding structured results in order, but send each
+            // attachment as a separate part rather than serializing its bytes.
+            self.text.push('[');
+            for (index, part) in parts.iter().enumerate() {
+                if index != 0 {
+                    self.text.push(',');
+                }
+                if is_attachment(part) {
+                    self.attachment(part, media_part);
+                } else {
+                    self.text.push_str(&part.to_string());
+                }
+            }
+            self.text.push(']');
+        } else if is_attachment(output) {
+            self.attachment(output, media_part);
+        } else {
+            self.value(output);
+        }
+    }
+
+    fn value(&mut self, value: &Value) {
+        if let Some(text) = value.as_str() {
+            self.text.push_str(text);
+        } else {
+            self.text.push_str(&value.to_string());
+        }
     }
 }
 
-pub(crate) fn summary_request(payload: &mut Value) -> Result<(), String> {
+// Media-capable adapters can return native parts. Without media, the existing
+// Responses text message goes through the regular request conversion.
+pub(crate) fn summary_request(
+    payload: &mut Value,
+    media_part: impl Fn(&Value) -> Option<Value> + Copy,
+) -> Result<Option<Vec<Value>>, String> {
     if references_stored_history(payload) || has_opaque_history(payload) {
         return Err("Prompt compaction requires full readable input history".into());
     }
-    let mut transcript = String::new();
+    let mut transcript = Transcript::default();
     if let Some(instructions) = payload["instructions"].as_str().filter(|s| !s.is_empty()) {
-        transcript.push_str("\n[Session instructions]\n");
-        transcript.push_str(instructions);
+        transcript.text.push_str("\n[Session instructions]\n");
+        transcript.text.push_str(instructions);
     }
-    let history_start = transcript.len();
-    match payload.get_mut("input") {
-        Some(Value::String(text)) => transcript.push_str(text),
+    let history_start = transcript.text.len();
+    match payload.get("input") {
+        Some(Value::String(text)) => transcript.text.push_str(text),
         Some(Value::Array(items)) => {
             for item in items {
                 let kind = item["type"].as_str().unwrap_or("message");
@@ -107,22 +160,25 @@ pub(crate) fn summary_request(payload: &mut Value) -> Result<(), String> {
                         Some(role @ ("assistant" | "developer" | "system")) => role,
                         _ => "user",
                     };
-                    let start = transcript.len();
-                    transcript.push_str(&format!("\n[{role}]\n"));
-                    let content_start = transcript.len();
+                    let start = transcript.text.len();
+                    let parts_start = transcript.parts.len();
+                    transcript.text.push_str(&format!("\n[{role}]\n"));
+                    let content_start = transcript.text.len();
                     if let Some(text) = item["content"].as_str() {
-                        transcript.push_str(text);
+                        transcript.text.push_str(text);
                     } else if let Some(parts) = item["content"].as_array() {
                         for part in parts {
-                            if let Some(text) = part["text"].as_str() {
-                                transcript.push_str(text);
-                            } else if is_attachment(part) {
-                                transcript.push_str(ATTACHMENT_PLACEHOLDER);
+                            if is_attachment(part) {
+                                transcript.attachment(part, media_part);
+                            } else if let Some(text) = part["text"].as_str() {
+                                transcript.text.push_str(text);
                             }
                         }
                     }
-                    if transcript[content_start..].trim().is_empty() {
-                        transcript.truncate(start);
+                    if transcript.parts.len() == parts_start
+                        && transcript.text[content_start..].trim().is_empty()
+                    {
+                        transcript.text.truncate(start);
                     }
                 } else if kind.ends_with("_call")
                     || kind.ends_with("_call_output")
@@ -130,7 +186,7 @@ pub(crate) fn summary_request(payload: &mut Value) -> Result<(), String> {
                 {
                     let is_tool_output = kind.ends_with("_call_output");
                     // Include closed and still-pending tool history as data, not live calls.
-                    transcript.push_str(&format!("\n[{kind}]\n"));
+                    transcript.text.push_str(&format!("\n[{kind}]\n"));
                     for field in [
                         "name",
                         "call_id",
@@ -141,18 +197,15 @@ pub(crate) fn summary_request(payload: &mut Value) -> Result<(), String> {
                         "text",
                         "status",
                     ] {
-                        if let Some(value) = item.get_mut(field) {
+                        if let Some(value) = item.get(field) {
+                            transcript.text.push_str(field);
+                            transcript.text.push_str(": ");
                             if is_tool_output && field == "output" {
-                                omit_tool_output_attachments(value);
-                            }
-                            transcript.push_str(field);
-                            transcript.push_str(": ");
-                            if let Some(text) = value.as_str() {
-                                transcript.push_str(text);
+                                transcript.tool_output(value, media_part);
                             } else {
-                                transcript.push_str(&value.to_string());
+                                transcript.value(value);
                             }
-                            transcript.push('\n');
+                            transcript.text.push('\n');
                         }
                     }
                 }
@@ -160,7 +213,7 @@ pub(crate) fn summary_request(payload: &mut Value) -> Result<(), String> {
         }
         _ => {}
     }
-    if transcript[history_start..].trim().is_empty() {
+    if transcript.parts.is_empty() && transcript.text[history_start..].trim().is_empty() {
         return Err("Prompt compaction requires non-empty conversation history".into());
     }
     let root = payload
@@ -173,8 +226,13 @@ pub(crate) fn summary_request(payload: &mut Value) -> Result<(), String> {
         ) || (key == "max_output_tokens" && !value.is_null())
     });
     root.insert("instructions".into(), json!(SUMMARY_PROMPT));
-    root.insert("input".into(), json!([message(transcript)]));
-    Ok(())
+    if transcript.parts.is_empty() {
+        root.insert("input".into(), json!([message(transcript.text)]));
+        Ok(None)
+    } else {
+        transcript.flush_text();
+        Ok(Some(transcript.parts))
+    }
 }
 
 pub(crate) fn summary_response(
