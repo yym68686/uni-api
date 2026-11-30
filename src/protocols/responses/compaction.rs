@@ -147,15 +147,14 @@ pub(crate) fn summary_request(payload: &mut Value) -> Result<(), String> {
     let root = payload
         .as_object_mut()
         .ok_or("Invalid compaction request")?;
-    root.retain(|key, _| {
+    root.retain(|key, value| {
         matches!(
             key.as_str(),
             "model" | "stream" | "reasoning" | "reasoning_effort" | "service_tier"
-        )
+        ) || (key == "max_output_tokens" && !value.is_null())
     });
     root.insert("instructions".into(), json!(SUMMARY_PROMPT));
     root.insert("input".into(), json!([message(transcript)]));
-    root.insert("max_output_tokens".into(), json!(8192));
     Ok(())
 }
 

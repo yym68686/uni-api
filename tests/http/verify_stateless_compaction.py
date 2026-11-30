@@ -187,10 +187,10 @@ def verify(binary, native):
                         proc.terminate()
                         proc.wait(timeout=10)
 
-            def compact(model, items=None, stream=True, path="/v1/responses"):
+            def compact(model, items=None, stream=True, path="/v1/responses", **options):
                 history = items or [message("regression marker"), {"type": "custom_tool_call", "name": "patch", "input": "pending diff"}]
                 body = {"model": model, "stream": stream, "input": history + ([] if path.endswith("/compact") else [TRIGGER]),
-                        "tools": [{"type": "web_search"}], "text": {"format": {"type": "json_schema"}}}
+                        "tools": [{"type": "web_search"}], "text": {"format": {"type": "json_schema"}}, **options}
                 status, raw = call(path, body)
                 assert status == 200, (model, status, raw)
                 if stream and not path.endswith("/compact"):
@@ -228,11 +228,22 @@ def verify(binary, native):
                     assert "compaction_trigger" not in text and "pending diff" in text, (path, body)
                     assert "tools" not in body and "toolConfig" not in body and "text" not in body, body
                     assert "Summarize the supplied conversation" in text, (path, body)
+                    assert "maxOutputTokens" not in body.get("generationConfig", {}), (path, body)
+                    assert "max_output_tokens" not in body, (path, body)
+                    if path.startswith("/claude/"):
+                        assert body["max_tokens"] > 0, (path, body)
+                    else:
+                        assert "max_tokens" not in body, (path, body)
                 for model in ["native-alias", "vendor-native"]:
                     compact(model)
                     assert TRIGGER in server.hits[-1][1]["input"]
-                compact(GEMINI[1], stream=False, path="/v1/responses/compact")
+                compact(GEMINI[1], max_output_tokens=None)
+                assert "maxOutputTokens" not in server.hits[-1][1]["generationConfig"]
+                compact(GEMINI[1], max_output_tokens=997)
+                assert server.hits[-1][1]["generationConfig"]["maxOutputTokens"] == 997
+                compact(GEMINI[1], stream=False, path="/v1/responses/compact", max_output_tokens=1200)
                 assert ":generateContent" in server.hits[-1][0]
+                assert server.hits[-1][1]["generationConfig"]["maxOutputTokens"] == 1200
                 compact("public-text", stream=False, path="/v1/responses/compact")
                 assert server.hits[-1][0].endswith("/v1/responses") and server.hits[-1][1]["stream"]
                 for model in ("blank", "short", "false-tool", "claude-truncated", "cohere-truncated", "cloudflare-truncated"):
