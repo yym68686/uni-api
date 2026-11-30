@@ -234,6 +234,36 @@ def verify(binary, native):
                         assert body["max_tokens"] > 0, (path, body)
                     else:
                         assert "max_tokens" not in body, (path, body)
+                screenshot = "data:image/png;base64,c2NyZWVuc2hvdA=="
+                computer_screenshot = "data:image/png;base64,Y29tcHV0ZXI="
+                file_data = "data:application/pdf;base64,Zml4dHVyZQ=="
+                audio_data = "YXVkaW8="
+                tool_history = [
+                    {"type": "function_call", "call_id": "call_fixture", "name": "review",
+                     "arguments": '{"task":"inspect screenshot"}'},
+                    {"type": "function_call_output", "call_id": "call_fixture", "output": [
+                        {"type": "input_text", "text": "Text before screenshot"},
+                        {"type": "input_image", "image_url": screenshot},
+                        {"type": "input_file", "file_data": file_data},
+                        {"type": "input_audio", "input_audio": {"data": audio_data, "format": "wav"}},
+                        {"type": "input_text", "text": "Text after screenshot"},
+                    ]},
+                    {"type": "computer_call_output", "call_id": "call_computer",
+                     "output": {"type": "computer_screenshot", "image_url": computer_screenshot}},
+                    {"type": "function_call_output", "call_id": "call_text", "output": "Plain tool result"},
+                ]
+                compact(GEMINI[0], tool_history)
+                _, body = server.hits[-1]
+                transcript = body["contents"][0]["parts"][0]["text"]
+                assert "call_fixture" in transcript and "inspect screenshot" in transcript
+                assert transcript.index("Text before screenshot") < transcript.index("Text after screenshot")
+                assert "call_computer" in transcript and "Plain tool result" in transcript
+                assert transcript.count("[Attachment omitted from text transcript]") == 4
+                assert all(data not in transcript for data in (screenshot, computer_screenshot, file_data, audio_data))
+                assert "maxOutputTokens" not in body["generationConfig"]
+
+                compact("native-alias", tool_history)
+                assert server.hits[-1][1]["input"][1]["output"] == tool_history[1]["output"]
                 for model in ["native-alias", "vendor-native"]:
                     compact(model)
                     assert TRIGGER in server.hits[-1][1]["input"]
