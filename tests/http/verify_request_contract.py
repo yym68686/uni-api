@@ -53,7 +53,11 @@ def verify():
                 assert roles(row) == ['first', 'fallback'], row
                 assert row['wire_completed'], row
         with gateway(prefix+'-moderation', mixed=mixed, moderation=True) as (call, _):
-            assert roles(call('ok')) == ['moderator', 'first']
+            assert roles(call('ok')) == ['malformed-moderator', 'moderator', 'first']
+        with gateway(prefix+'-blocking-moderation', mixed=mixed, moderation=True, blocking_moderator=True) as (call, _):
+            blocked = call('ok')
+            assert blocked['status'] == 400, blocked
+            assert roles(blocked) == ['malformed-moderator', 'blocking-moderator']
         with gateway(prefix+'-nested', mixed=mixed, nested=True) as (call, _):
             assert call('ok')['status'] == 200
             denied = call('ok')

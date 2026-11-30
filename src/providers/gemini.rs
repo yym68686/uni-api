@@ -46,6 +46,14 @@ pub(crate) fn chat_to_gemini(
             continue;
         }
         if batch.pending() {
+            if role == "developer"
+                && message_index.checked_sub(1).is_some_and(|previous| {
+                    tool_image_resize_notice(message)
+                        .is_some_and(|notice| batch.annotate_result(&messages[previous], notice))
+                })
+            {
+                continue;
+            }
             return Err(super::gemini_tools::error(
                 &field,
                 "missing tool results before the next message",
@@ -155,6 +163,35 @@ pub(crate) fn chat_to_gemini(
     }
     apply_gemini_request_controls(&mut output, root, original_model);
     Ok(output)
+}
+
+fn tool_image_resize_notice(message: &Value) -> Option<&str> {
+    let content = message.get("content")?;
+    let text = match content.as_array().map(Vec::as_slice) {
+        Some([part]) if part["type"] == "text" => part["text"].as_str()?,
+        _ => content.as_str()?,
+    };
+    let lines = text
+        .strip_prefix("<image_resize_notice>\n")?
+        .strip_suffix("\n</image_resize_notice>")?;
+    fn image_size(value: &str) -> bool {
+        value.split_once('x').is_some_and(|(width, height)| {
+            width.parse::<u32>().is_ok() && height.parse::<u32>().is_ok()
+        })
+    }
+    let valid_line = |line: &str| -> Option<bool> {
+        let (image, size) = line
+            .strip_prefix("Image ")?
+            .split_once(" in the preceding tool output was resized from ")?;
+        let (index, count) = image.split_once(" of ")?;
+        let (original, resized) = size.strip_suffix(" pixels.")?.split_once(" to ")?;
+        Some(
+            (1..=count.parse::<u32>().ok()?).contains(&index.parse().ok()?)
+                && image_size(original)
+                && image_size(resized),
+        )
+    };
+    (!lines.is_empty() && lines.lines().all(|line| valid_line(line) == Some(true))).then_some(text)
 }
 
 // Responses conversion can omit unsupported items/parts. Never let such loss

@@ -62,6 +62,7 @@ fn responses_to_chat_request_inner(
                     continue;
                 }
                 match item_type {
+                    Some("reasoning") if gemini => continue,
                     Some("function_call") => {
                         let mut call = json!({
                             "id":item.get("call_id").or_else(|| item.get("id")).cloned().unwrap_or(Value::Null),

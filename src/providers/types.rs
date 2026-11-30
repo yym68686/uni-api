@@ -28,6 +28,7 @@ pub(crate) enum DownstreamProtocol {
 
 pub(crate) struct PreparedAttempt {
     pub(crate) dispatch: Option<crate::observability::timing::AttemptDispatch>,
+    pub(crate) provider_rate: Option<crate::runtime::scheduling::ProviderRateReservation>,
     pub(crate) method: Method,
     pub(crate) url: String,
     pub(crate) headers: HeaderMap,

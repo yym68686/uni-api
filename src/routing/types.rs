@@ -34,21 +34,12 @@ pub(crate) struct ResolvedRoute {
 }
 
 impl ResolvedRoute {
-    pub(crate) fn scan_limit(&self, original: usize) -> usize {
-        if self.preferred_count != 0 && self.preferred_count == self.providers.len() {
+    pub(crate) fn scan_limit(&self, original: usize, provider_count: usize) -> usize {
+        if self.preferred_count != 0 && self.preferred_count == provider_count {
             // A route may have tier-specific candidates but no standard fallback.
             return self.preferred_count;
         }
-        if self.preferred_count != 0
-            || self
-                .providers
-                .first()
-                .is_some_and(|provider| super::service_tier::is_standard(provider))
-        {
-            original.max(self.providers.len())
-        } else {
-            original
-        }
+        original.max(provider_count)
     }
 
     pub(crate) fn candidate_index(&self, cursor: usize, provider_count: usize) -> usize {

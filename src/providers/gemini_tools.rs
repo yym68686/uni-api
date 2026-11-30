@@ -144,6 +144,19 @@ impl Batch {
         !self.calls.is_empty()
     }
 
+    pub(crate) fn annotate_result(&mut self, message: &Value, notice: &str) -> bool {
+        let result = message["tool_call_id"]
+            .as_str()
+            .filter(|_| message["role"] == "tool")
+            .and_then(|id| self.indexes.get(id))
+            .and_then(|index| self.calls[*index].1.as_mut());
+        if let Some(result) = result {
+            result["functionResponse"]["response"]["image_resize_notice"] = json!(notice);
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn start(&mut self, tools: &[Value], field: &str) -> Result<Vec<Value>, String> {
         let mut parts = Vec::new();
         for (i, tool) in tools.iter().enumerate() {

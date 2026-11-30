@@ -60,7 +60,8 @@ class Peer(BaseHTTPRequestHandler):
             self.wfile.write(raw)
             return
         if case == 'omni-moderation-latest':
-            chunks, kind = [json.dumps({'results': [{'flagged': False}]}).encode()], 'application/json'
+            result = {} if role == 'malformed-moderator' else {'flagged': role == 'blocking-moderator'}
+            chunks, kind = [json.dumps({'results': [result]}).encode()], 'application/json'
         elif not body.get('stream'):
             payload = ({'id': 'chat_'+role, 'object': 'chat.completion', 'choices': [
                 {'index': 0, 'message': {'role': 'assistant', 'content': 'OK'}, 'finish_reason': 'stop'}]}
@@ -99,7 +100,7 @@ class Peer(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def gateway(name, engine='gpt', mixed=False, moderation=False, nested=False, algorithm='fixed_priority', mismatch=False, provider_preferences=None, wire_chat=False):
+def gateway(name, engine='gpt', mixed=False, moderation=False, nested=False, algorithm='fixed_priority', mismatch=False, provider_preferences=None, wire_chat=False, blocking_moderator=False):
     root = ROOT / name
     root.mkdir(exist_ok=True)
     peer = ThreadingHTTPServer(('127.0.0.1', 0), Peer)
@@ -119,9 +120,16 @@ def gateway(name, engine='gpt', mixed=False, moderation=False, nested=False, alg
     if mismatch:
         providers[0]['preferences']['post_body_parameter_overrides'] = {'stream': False}
     if moderation:
-        providers.append({'provider': 'moderator', 'engine': 'gpt', 'api': 'fixture-upstream',
-            'model': ['omni-moderation-latest'], 'base_url': f'http://127.0.0.1:{peer.server_port}/moderator/v1/moderations'})
-        chain.append('moderator/*')
+        roles = ['invalid-moderator', 'malformed-moderator']
+        if blocking_moderator:
+            roles.append('blocking-moderator')
+        roles.append('moderator')
+        for role in roles:
+            base = 'file:///v1/moderations' if role == 'invalid-moderator' else (
+                f'http://127.0.0.1:{peer.server_port}/{role}/v1/moderations')
+            providers.append({'provider': role, 'engine': 'gpt', 'api': 'fixture-upstream',
+                'model': ['omni-moderation-latest'], 'base_url': base})
+            chain.append(role + '/*')
     pref = {'AUTO_RETRY': 2, 'SCHEDULING_ALGORITHM': algorithm, 'ENABLE_MODERATION': moderation}
     keys = [{'api': 'fixture-key', 'model': chain, 'preferences': pref}]
     if nested:

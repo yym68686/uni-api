@@ -21,6 +21,30 @@ class Mock(BaseHTTPRequestHandler):
         self.rfile.read(int(self.headers['Content-Length']))
         role = self.path.split('/')[1]
         self.server.hits.append(role)
+        if role == 'healthy':
+            if self.path.endswith('/chat/completions'):
+                body = json.dumps({'id': 'chat_fixture', 'object': 'chat.completion', 'model': 'm',
+                                   'choices': [{'index': 0, 'finish_reason': 'stop', 'message': {
+                                       'role': 'assistant', 'content': 'healthy'}}]})
+                mime = 'application/json'
+            elif self.server.streaming:
+                payload = {'type': 'response.output_text.delta', 'output_index': 0,
+                           'content_index': 0, 'delta': 'healthy'}
+                done = {'type': 'response.completed', 'response': {
+                    'id': 'resp_fixture', 'object': 'response', 'model': 'm',
+                    'status': 'completed', 'output': []}}
+                body = ''.join(f'event: {e["type"]}\ndata: {json.dumps(e)}\n\n' for e in (payload, done))
+                mime = 'text/event-stream'
+            else:
+                body = json.dumps({'id': 'resp_fixture', 'object': 'response', 'model': 'm',
+                                   'status': 'completed', 'output': []})
+                mime = 'application/json'
+            self.send_response(200)
+            self.send_header('Content-Type', mime)
+            self.send_header('Content-Length', str(len(body.encode())))
+            self.end_headers()
+            self.wfile.write(body.encode())
+            return
         status = 403 if role == 'r16' or self.server.remapped else 401
         raw = json.dumps({'error': {'message': 'fixture quota' if status == 403 else 'Invalid token.',
                                    'type': 'upstream_error'}}).encode()
@@ -33,10 +57,11 @@ class Mock(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
 
-def verify(binary, stream, hedging, local_only=False, remapped=False):
+def verify(binary, stream, hedging, local_only=False, remapped=False, native=False, weighted=False):
     server = ThreadingHTTPServer(('127.0.0.1', 0), Mock)
     server.facts, server.hits = [], []
     server.remapped = remapped
+    server.streaming = stream
     threading.Thread(target=server.serve_forever, daemon=True).start()
     with tempfile.TemporaryDirectory(prefix='uni-route-skips-') as directory:
         root, port = Path(directory), free_port()
@@ -52,6 +77,33 @@ def verify(binary, stream, hedging, local_only=False, remapped=False):
                            'SCHEDULING_ALGORITHM': 'fixed_priority'}}],
             'preferences': {'unknown_upstream_400_retries': 0,
                             'hedging': {'enabled': hedging, 'max_inflight_attempts': 2}}}
+        if native:
+            def native_provider(name, **fields):
+                return {'provider': name, 'engine': 'gpt', 'api': 'fixture-upstream-secret',
+                        'base_url': f'http://127.0.0.1:{server.server_port}/{name}/v1/responses',
+                        'model': ['m'], **fields}
+            config['providers'] = [
+                dict(native_provider('bad-oauth'), engine='codex', api='fixture-id,'),
+                native_provider('bad-header', preferences={
+                    'headers': {'x-fixture': 'invalid\nvalue'}, 'api_key_rate_limit': '1/min'}),
+                dict(native_provider('bad-url'), base_url='file:///v1/responses'),
+                native_provider('bad-proxy', preferences={'proxy': 'http://[invalid'}),
+                native_provider('healthy'),
+            ]
+            config['api_keys'][0]['preferences']['AUTO_RETRY'] = False
+        if weighted:
+            base = f'http://127.0.0.1:{server.server_port}'
+            config['providers'] = [
+                {'provider': 'bad-header', 'engine': 'gpt', 'api': 'fixture-upstream-secret', 'model': ['m'],
+                 'base_url': f'{base}/bad-header/v1/chat/completions',
+                 'preferences': {'headers': {'x-fixture': 'invalid\nvalue'}, 'api_key_rate_limit': '1/min'}},
+                {'provider': 'bad-url', 'engine': 'gpt', 'api': 'fixture-upstream-secret', 'model': ['m'],
+                 'base_url': 'file:///v1/chat/completions'},
+                {'provider': 'healthy', 'engine': 'gpt', 'api': 'fixture-upstream-secret', 'model': ['m'],
+                 'base_url': f'{base}/healthy/v1/chat/completions'},
+            ]
+            config['api_keys'][0].update(weights={'bad-header/*': 1, 'bad-url/*': 1},
+                preferences={'AUTO_RETRY': False, 'SCHEDULING_ALGORITHM': 'weighted_round_robin'})
         (root/'config.json').write_text(json.dumps(config))
         env = {k: v for k, v in os.environ.items() if k in ('PATH', 'HOME', 'TMPDIR', 'LANG', 'DYLD_LIBRARY_PATH')}
         env.update(PORT=str(port), DISABLE_DATABASE='true', UNI_API_CONFIG_PATH=str(root/'config.json'),
@@ -59,11 +111,12 @@ def verify(binary, stream, hedging, local_only=False, remapped=False):
             RUST_REQUEST_SPOOL_DIRECTORY=str(root/'spool'), RUST_REQUEST_SPOOL_DISK_RESERVE_BPS='0', RUST_REQUEST_SPOOL_INODE_RESERVE_BPS='0',
             FACTS_INGEST_URL=f'http://127.0.0.1:{server.server_port}/facts', FACTS_INGEST_TOKEN='fixture', FACTS_SPOOL_DIR=str(root/'facts'),
             NO_PROXY='127.0.0.1,localhost')
-        def call(body=None):
+        def call(body=None, request_id='route-skips'):
             conn = http.client.HTTPConnection('127.0.0.1', port, timeout=15)
-            conn.request('GET' if body is None else 'POST', '/healthz' if body is None else '/v1/chat/completions',
+            endpoint = '/v1/responses' if native else '/v1/chat/completions'
+            conn.request('GET' if body is None else 'POST', '/healthz' if body is None else endpoint,
                          None if body is None else json.dumps(body),
-                         {'Authorization': 'Bearer fixture-client', 'Content-Type': 'application/json', 'X-Request-ID': 'route-skips'})
+                         {'Authorization': 'Bearer fixture-client', 'Content-Type': 'application/json', 'X-Request-ID': request_id})
             response = conn.getresponse()
             status, raw = response.status, response.read()
             conn.close()
@@ -77,6 +130,32 @@ def verify(binary, stream, hedging, local_only=False, remapped=False):
                     except OSError: pass
                     time.sleep(.05)
                 else: raise AssertionError('local gateway did not become ready')
+                if native or weighted:
+                    request_ids = ('fallback-first', 'fallback-second')
+                    for request_id in request_ids:
+                        payload = {'model': 'm', 'stream': stream}
+                        if native:
+                            payload['input'] = 'hello'
+                        else:
+                            payload['messages'] = [{'role': 'user', 'content': 'hello'}]
+                        status, raw = call(payload, request_id)
+                        assert status == 200 and (b'resp_fixture' if native else b'chat_fixture') in raw, (status, raw, server.hits,
+                            [line for line in (root/'runtime.log').read_text().splitlines()
+                             if request_id in line and '"event_type":"routing_attempt"' in line])
+                    log.flush()
+                    events = [json.loads(line) for line in (root/'runtime.log').read_text().splitlines()
+                              if line.startswith('{')]
+                    for request_id in request_ids:
+                        skips = [e.get('skip_reason') for e in events
+                                 if e.get('request_id') == request_id and e.get('attempt_outcome') == 'skipped']
+                        if native:
+                            assert skips == ['codex_oauth_resolution_failed', 'native_headers_invalid',
+                                             'upstream_url_invalid', 'upstream_proxy_invalid'], skips
+                        else:
+                            assert sorted(skips) == ['attempt_build_failed', 'upstream_url_invalid'], skips
+                    assert server.hits == ['healthy', 'healthy'], server.hits
+                    print(f'PASS local failures preserve the single send and provider rate budget, native={native}, stream={stream}, weighted={weighted}')
+                    return
                 body = {'model': 'm', 'stream': stream, 'messages': [
                     {'role': 'assistant', 'tool_calls': [{'id': 'call_g2_invalid.1', 'type': 'function',
                         'function': {'name': 'fixture', 'arguments': '{}'}}]},
@@ -123,3 +202,6 @@ if __name__ == '__main__':
         verify(binary, stream, hedging)
         verify(binary, stream, hedging, local_only=True)
         verify(binary, stream, hedging, remapped=True)
+    for stream in (False, True):
+        verify(binary, stream, False, native=True)
+    verify(binary, False, False, weighted=True)

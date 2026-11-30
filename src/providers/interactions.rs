@@ -467,6 +467,7 @@ pub(crate) fn prepare(
     );
     Ok(PreparedAttempt {
         dispatch: None,
+        provider_rate: None,
         method: Method::POST,
         url: url.into(),
         headers,

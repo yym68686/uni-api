@@ -60,6 +60,8 @@ type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Sen
 pub(crate) struct Plan {
     #[serde(skip)]
     pub(crate) dispatch: Option<crate::observability::timing::AttemptDispatch>,
+    #[serde(skip)]
+    pub(crate) provider_rate: Option<crate::runtime::scheduling::ProviderRateReservation>,
     pub(crate) attempt_id: String,
     pub(crate) url: String,
     pub(crate) headers: HashMap<String, String>,
@@ -379,14 +381,6 @@ pub async fn serve_native(
                 release_owner(&mut idempotency_owner).await;
                 return upstream_error::response(status);
             }
-            Err(error) if error == "native-codex-oauth-fallback" => {
-                route.emit_internal_failure(502, "native_codex_oauth_fallback", &error);
-                release_owner(&mut idempotency_owner).await;
-                return json_error(
-                    StatusCode::BAD_GATEWAY,
-                    "Native route encountered unsupported Codex OAuth",
-                );
-            }
             Err(error) => {
                 route.emit_internal_failure(400, "native_plan_error", &error);
                 release_owner(&mut idempotency_owner).await;
@@ -658,19 +652,25 @@ async fn send_native_nonstream_attempt(
     if let Some(total) = positive_duration(plan.total_timeout_seconds) {
         request = request.timeout(total);
     }
+    let request = request
+        .build()
+        .map_err(|_| "native upstream request could not be built")?;
+    if let Some(rate) = &plan.provider_rate {
+        rate.commit();
+    }
     if let Some(dispatch) = &plan.dispatch {
         dispatch.billing.target(&plan.url, &billing_secret);
         dispatch.record(&state.channel_metrics);
     }
     let observation_started = tokio::time::Instant::now();
     let response = if let Some(timeout) = timeout {
-        tokio::time::timeout(timeout, request.send())
+        tokio::time::timeout(timeout, client.execute(request))
             .await
             .map_err(|_| "upstream non-streaming response timed out".to_owned())?
             .map_err(|error| format!("upstream non-streaming request failed: {error}"))?
     } else {
-        request
-            .send()
+        client
+            .execute(request)
             .await
             .map_err(|error| format!("upstream non-streaming request failed: {error}"))?
     };
@@ -896,12 +896,17 @@ async fn preflight_attempt_with_trigger(
     let request = client
         .post(&plan.url)
         .headers(headers)
-        .body(plan.body.clone());
+        .body(plan.body.clone())
+        .build()
+        .map_err(|_| "native upstream request could not be built")?;
+    if let Some(rate) = &plan.provider_rate {
+        rate.commit();
+    }
     if let Some(dispatch) = &plan.dispatch {
         dispatch.billing.target(&plan.url, &billing_secret);
         dispatch.record(&state.channel_metrics);
     }
-    let mut request_future = Box::pin(request.send());
+    let mut request_future = Box::pin(client.execute(request));
     let mut hedge_triggered = false;
     let response = if let Some(trigger) = trigger {
         let first_can_trigger = first_deadline.is_some_and(|first| {
@@ -2823,6 +2828,7 @@ mod tests {
     fn test_active(engine: &str) -> ActiveAttempt {
         let plan = Plan {
             dispatch: None,
+            provider_rate: None,
             attempt_id: "attempt-1".into(),
             url: "http://provider.example/v1/responses".into(),
             headers: HashMap::new(),

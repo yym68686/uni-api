@@ -479,18 +479,25 @@ pub(crate) async fn run_moderation_preflight(
         "Moderation preflight did not reach an upstream provider",
     );
     for provider in &resolved.route.providers {
+        if !state
+            .runtime
+            .channel_enabled(&resolved.caller.token, model, &provider.name)
+            .await
+        {
+            continue;
+        }
         let Some(original_model) = provider.models.get(model).cloned() else {
             continue;
         };
-        let provider_key = match state
+        let (provider_key, provider_rate) = match state
             .runtime
             .select_provider_key(provider, &original_model)
             .await
         {
-            ProviderKeySelection::Selected(key) => key,
+            ProviderKeySelection::Selected(key, rate) => (key, rate),
             _ => continue,
         };
-        let prepared = build_attempt(
+        let Ok(mut prepared) = build_attempt(
             provider,
             &provider_key,
             model,
@@ -501,38 +508,27 @@ pub(crate) async fn run_moderation_preflight(
             headers,
             &input,
             &request_id(headers),
-        )
-        .map_err(|error| json_error(StatusCode::BAD_REQUEST, &error))?;
-        match send_attempt(
-            state,
-            provider,
-            prepared,
-            headers,
-            "/v1/moderations",
-            None,
-            None,
-        )
-        .await
-        {
+        ) else {
+            continue;
+        };
+        prepared.provider_rate = provider_rate;
+        match send_attempt(state, provider, prepared, headers, "/v1/moderations").await {
             Ok(success) => {
-                let bytes = to_bytes(success.response.into_body(), 4 * 1024 * 1024)
-                    .await
-                    .map_err(|error| {
-                        json_error(
-                            StatusCode::BAD_GATEWAY,
-                            &format!("Read moderation response failed: {error}"),
-                        )
-                    })?;
-                let response = serde_json::from_slice::<Value>(&bytes).map_err(|error| {
-                    json_error(
+                let flagged = match to_bytes(success.response.into_body(), 4 * 1024 * 1024).await {
+                    Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+                        .ok()
+                        .and_then(|value| {
+                            value.pointer("/results/0/flagged").and_then(Value::as_bool)
+                        }),
+                    Err(_) => None,
+                };
+                let Some(flagged) = flagged else {
+                    last_error = json_error(
                         StatusCode::BAD_GATEWAY,
-                        &format!("Decode moderation response failed: {error}"),
-                    )
-                })?;
-                let flagged = response
-                    .pointer("/results/0/flagged")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                        "Invalid upstream moderation response",
+                    );
+                    continue;
+                };
                 if flagged {
                     return Err(json_error(
                         StatusCode::BAD_REQUEST,

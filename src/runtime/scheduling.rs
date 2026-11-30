@@ -7,7 +7,7 @@ use crate::runtime::state::GatewayRuntime;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 use tokio::sync::Mutex;
 
@@ -61,40 +61,37 @@ mod admission_tests {
             .unwrap(),
             Arc::new(AtomicUsize::new(0)),
         );
-        let available = || request.admit_provider_repair(&provider, "model", "key");
-        assert!(available().await);
+        let available = || request.reserve_provider_repair(&provider, "model", "key");
+        assert!(available().await.is_ok());
         runtime.scheduling.channel_cooldowns.lock().await.insert(
             ("repair-provider".into(), "model".into()),
             tokio::time::Instant::now() + Duration::from_secs(60),
         );
-        assert!(!available().await);
+        assert!(available().await.is_err());
         runtime.scheduling.channel_cooldowns.lock().await.clear();
         runtime.scheduling.key_cooldowns.lock().await.insert(
             ("repair-provider".into(), "key".into()),
             tokio::time::Instant::now() + Duration::from_secs(60),
         );
-        assert!(!available().await);
-        assert!(
-            request
-                .admit_provider_repair(&provider, "model", "other")
-                .await
-        );
+        assert!(available().await.is_err());
+        assert!(request
+            .reserve_provider_repair(&provider, "model", "other")
+            .await
+            .is_ok());
         assert_eq!(provider.cursor.load(Ordering::Relaxed), 0);
         let mut rated = (*provider).clone();
         rated.preferences = Arc::new(serde_json::Map::from_iter([(
             "api_key_rate_limit".into(),
             serde_json::json!("1/min"),
         )]));
-        assert!(
-            request
-                .admit_provider_repair(&rated, "model", "rated-key")
-                .await
-        );
-        assert!(
-            !request
-                .admit_provider_repair(&rated, "model", "rated-key")
-                .await
-        );
+        let reserve = || request.reserve_provider_repair(&rated, "model", "rated-key");
+        let cancelled = reserve().await.unwrap().unwrap();
+        assert!(reserve().await.is_err());
+        drop(cancelled);
+        let dispatched = reserve().await.unwrap().unwrap();
+        dispatched.commit();
+        drop(dispatched);
+        assert!(reserve().await.is_err());
         assert_eq!(rated.cursor.load(Ordering::Relaxed), 0);
     }
 }
@@ -105,21 +102,86 @@ pub(crate) type RouteFailureHistory = HashMap<RouteKey, VecDeque<tokio::time::In
 
 pub(crate) type RateWindows = HashMap<(String, u64), VecDeque<tokio::time::Instant>>;
 
+type ProviderRateWindows = std::sync::Mutex<HashMap<(Arc<str>, u64), ProviderRateWindow>>;
+
+#[derive(Default)]
+struct ProviderRateWindow {
+    pending: usize,
+    dispatched: VecDeque<tokio::time::Instant>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ProviderRateReservation(Arc<RateReservation>);
+
+struct RateReservation {
+    windows: Arc<ProviderRateWindows>,
+    bucket: Arc<str>,
+    periods: Vec<u64>,
+    finished: Once,
+}
+
+impl std::fmt::Debug for ProviderRateReservation {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("ProviderRateReservation")
+    }
+}
+
+impl ProviderRateReservation {
+    pub(crate) fn commit(&self) {
+        self.0.finish(true);
+    }
+}
+
+impl RateReservation {
+    fn finish(&self, dispatched: bool) {
+        self.finished.call_once(|| {
+            let mut windows = self.windows.lock().unwrap();
+            let now = tokio::time::Instant::now();
+            for period in &self.periods {
+                let window = windows.get_mut(&(self.bucket.clone(), *period)).unwrap();
+                window.pending -= 1;
+                if dispatched {
+                    window.dispatched.push_back(now);
+                }
+            }
+        });
+    }
+}
+
+impl Drop for RateReservation {
+    fn drop(&mut self) {
+        self.finish(false);
+    }
+}
+
 pub(crate) enum ProviderKeySelection {
-    Selected(String),
+    Selected(String, Option<ProviderRateReservation>),
     NoProviderKey,
     ChannelCooling,
     AllKeysCooling,
+    KeysRateLimited,
+}
+
+impl ProviderKeySelection {
+    pub(crate) fn skip_reason(&self) -> &'static str {
+        match self {
+            Self::NoProviderKey => "provider_has_no_api_keys",
+            Self::ChannelCooling => "provider_channel_cooldown",
+            Self::AllKeysCooling => "provider_keys_cooldown",
+            Self::KeysRateLimited => "provider_keys_rate_limited",
+            Self::Selected(..) => unreachable!(),
+        }
+    }
 }
 
 impl GatewayRuntime {
     /// A same-key protocol repair is a new send, but must not advance key scheduling.
-    pub(crate) async fn admit_provider_repair(
+    pub(crate) async fn reserve_provider_repair(
         &self,
         provider: &Provider,
         original_model: &str,
         key: &str,
-    ) -> bool {
+    ) -> Result<Option<ProviderRateReservation>, ()> {
         let now = tokio::time::Instant::now();
         let channel_cooling = self
             .scheduling
@@ -129,7 +191,7 @@ impl GatewayRuntime {
             .get(&(provider.name.to_string(), original_model.to_owned()))
             .is_some_and(|until| *until > now);
         if channel_cooling {
-            return false;
+            return Err(());
         }
         let key_available = self
             .scheduling
@@ -139,14 +201,14 @@ impl GatewayRuntime {
             .get(&(provider.name.to_string(), key.to_owned()))
             .is_none_or(|until| *until <= now);
         if !key_available {
-            return false;
+            return Err(());
         }
         match parse_rate_limits(
             provider.preferences.get("api_key_rate_limit"),
             Some(original_model),
         ) {
-            Some(rules) => self.admit_provider_rate(provider, key, &rules).await,
-            None => true,
+            Some(rules) => self.reserve_provider_rate(provider, key, &rules),
+            None => Ok(None),
         }
     }
 
@@ -159,7 +221,7 @@ impl GatewayRuntime {
             && provider.client_email.is_some()
             && provider.private_key.is_some()
         {
-            return ProviderKeySelection::Selected(String::new());
+            return ProviderKeySelection::Selected(String::new(), None);
         }
         if provider.api_keys.is_empty() {
             return ProviderKeySelection::NoProviderKey;
@@ -183,7 +245,6 @@ impl GatewayRuntime {
             .unwrap_or("round_robin")
             .trim()
             .to_ascii_lowercase();
-        let cooldowns = self.scheduling.key_cooldowns.lock().await;
         let mut candidates = (0..provider.api_keys.len()).collect::<Vec<_>>();
         if algorithm == "fixed_priority" || algorithm == "priority" {
             // preserve configured order
@@ -196,7 +257,11 @@ impl GatewayRuntime {
             let start = provider.cursor.fetch_add(1, Ordering::Relaxed) % provider.api_keys.len();
             candidates.rotate_left(start);
         }
-        drop(cooldowns);
+        let rules = parse_rate_limits(
+            provider.preferences.get("api_key_rate_limit"),
+            Some(original_model),
+        );
+        let mut refused_rate = false;
         for index in candidates {
             let key = provider.api_keys[index].clone();
             let cooling = self
@@ -209,17 +274,23 @@ impl GatewayRuntime {
             if cooling {
                 continue;
             }
-            if let Some(rules) = parse_rate_limits(
-                provider.preferences.get("api_key_rate_limit"),
-                Some(original_model),
-            ) {
-                if !self.admit_provider_rate(provider, &key, &rules).await {
-                    continue;
-                }
-            }
-            return ProviderKeySelection::Selected(key);
+            let reservation = match rules.as_deref() {
+                Some(rules) => match self.reserve_provider_rate(provider, &key, rules) {
+                    Ok(reservation) => reservation,
+                    Err(()) => {
+                        refused_rate = true;
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            return ProviderKeySelection::Selected(key, reservation);
         }
-        ProviderKeySelection::AllKeysCooling
+        if refused_rate {
+            ProviderKeySelection::KeysRateLimited
+        } else {
+            ProviderKeySelection::AllKeysCooling
+        }
     }
 
     pub(crate) async fn cool_failed_route(&self, failure: FailedRoute<'_>) {
@@ -310,40 +381,48 @@ impl GatewayRuntime {
         }
     }
 
-    async fn admit_provider_rate(
+    fn reserve_provider_rate(
         &self,
         provider: &Provider,
         key: &str,
         rules: &[(usize, u64)],
-    ) -> bool {
+    ) -> Result<Option<ProviderRateReservation>, ()> {
+        let mut periods = rules
+            .iter()
+            .map(|&(_, seconds)| seconds)
+            .filter(|&s| s > 0)
+            .collect::<Vec<_>>();
+        if periods.is_empty() {
+            return Ok(None);
+        }
+        periods.sort_unstable();
+        periods.dedup();
+        let bucket: Arc<str> = format!("provider:{}:{}", provider.name, key).into();
+        let mut buckets = self.scheduling.provider_windows.lock().unwrap();
         let now = tokio::time::Instant::now();
-        let mut buckets = self.scheduling.provider_windows.lock().await;
-        for (limit, seconds) in rules {
-            if *seconds == 0 {
-                continue;
-            }
-            let bucket = format!("provider:{}:{}", provider.name, key);
-            let queue = buckets.entry((bucket, *seconds)).or_default();
-            let window = Duration::from_secs(*seconds);
-            while queue
+        for &(limit, seconds) in rules.iter().filter(|&&(_, seconds)| seconds > 0) {
+            let window = buckets.entry((bucket.clone(), seconds)).or_default();
+            let duration = Duration::from_secs(seconds);
+            while window
+                .dispatched
                 .front()
-                .is_some_and(|started| now.duration_since(*started) >= window)
+                .is_some_and(|started| now.duration_since(*started) >= duration)
             {
-                queue.pop_front();
+                window.dispatched.pop_front();
             }
-            if queue.len() >= *limit {
-                return false;
-            }
-        }
-        for (_, seconds) in rules {
-            if *seconds > 0 {
-                buckets
-                    .entry((format!("provider:{}:{}", provider.name, key), *seconds))
-                    .or_default()
-                    .push_back(now);
+            if window.pending + window.dispatched.len() >= limit {
+                return Err(());
             }
         }
-        true
+        for period in &periods {
+            buckets.get_mut(&(bucket.clone(), *period)).unwrap().pending += 1;
+        }
+        Ok(Some(ProviderRateReservation(Arc::new(RateReservation {
+            windows: self.scheduling.provider_windows.clone(),
+            bucket,
+            periods,
+            finished: Once::new(),
+        }))))
     }
 
     pub(crate) async fn reset_route_failure(&self, provider: &Provider, original_model: &str) {
@@ -515,8 +594,15 @@ pub(crate) struct SchedulingState {
     pub(crate) channel_cooldowns: Arc<Mutex<HashMap<(String, String), tokio::time::Instant>>>,
     pub(crate) route_failures: Arc<Mutex<RouteFailureHistory>>,
     pub(crate) client_windows: Arc<Mutex<RateWindows>>,
-    pub(crate) provider_windows: Arc<Mutex<RateWindows>>,
+    provider_windows: Arc<ProviderRateWindows>,
     pub(crate) routing_cursors: Arc<Mutex<HashMap<(String, String), usize>>>,
+}
+
+#[cfg(test)]
+impl SchedulingState {
+    pub(crate) fn provider_windows_empty(&self) -> bool {
+        self.provider_windows.lock().unwrap().is_empty()
+    }
 }
 
 // Match channel-first inheritance and preserve the existing special zero

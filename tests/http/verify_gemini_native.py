@@ -354,6 +354,49 @@ def verify(binary):
                     assert status == 400 and json.loads(raw)['error']['code'] == 'gemini_tool_history', (status, raw)
                     assert not upstream.hits, upstream.hits
                 print('Responses companion history compatibility passed for Gemini, OpenRouter and native Responses')
+                resize_notice = (
+                    '<image_resize_notice>\n'
+                    'Image 1 of 1 in the preceding tool output was resized from 390x2893 to 276x2048 pixels.\n'
+                    '</image_resize_notice>'
+                )
+                parallel_history = paired_history[:-1] + [
+                    {'type': 'function_call', 'name': 'lookup', 'call_id': 'call_image',
+                     'arguments': '{}'},
+                    {'type': 'function_call', 'name': 'lookup', 'call_id': 'call_next',
+                     'arguments': '{}'},
+                    {'type': 'function_call_output', 'call_id': 'call_image', 'output': 'image result'},
+                    {'type': 'function_call_output', 'call_id': 'call_next', 'output': 'next result'},
+                ] + paired_history[-1:]
+                with_resize_notice = parallel_history[:4] + [
+                    {'type': 'reasoning', 'summary': []},
+                    *parallel_history[4:6],
+                    {'role': 'developer', 'content': [{'type': 'input_text', 'text': resize_notice}]},
+                    companion_output,
+                    *parallel_history[6:],
+                ]
+                wires = []
+                for history in [parallel_history, with_resize_notice]:
+                    upstream.hits.clear()
+                    status, _, raw = call('/v1/responses', {
+                        'model': 'gemini', 'input': history, 'stream': True,
+                    }, 'bearer')
+                    assert status == 200 and decode(raw)[-1]['type'] == 'response.completed', (status, raw)
+                    assert len(upstream.hits) == 1, upstream.hits
+                    wires.append(upstream.hits[0][1])
+                before, after = wires
+                assert before['contents'][:3] == after['contents'][:3], wires
+                results = after['contents'][4]['parts']
+                assert [part['functionResponse']['id'] for part in results] == ['call_image', 'call_next'], results
+                assert results[0]['functionResponse']['response'].pop('image_resize_notice') == resize_notice
+                assert before == after, wires
+                upstream.hits.clear()
+                arbitrary_developer = dict(with_resize_notice[7], content='Arbitrary developer instruction')
+                status, _, raw = call('/v1/responses', {
+                    'model': 'gemini', 'input': with_resize_notice[:7] + [arbitrary_developer] + with_resize_notice[8:],
+                }, 'bearer')
+                assert status == 400 and json.loads(raw)['error']['code'] == 'gemini_tool_history', (status, raw)
+                assert not upstream.hits, upstream.hits
+                print('Gemini parallel tool batches preserve image-resize notices and the prior wire prefix')
                 for streaming in [False, True]:
                     status,_,raw=call('/v1/responses',{'model':'gemini','input':'truncated','stream':streaming},'bearer')
                     response=decode(raw)[-1]['response'] if streaming else json.loads(raw)

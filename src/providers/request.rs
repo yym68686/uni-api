@@ -278,6 +278,7 @@ pub(crate) fn build_attempt(
         };
         return Ok(PreparedAttempt {
             dispatch: None,
+            provider_rate: None,
             method: method.clone(),
             url,
             headers,
@@ -928,6 +929,7 @@ pub(crate) fn build_attempt(
     };
     Ok(PreparedAttempt {
         dispatch: None,
+        provider_rate: None,
         method: outgoing_method,
         url,
         headers,

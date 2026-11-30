@@ -347,7 +347,7 @@ mod tests {
         })).unwrap(), Arc::new(AtomicUsize::new(0)));
         let mut headers = HeaderMap::new();
         headers.insert("x-api-key", "private-upstream-key".parse().unwrap());
-        let p = PreparedAttempt { dispatch:None, method:Method::POST,
+        let p = PreparedAttempt { dispatch:None, provider_rate: None, method:Method::POST,
             url:"https://supplier.invalid/v1/messages".into(),headers,
             body:AttemptBody::Json(serde_json::to_vec(&json!({"model":"claude","stream":true,"max_tokens":24,
                 "system":[{"type":"text","text":"reference ".repeat(1000),"cache_control":{"type":"ephemeral","ttl":"5m"}}],

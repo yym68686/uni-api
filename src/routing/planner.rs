@@ -328,26 +328,29 @@ impl GatewayRuntime {
             api_key.weights.as_ref(),
             &algorithm,
         );
-        if scheduled.is_empty() {
-            scheduled = providers;
-        }
         if algorithm == "random" {
             shuffle_providers(
                 &mut scheduled,
                 scheduling_seed(&api_key.token, request_model),
             );
-            return scheduled;
+        } else if algorithm != "fixed_priority" && scheduled.len() > 1 {
+            let mut cursors = self.scheduling.routing_cursors.lock().await;
+            let cursor = cursors
+                .entry((api_key.token.to_string(), request_model.to_owned()))
+                .or_insert(0);
+            let start = *cursor % scheduled.len();
+            *cursor = (start + 1) % scheduled.len();
+            scheduled.rotate_left(start);
         }
-        if algorithm == "fixed_priority" || scheduled.len() <= 1 {
-            return scheduled;
-        }
-        let mut cursors = self.scheduling.routing_cursors.lock().await;
-        let cursor = cursors
-            .entry((api_key.token.to_string(), request_model.to_owned()))
-            .or_insert(0);
-        let start = *cursor % scheduled.len();
-        *cursor = (start + 1) % scheduled.len();
-        scheduled.rotate_left(start);
+        // Weights determine the first choice. Give each eligible channel one
+        // place in the fallback order, including channels without a weight.
+        let mut seen = BTreeSet::new();
+        scheduled.retain(|provider| seen.insert(provider.name.clone()));
+        scheduled.extend(providers.into_iter().filter(|provider| {
+            !seen.contains(&provider.name)
+                && provider_weight(provider, request_model, &api_key.weights)
+                    .is_none_or(|value| positive_weight(value).is_some())
+        }));
         scheduled
     }
 }
@@ -739,12 +742,8 @@ pub(crate) fn weighted_provider_sequence(
     let weighted = providers
         .iter()
         .filter_map(|provider| {
-            let exact = format!("{}/{request_model}", provider.name);
-            let wildcard = format!("{}/*", provider.name);
-            let weight = weights
-                .get(&exact)
-                .or_else(|| weights.get(&wildcard))
-                .and_then(positive_weight)?;
+            let weight =
+                provider_weight(provider, request_model, weights).and_then(positive_weight)?;
             Some((provider.clone(), weight))
         })
         .collect::<Vec<_>>();
@@ -756,6 +755,16 @@ pub(crate) fn weighted_provider_sequence(
         "lottery" => lottery_sequence(&weighted, scheduling_seed("lottery", request_model)),
         _ => weighted.into_iter().map(|(provider, _)| provider).collect(),
     }
+}
+
+fn provider_weight<'a>(
+    provider: &Provider,
+    request_model: &str,
+    weights: &'a Map<String, Value>,
+) -> Option<&'a Value> {
+    weights
+        .get(&format!("{}/{request_model}", provider.name))
+        .or_else(|| weights.get(&format!("{}/*", provider.name)))
 }
 
 pub(crate) fn positive_weight(value: &Value) -> Option<usize> {

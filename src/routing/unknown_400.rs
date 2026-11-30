@@ -52,9 +52,6 @@ impl Budget {
             ..Self::default()
         }
     }
-    pub(crate) fn enabled(&self) -> bool {
-        self.limit > 0
-    }
     pub(crate) fn can_plan(&self) -> bool {
         !self.restricted || self.pending
     }
@@ -64,16 +61,6 @@ impl Budget {
     pub(crate) fn sent(&self) -> usize {
         self.sent
     }
-    /// Global 400 allowance is independent of AUTO_RETRY for other failures.
-    /// Cooling/skipped channels do not spend the allowance.
-    pub(crate) fn scan_limit(&self, ordinary_limit: usize, providers: usize) -> usize {
-        if self.enabled() {
-            ordinary_limit.max(providers)
-        } else {
-            ordinary_limit
-        }
-    }
-
     pub(crate) fn can_attempt(&self, ordinary_limit: usize) -> bool {
         self.sent < MAX_UPSTREAM_ATTEMPTS
             && self.can_plan()
@@ -187,7 +174,6 @@ mod tests {
         b.dispatch("a", "r", "r1");
         for n in 1..=3 {
             assert!(b.failure(true, true));
-            assert_eq!(b.scan_limit(1, 5), 5);
             assert!(!b.may_dispatch("a"));
             let channel = format!("b{n}");
             assert!(b.may_dispatch(&channel));

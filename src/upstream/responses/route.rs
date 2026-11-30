@@ -224,10 +224,17 @@ impl ResponsesRoute {
                 .store
                 .channel_enabled(&self.api_key.token, &self.request_model, &provider.name)
                 .await
-                || !self.store.admit_provider_repair(provider, model, key).await
             {
                 return self.has_attempts_remaining();
             }
+            let Ok(rate) = self
+                .store
+                .reserve_provider_repair(provider, model, key)
+                .await
+            else {
+                return self.has_attempts_remaining();
+            };
+            plan.provider_rate = rate;
         }
         let Some(mut observation) = self.last_attempt.clone() else {
             return retryable;
@@ -293,10 +300,10 @@ impl ResponsesRoute {
     pub fn has_attempts_remaining(&self) -> bool {
         self.upstream_attempts < crate::routing::unknown_400::MAX_UPSTREAM_ATTEMPTS
             && self.cursor
-                < self.context.route.scan_limit(
-                    self.unknown_400
-                        .scan_limit(self.max_attempts, self.providers.len()),
-                )
+                < self
+                    .context
+                    .route
+                    .scan_limit(self.max_attempts, self.providers.len())
             && (self.upstream_attempts < self.max_attempts || self.unknown_400.pending())
     }
 
@@ -320,12 +327,13 @@ impl ResponsesRoute {
                 .candidate_index(self.cursor, self.providers.len());
             let provider = self.providers[provider_index].clone();
             self.cursor += 1;
+            self.routing_attempts = self.routing_attempts.saturating_add(1);
             if !self
                 .store
                 .channel_enabled(&self.api_key.token, &self.request_model, &provider.name)
                 .await
             {
-                self.routing_skips = self.routing_skips.saturating_add(1);
+                self.skip_candidate(attempt_number, &provider, "", "channel_disabled", None);
                 continue;
             }
             if self.request_type.as_deref() == Some("compaction")
@@ -334,85 +342,106 @@ impl ResponsesRoute {
                     .values()
                     .any(|attempt| attempt.provider == provider.name.as_ref())
             {
+                self.skip_candidate(
+                    attempt_number,
+                    &provider,
+                    "",
+                    "compaction_already_visited",
+                    None,
+                );
                 continue;
             }
-            self.routing_attempts = self.routing_attempts.saturating_add(1);
             if !self.unknown_400.may_dispatch(provider.name.as_ref()) {
-                self.routing_skips = self.routing_skips.saturating_add(1);
+                self.skip_candidate(
+                    attempt_number,
+                    &provider,
+                    "",
+                    "retry_budget_route_excluded",
+                    None,
+                );
                 continue;
             }
-            let original_model = provider
-                .models
-                .get(&self.request_model)
-                .ok_or_else(|| "native provider model mapping disappeared".to_owned())?
-                .clone();
-            let provider_key_raw = match self
+            let Some(original_model) = provider.models.get(&self.request_model).cloned() else {
+                self.skip_candidate(attempt_number, &provider, "", "model_not_mapped", None);
+                continue;
+            };
+            let (provider_key_raw, provider_rate) = match self
                 .store
                 .select_provider_key(&provider, &original_model)
                 .await
             {
-                ProviderKeySelection::Selected(key) => key,
+                ProviderKeySelection::Selected(key, rate) => (key, rate),
                 selection => {
-                    self.routing_skips = self.routing_skips.saturating_add(1);
-                    let reason = match selection {
-                        ProviderKeySelection::NoProviderKey => "provider_has_no_api_keys",
-                        ProviderKeySelection::ChannelCooling => "provider_channel_cooldown",
-                        ProviderKeySelection::AllKeysCooling => "provider_keys_cooldown",
-                        ProviderKeySelection::Selected(_) => unreachable!(),
-                    };
-                    self.emit_routing_attempt(RoutingAttemptEvent {
+                    self.skip_candidate(
                         attempt_number,
-                        provider: &provider,
-                        original_model: &original_model,
-                        outcome: "skipped",
-                        attempt_id: None,
-                        skip_reason: Some(reason),
-                        status: None,
-                    });
-                    if !self.has_attempt_failure {
-                        self.last_status = 429;
-                        self.last_detail =
-                            "All API keys are rate limited and stop auto retry!".into();
-                    }
+                        &provider,
+                        &original_model,
+                        selection.skip_reason(),
+                        Some(
+                            if matches!(selection, ProviderKeySelection::NoProviderKey) {
+                                502
+                            } else {
+                                429
+                            },
+                        ),
+                    );
                     continue;
                 }
             };
             let engine = provider.engine.to_ascii_lowercase();
             if engine != "gpt" && engine != "codex" {
-                self.routing_skips = self.routing_skips.saturating_add(1);
-                self.emit_routing_attempt(RoutingAttemptEvent {
+                self.skip_candidate(
                     attempt_number,
-                    provider: &provider,
-                    original_model: &original_model,
-                    outcome: "skipped",
-                    attempt_id: None,
-                    skip_reason: Some("unsupported_native_engine"),
-                    status: None,
-                });
+                    &provider,
+                    &original_model,
+                    "unsupported_native_engine",
+                    None,
+                );
                 continue;
             }
             let mut provider_key = provider_key_raw.clone();
             let mut codex_account_id = None;
             if engine == "codex" && provider_key_raw.contains(',') {
-                let auth = self
+                let Ok(auth) = self
                     .codex_oauth
                     .resolve(
                         &provider_key_raw,
                         ResolvedAttemptPolicy::proxy(&self.context.snapshot, &provider).as_deref(),
                     )
-                    .await?;
+                    .await
+                else {
+                    self.skip_candidate(
+                        attempt_number,
+                        &provider,
+                        &original_model,
+                        "codex_oauth_resolution_failed",
+                        Some(401),
+                    );
+                    continue;
+                };
                 provider_key = auth.bearer;
                 codex_account_id = auth.account_id;
             }
             let mut payload = self.base_payload.clone();
-            compile_payload(
+            if compile_payload(
                 &mut payload,
                 &provider,
                 &self.request_model,
                 &original_model,
                 &engine,
                 self.wants_compact,
-            )?;
+            )
+            .is_err()
+            {
+                self.skip_candidate(
+                    attempt_number,
+                    &provider,
+                    &original_model,
+                    "native_payload_invalid",
+                    Some(400),
+                );
+                continue;
+            }
             let collect_stream = !self.stream
                 && !self.wants_compact
                 && crate::providers::stream_mode::stream_only(
@@ -423,10 +452,9 @@ impl ResponsesRoute {
             if collect_stream {
                 payload["stream"] = Value::Bool(true);
             }
-            let body = serde_json::to_string(&payload)
-                .map_err(|error| format!("encode native upstream payload: {error}"))?;
+            let body = payload.to_string();
             let attempt_id = native_attempt_id(&self.request_id, attempt_number);
-            let mut headers = build_headers(
+            let Ok(mut headers) = build_headers(
                 &self.request_headers,
                 &provider,
                 &provider_key,
@@ -434,10 +462,27 @@ impl ResponsesRoute {
                 self.stream || collect_stream,
                 &self.request_id,
                 &attempt_id,
-            )?;
+            ) else {
+                self.skip_candidate(
+                    attempt_number,
+                    &provider,
+                    &original_model,
+                    "native_headers_invalid",
+                    Some(502),
+                );
+                continue;
+            };
             if let Some(account_id) = codex_account_id {
-                HeaderValue::from_str(&account_id)
-                    .map_err(|_| "Codex account ID is not a valid header".to_owned())?;
+                if HeaderValue::from_str(&account_id).is_err() {
+                    self.skip_candidate(
+                        attempt_number,
+                        &provider,
+                        &original_model,
+                        "native_headers_invalid",
+                        Some(502),
+                    );
+                    continue;
+                }
                 headers.insert("chatgpt-account-id".into(), account_id);
             }
             let policy = ResolvedAttemptPolicy::resolve(
@@ -449,6 +494,30 @@ impl ResponsesRoute {
                 "POST",
                 self.context.facts.stream,
             );
+            let url = normalize_upstream_url(&provider.base_url, &engine, self.wants_compact);
+            if !reqwest::Url::parse(&url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            {
+                self.skip_candidate(
+                    attempt_number,
+                    &provider,
+                    &original_model,
+                    "upstream_url_invalid",
+                    Some(502),
+                );
+                continue;
+            }
+            if policy.proxy.as_deref().is_some_and(|proxy| {
+                !proxy.trim().is_empty() && reqwest::Proxy::all(proxy).is_err()
+            }) {
+                self.skip_candidate(
+                    attempt_number,
+                    &provider,
+                    &original_model,
+                    "upstream_proxy_invalid",
+                    Some(502),
+                );
+                continue;
+            }
             let timeout = policy.timeouts;
             self.unknown_400
                 .dispatch(provider.name.as_ref(), &self.request_id, &attempt_id);
@@ -483,6 +552,7 @@ impl ResponsesRoute {
                 self.stream,
             );
             return Ok(Some(Plan {
+                provider_rate,
                 dispatch: self.arrival.map(|arrival| {
                     arrival.attempt(
                         crate::observability::metrics::MetricKey::new(
@@ -498,7 +568,7 @@ impl ResponsesRoute {
                     )
                 }),
                 attempt_id,
-                url: normalize_upstream_url(&provider.base_url, &engine, self.wants_compact),
+                url,
                 headers,
                 body,
                 collect_stream,
@@ -524,6 +594,32 @@ impl ResponsesRoute {
             }));
         }
         Ok(None)
+    }
+
+    fn skip_candidate(
+        &mut self,
+        attempt_number: usize,
+        provider: &Provider,
+        original_model: &str,
+        reason: &'static str,
+        status: Option<u16>,
+    ) {
+        self.routing_skips = self.routing_skips.saturating_add(1);
+        self.emit_routing_attempt(RoutingAttemptEvent {
+            attempt_number,
+            provider,
+            original_model,
+            outcome: "skipped",
+            attempt_id: None,
+            skip_reason: Some(reason),
+            status,
+        });
+        if !self.has_attempt_failure {
+            if let Some(status) = status {
+                self.last_status = status;
+                self.last_detail = reason.into();
+            }
+        }
     }
 
     pub async fn record_failure(&mut self, outcome: &Value) -> bool {

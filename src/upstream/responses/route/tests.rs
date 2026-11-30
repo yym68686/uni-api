@@ -1029,7 +1029,7 @@ async fn catalog_default_keeps_provider_order_and_does_not_change_routing_state(
         ]
     );
     assert!(store.scheduling.client_windows.lock().await.is_empty());
-    assert!(store.scheduling.provider_windows.lock().await.is_empty());
+    assert!(store.scheduling.provider_windows_empty());
     assert!(store.scheduling.routing_cursors.lock().await.is_empty());
     for p in store.snapshot().await.unwrap().providers.iter() {
         assert_eq!(p.cursor.load(Ordering::Relaxed), 0);
@@ -1646,6 +1646,7 @@ async fn weighted_round_robin_matches_legacy_sequence_and_rotates_requests() {
         native_supported: true,
     };
     let store = GatewayRuntime::new();
+    let providers = [providers, vec![named_provider("unweighted")]].concat();
     let first = store
         .schedule_providers(&api_key, "gpt-public", providers.clone())
         .await;
@@ -1654,6 +1655,10 @@ async fn weighted_round_robin_matches_legacy_sequence_and_rotates_requests() {
         .await;
     assert_eq!(first[0].name.as_ref(), "a");
     assert_eq!(second[0].name.as_ref(), "b");
+    for schedule in [first, second] {
+        assert_eq!(schedule.len(), 3);
+        assert_eq!(schedule[2].name.as_ref(), "unweighted");
+    }
 }
 
 #[test]
@@ -1860,7 +1865,7 @@ async fn committed_stream_failures_cool_only_the_failed_route_without_retrying()
                     .store
                     .select_provider_key(&upstream, "another-model")
                     .await,
-                ProviderKeySelection::Selected(_)
+                ProviderKeySelection::Selected(..)
             ),
             "{kind}: unrelated model cooled"
         );

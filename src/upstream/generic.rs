@@ -109,7 +109,7 @@ pub(crate) struct GenericHedgeContext {
 
 pub(crate) struct GenericHedgePlan {
     pub(crate) context: GenericHedgeContext,
-    pub(crate) prepared: PreparedAttempt,
+    ready: ReadyUpstreamAttempt,
 }
 
 pub(crate) struct GenericHedgeSuccess {
@@ -132,10 +132,13 @@ pub(crate) async fn next_generic_hedge_plan(
     if !unknown_400.can_attempt(execution.max_attempts) {
         return None;
     }
-    while *cursor < unknown_400.scan_limit(execution.max_attempts, execution.providers.len()) {
+    let route = &execution.context.route;
+    while *cursor < route.scan_limit(execution.max_attempts, execution.providers.len()) {
         let attempt_index = *cursor;
         *cursor += 1;
-        let provider = execution.providers[attempt_index % execution.providers.len()].clone();
+        let provider = execution.providers
+            [route.candidate_index(attempt_index, execution.providers.len())]
+        .clone();
         if !execution
             .state
             .runtime
@@ -164,7 +167,7 @@ pub(crate) async fn next_generic_hedge_plan(
             .as_ref()
             .filter(|route| route.provider_name == provider.name.as_ref())
         {
-            ProviderKeySelection::Selected(route.provider_key.clone())
+            ProviderKeySelection::Selected(route.provider_key.clone(), None)
         } else {
             execution
                 .state
@@ -172,8 +175,8 @@ pub(crate) async fn next_generic_hedge_plan(
                 .select_provider_key(&provider, &original_model)
                 .await
         };
-        let provider_key_raw = match key_selection {
-            ProviderKeySelection::Selected(key) => key,
+        let (provider_key_raw, provider_rate) = match key_selection {
+            ProviderKeySelection::Selected(key, rate) => (key, rate),
             ProviderKeySelection::NoProviderKey => {
                 *last_status = StatusCode::BAD_GATEWAY;
                 *last_detail = "No upstream channel is available".into();
@@ -186,7 +189,7 @@ pub(crate) async fn next_generic_hedge_plan(
                 );
                 continue;
             }
-            ProviderKeySelection::ChannelCooling => {
+            selection => {
                 *last_status = StatusCode::TOO_MANY_REQUESTS;
                 *last_detail = "All matching provider routes are cooling down".into();
                 emit_routing_skip(
@@ -194,19 +197,7 @@ pub(crate) async fn next_generic_hedge_plan(
                     attempt_index,
                     &provider,
                     &original_model,
-                    "provider_channel_cooldown",
-                );
-                continue;
-            }
-            ProviderKeySelection::AllKeysCooling => {
-                *last_status = StatusCode::TOO_MANY_REQUESTS;
-                *last_detail = "All matching provider routes are cooling down".into();
-                emit_routing_skip(
-                    execution,
-                    attempt_index,
-                    &provider,
-                    &original_model,
-                    "provider_keys_cooldown",
+                    selection.skip_reason(),
                 );
                 continue;
             }
@@ -266,11 +257,12 @@ pub(crate) async fn next_generic_hedge_plan(
                     &provider,
                     &original_model,
                     "attempt_build_failed",
-                    Some(last_detail),
+                    Some(&error),
                 );
                 continue;
             }
         };
+        prepared.provider_rate = provider_rate;
         if let Some(account_id) = codex_account_id {
             if let Ok(value) = HeaderValue::from_str(&account_id) {
                 prepared.headers.insert("chatgpt-account-id", value);
@@ -290,6 +282,31 @@ pub(crate) async fn next_generic_hedge_plan(
                 prepared.headers.insert("x-oaix-routing-attempt-id", value);
             }
         }
+        let mut ready = match prepare_upstream_attempt(
+            &execution.state,
+            &provider,
+            prepared,
+            &execution.headers,
+            &execution.path,
+            None,
+        )
+        .await
+        {
+            Ok(ready) => ready,
+            Err(error) => {
+                *last_status = error.status;
+                *last_detail = public_attempt_detail(&error);
+                emit_routing_skip(
+                    execution,
+                    attempt_index,
+                    &provider,
+                    &original_model,
+                    &error.failure_reason,
+                );
+                continue;
+            }
+        };
+        let prepared = &mut ready.attempt;
         let attempt_started = Instant::now();
         unknown_400.dispatch(provider.name.as_ref(), &execution.request_id, &attempt_id);
         prepared.dispatch = execution.arrival.map(|arrival| {
@@ -333,7 +350,7 @@ pub(crate) async fn next_generic_hedge_plan(
                 upstream_url,
                 downstream_stream: prepared.downstream_stream,
             },
-            prepared,
+            ready,
         });
     }
     None
@@ -450,18 +467,15 @@ pub(crate) fn spawn_generic_hedge_attempt(
     plan: GenericHedgePlan,
 ) {
     let state = execution.state.clone();
-    let incoming_headers = execution.headers.clone();
     let endpoint = execution.path.clone();
     let context = plan.context;
     let key = context.attempt_index;
     scheduler.spawn(key, move |trigger| async move {
-        match send_attempt(
+        match dispatch_upstream_attempt(
             &state,
             &context.provider,
-            plan.prepared,
-            &incoming_headers,
+            plan.ready,
             &endpoint,
-            None,
             Some(&trigger),
         )
         .await
@@ -882,13 +896,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         &path,
     ) == Some("compaction");
     let mut compaction_visited = HashSet::new();
-    let mut scan_limit = context
-        .route
-        .scan_limit(unknown_400.scan_limit(max_attempts, providers.len()));
-    if crate::protocols::interactions::is_route(&path) {
-        // Skip ineligible/local candidates without consuming the one wire attempt.
-        scan_limit = scan_limit.max(providers.len());
-    }
+    let scan_limit = context.route.scan_limit(max_attempts, providers.len());
     let mut cache_fallback = None;
     let mut dispatched = 0usize;
     let routing_trace = RoutingTrace {
@@ -954,18 +962,20 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
             .as_ref()
             .filter(|route| route.provider_name == provider.name.as_ref())
         {
-            ProviderKeySelection::Selected(route.provider_key.clone())
+            ProviderKeySelection::Selected(route.provider_key.clone(), None)
         } else {
             state
                 .runtime
                 .select_provider_key(&provider, &original_model)
                 .await
         };
-        let provider_key_raw = match key_selection {
-            ProviderKeySelection::Selected(key) => key,
+        let (provider_key_raw, provider_rate) = match key_selection {
+            ProviderKeySelection::Selected(key, rate) => (key, rate),
             ProviderKeySelection::NoProviderKey => {
-                last_status = StatusCode::BAD_GATEWAY;
-                last_detail = "No upstream channel is available".into();
+                if !upstream_failed {
+                    last_status = StatusCode::BAD_GATEWAY;
+                    last_detail = "No upstream channel is available".into();
+                }
                 routing_trace.skipped(
                     attempt_index,
                     &provider,
@@ -975,8 +985,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                 );
                 continue;
             }
-            cooling @ (ProviderKeySelection::ChannelCooling
-            | ProviderKeySelection::AllKeysCooling) => {
+            selection => {
                 if !upstream_failed {
                     last_status = StatusCode::TOO_MANY_REQUESTS;
                     last_detail = "All matching provider routes are cooling down".into();
@@ -985,11 +994,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     attempt_index,
                     &provider,
                     &original_model,
-                    if matches!(cooling, ProviderKeySelection::ChannelCooling) {
-                        "provider_channel_cooldown"
-                    } else {
-                        "provider_keys_cooldown"
-                    },
+                    selection.skip_reason(),
                     None,
                 );
                 continue;
@@ -1015,8 +1020,10 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     codex_account_id = auth.account_id;
                 }
                 Err(_) => {
-                    last_status = StatusCode::UNAUTHORIZED;
-                    last_detail = PublicError::new(last_status).message().into();
+                    if !upstream_failed {
+                        last_status = StatusCode::UNAUTHORIZED;
+                        last_detail = PublicError::new(last_status).message().into();
+                    }
                     routing_trace.skipped(
                         attempt_index,
                         &provider,
@@ -1042,18 +1049,21 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         ) {
             Ok(attempt) => attempt,
             Err(error) => {
-                if crate::protocols::interactions::is_route(&path) {
-                    if crate::protocols::interactions::capability_unavailable(&error) {
-                        last_status = StatusCode::UNPROCESSABLE_ENTITY;
-                        last_detail.clone_from(&error);
+                if !upstream_failed {
+                    if crate::protocols::interactions::is_route(&path) {
+                        if crate::protocols::interactions::capability_unavailable(&error) {
+                            last_status = StatusCode::UNPROCESSABLE_ENTITY;
+                            last_detail.clone_from(&error);
+                        } else {
+                            last_status = StatusCode::BAD_GATEWAY;
+                            last_detail =
+                                "Could not prepare a compatible Interactions upstream channel"
+                                    .into();
+                        }
                     } else {
-                        last_status = StatusCode::BAD_GATEWAY;
-                        last_detail =
-                            "Could not prepare a compatible Interactions upstream channel".into();
+                        last_status = StatusCode::BAD_REQUEST;
+                        last_detail = public_build_detail(&error);
                     }
-                } else {
-                    last_status = StatusCode::BAD_REQUEST;
-                    last_detail = public_build_detail(&error);
                 }
                 routing_trace.skipped(
                     attempt_index,
@@ -1065,6 +1075,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                 continue;
             }
         };
+        prepared.provider_rate = provider_rate;
         if let Some(account_id) = codex_account_id {
             if let Ok(value) = HeaderValue::from_str(&account_id) {
                 prepared.headers.insert("chatgpt-account-id", value);
@@ -1085,7 +1096,6 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
             let skip = !cache_last_resort && providers.len() > 1;
             if skip {
                 cache_fallback.get_or_insert_with(|| provider.clone());
-                scan_limit = scan_limit.max(providers.len());
                 detail["skip_reason"] = json!("explicit_cache_prefix_rewrite");
             } else {
                 detail["cache_guard_action"] = json!("availability_fallback");
@@ -1106,6 +1116,33 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                 continue;
             }
         }
+        let mut ready = match prepare_upstream_attempt(
+            &state,
+            &provider,
+            prepared,
+            &headers,
+            &path,
+            keepalive_updates.as_ref(),
+        )
+        .await
+        {
+            Ok(ready) => ready,
+            Err(error) => {
+                if !upstream_failed {
+                    last_status = error.status;
+                    last_detail = public_attempt_detail(&error);
+                }
+                routing_trace.skipped(
+                    attempt_index,
+                    &provider,
+                    &original_model,
+                    &error.failure_reason,
+                    None,
+                );
+                continue;
+            }
+        };
+        let prepared = &mut ready.attempt;
         let attempt_started = Instant::now();
         if compaction_request {
             compaction_visited.insert(provider.name.to_string());
@@ -1152,17 +1189,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
             "started",
             None,
         );
-        match send_attempt(
-            &state,
-            &provider,
-            prepared,
-            &headers,
-            &path,
-            keepalive_updates.as_ref(),
-            None,
-        )
-        .await
-        {
+        match dispatch_upstream_attempt(&state, &provider, ready, &path, None).await {
             Ok(success) => {
                 let AttemptSuccess {
                     response,
@@ -1760,23 +1787,43 @@ impl AttemptFailure {
 pub(crate) async fn send_attempt(
     state: &AppState,
     provider: &Provider,
+    prepared: PreparedAttempt,
+    incoming_headers: &HeaderMap,
+    endpoint: &str,
+) -> Result<AttemptSuccess, AttemptFailure> {
+    let ready =
+        prepare_upstream_attempt(state, provider, prepared, incoming_headers, endpoint, None)
+            .await?;
+    dispatch_upstream_attempt(state, provider, ready, endpoint, None).await
+}
+
+struct ReadyUpstreamAttempt {
+    attempt: PreparedAttempt,
+    client: reqwest::Client,
+    request: reqwest::Request,
+    timeouts: crate::routing::timeouts::Timeouts,
+    responses_policy: crate::routing::attempt_policy::ResponseStreamPolicy,
+}
+
+async fn prepare_upstream_attempt(
+    state: &AppState,
+    provider: &Provider,
     mut prepared: PreparedAttempt,
     incoming_headers: &HeaderMap,
     endpoint: &str,
     keepalive_updates: Option<&crate::protocols::chat::stream::KeepaliveUpdates>,
-    hedge_trigger: Option<&HedgeTrigger<usize>>,
-) -> Result<AttemptSuccess, AttemptFailure> {
+) -> Result<ReadyUpstreamAttempt, AttemptFailure> {
     let interactions = crate::protocols::interactions::is_route(endpoint);
-    let native_interactions = matches!(
-        prepared.downstream_protocol,
-        DownstreamProtocol::InteractionsNative(_)
-    );
-    let compat = match prepared.downstream_protocol {
-        DownstreamProtocol::InteractionsCompat(options) => Some(options),
-        _ => None,
-    };
-    let translated_interactions = compat.is_some();
-    let compaction = prepared.request_type == Some("compaction");
+    if !reqwest::Url::parse(&prepared.url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+    {
+        return Err(AttemptFailure {
+            failure_reason: "upstream_url_invalid".into(),
+            status: StatusCode::BAD_GATEWAY,
+            detail: "Invalid upstream URL".into(),
+            upstream_url: prepared.url,
+            response: None,
+        });
+    }
     let snapshot = state
         .runtime
         .snapshot()
@@ -1836,7 +1883,7 @@ pub(crate) async fn send_attempt(
             .await
     }
     .map_err(|error| AttemptFailure {
-        failure_reason: "other".into(),
+        failure_reason: "upstream_client_prepare_failed".into(),
         status: StatusCode::BAD_GATEWAY,
         detail: error,
         upstream_url: prepared.url.clone(),
@@ -1854,7 +1901,7 @@ pub(crate) async fn send_attempt(
         let token = vertex_access_token(&state.backend_client, provider)
             .await
             .map_err(|error| AttemptFailure {
-                failure_reason: "other".into(),
+                failure_reason: "vertex_oauth_resolution_failed".into(),
                 status: StatusCode::BAD_GATEWAY,
                 detail: error,
                 upstream_url: prepared.url.clone(),
@@ -1863,7 +1910,7 @@ pub(crate) async fn send_attempt(
         prepared.headers.insert(
             "authorization",
             HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| AttemptFailure {
-                failure_reason: "other".into(),
+                failure_reason: "vertex_oauth_resolution_failed".into(),
                 status: StatusCode::BAD_GATEWAY,
                 detail: "Vertex OAuth token is not a valid header value".into(),
                 upstream_url: prepared.url.clone(),
@@ -1894,7 +1941,7 @@ pub(crate) async fn send_attempt(
                 .into_body(&observation)
                 .await
                 .map_err(|error| AttemptFailure {
-                    failure_reason: "other".into(),
+                    failure_reason: "request_body_replay_failed".into(),
                     status: error.status,
                     detail: error.message,
                     upstream_url: prepared.url.clone(),
@@ -1912,7 +1959,7 @@ pub(crate) async fn send_attempt(
             multipart_rewrite_body(storage, observation, &source_content_type, boundary, model)
                 .await
                 .map_err(|detail| AttemptFailure {
-                    failure_reason: "other".into(),
+                    failure_reason: "multipart_rewrite_failed".into(),
                     status: StatusCode::BAD_REQUEST,
                     detail,
                     upstream_url: prepared.url.clone(),
@@ -1937,7 +1984,7 @@ pub(crate) async fn send_attempt(
             )
             .await
             .map_err(|detail| AttemptFailure {
-                failure_reason: "other".into(),
+                failure_reason: "dashscope_transcription_prepare_failed".into(),
                 status: StatusCode::BAD_GATEWAY,
                 detail,
                 upstream_url: prepared.url.clone(),
@@ -1953,8 +2000,51 @@ pub(crate) async fn send_attempt(
         }
         AttemptBody::Empty => request,
     };
+    let request = request.build().map_err(|error| AttemptFailure {
+        failure_reason: "request_build_failed".into(),
+        status: StatusCode::BAD_GATEWAY,
+        detail: upstream_error::transport_reason(&error).into(),
+        upstream_url: prepared.url.clone(),
+        response: None,
+    })?;
+    Ok(ReadyUpstreamAttempt {
+        attempt: prepared,
+        client,
+        request,
+        timeouts,
+        responses_policy: policy.responses,
+    })
+}
+
+async fn dispatch_upstream_attempt(
+    state: &AppState,
+    provider: &Provider,
+    ready: ReadyUpstreamAttempt,
+    endpoint: &str,
+    hedge_trigger: Option<&HedgeTrigger<usize>>,
+) -> Result<AttemptSuccess, AttemptFailure> {
+    let ReadyUpstreamAttempt {
+        attempt: prepared,
+        client,
+        request,
+        timeouts,
+        responses_policy,
+    } = ready;
+    let native_interactions = matches!(
+        prepared.downstream_protocol,
+        DownstreamProtocol::InteractionsNative(_)
+    );
+    let compat = match prepared.downstream_protocol {
+        DownstreamProtocol::InteractionsCompat(options) => Some(options),
+        _ => None,
+    };
+    let translated_interactions = compat.is_some();
+    let compaction = prepared.request_type == Some("compaction");
     let billing_secret =
         crate::observability::billing::request_key(&prepared.headers, &prepared.url);
+    if let Some(rate) = &prepared.provider_rate {
+        rate.commit();
+    }
     if let Some(dispatch) = &prepared.dispatch {
         dispatch.billing.target(&prepared.url, &billing_secret);
         dispatch.record(&state.channel_metrics);
@@ -1962,7 +2052,7 @@ pub(crate) async fn send_attempt(
     let send_started = Instant::now();
     let started = tokio::time::Instant::from_std(send_started);
     let response = await_with_hedge(
-        request.send(),
+        client.execute(request),
         hedge_deadline(started, timeouts.first_byte),
         earliest_timeout(&[timeouts.write, timeouts.pool, timeouts.total])
             .map(|timeout| started + timeout),
@@ -2210,7 +2300,7 @@ pub(crate) async fn send_attempt(
             started,
             positive_duration(timeouts.first_byte).map(|duration| started + duration),
             positive_duration(timeouts.idle),
-            policy.responses.clone(),
+            responses_policy.clone(),
         )
         .await
         .map_err(|failure| AttemptFailure {
@@ -2380,7 +2470,7 @@ pub(crate) async fn send_attempt(
                 translation,
                 started,
                 positive_duration(timeouts.first_byte).map(|duration| started + duration),
-                policy.responses.clone(),
+                responses_policy.clone(),
             )
             .await
             .map_err(|failure| AttemptFailure {
