@@ -104,17 +104,21 @@ fn emit(mut value: Value) {
     }
 }
 
-// Only known enum values may reach exported trace records. Never log an
-// upstream message, even if it does not look like a URL or credential.
+// Upstream errors can echo credentials, URLs and caller input. Export only
+// recognized status codes and gateway-owned diagnostic text to the console.
 pub(crate) fn error_fields(body: &[u8]) -> Value {
     let Ok(root) = serde_json::from_slice::<Value>(body) else {
         return json!({});
     };
     let error = root
         .pointer("/response/error")
+        .or_else(|| root.pointer("/interaction/error"))
         .or_else(|| root.get("error"))
         .unwrap_or(&root);
-    match error.get("code").and_then(Value::as_str) {
+    let code = error.get("code").and_then(Value::as_str);
+    let status = error.get("status").and_then(Value::as_str);
+    let mut detail = json!({});
+    match code {
         Some(
             code @ ("INSUFFICIENT_BALANCE"
             | "gemini_tool_history"
@@ -129,10 +133,80 @@ pub(crate) fn error_fields(body: &[u8]) -> Value {
             | "upstream_unavailable"
             | "upstream_error"),
         ) => {
-            json!({"error_code":code})
+            detail["error_code"] = json!(code);
         }
-        _ => json!({}),
+        _ => {
+            if let Some(
+                status @ ("INVALID_ARGUMENT"
+                | "FAILED_PRECONDITION"
+                | "UNAUTHENTICATED"
+                | "PERMISSION_DENIED"
+                | "NOT_FOUND"
+                | "RESOURCE_EXHAUSTED"
+                | "DEADLINE_EXCEEDED"
+                | "INTERNAL"
+                | "UNAVAILABLE"),
+            ) = status
+            {
+                detail["error_code"] = json!(status);
+            }
+        }
     }
+    let reason = [code, error.get("type").and_then(Value::as_str), status]
+        .into_iter()
+        .flatten()
+        .find_map(|value| match value {
+            "content_policy_violation"
+            | "content_filter"
+            | "PROHIBITED_CONTENT"
+            | "SAFETY"
+            | "BLOCKLIST" => Some("上游内容策略拦截"),
+            "context_length_exceeded" | "string_above_max_length" => {
+                Some("请求超出上游上下文或字段长度限制")
+            }
+            "INSUFFICIENT_BALANCE" | "insufficient_balance" => Some("账号余额不足"),
+            "insufficient_quota" | "billing_hard_limit_reached" => Some("上游额度已用尽"),
+            "rate_limit_exceeded" | "rate_limit_error" => Some("上游限流"),
+            "model_not_found" | "model_not_supported" | "unsupported_model" => {
+                Some("上游模型不存在或当前渠道不支持")
+            }
+            "unsupported_parameter" => Some("上游不支持请求中的参数"),
+            "invalid_type" => Some("请求字段类型不符合上游要求"),
+            "invalid_api_key" | "incorrect_api_key_provided" | "API_KEY_INVALID" => {
+                Some("上游密钥无效")
+            }
+            _ => None,
+        })
+        .or_else(|| upstream_message_reason(error.get("message")?.as_str()?));
+    if let Some(reason) = reason {
+        detail["error_message"] = json!(reason);
+    }
+    detail
+}
+
+fn upstream_message_reason(message: &str) -> Option<&'static str> {
+    let message = message.trim();
+    // Match the provider's diagnostic prefix. Any suffix stays private.
+    [
+        ("Request blocked by upstream content policy", "上游内容策略拦截"),
+        ("Request blocked by content policy", "上游内容策略拦截"),
+        (
+            "The response was filtered due to the prompt triggering Azure OpenAI's content management policy.",
+            "上游内容策略拦截",
+        ),
+        ("This model's maximum context length is", "请求超出上游上下文或字段长度限制"),
+        ("Insufficient account balance", "账号余额不足"),
+        ("API key not valid", "上游密钥无效"),
+        ("API key expired", "上游密钥已过期"),
+        ("User location is not supported for the API use.", "上游不支持当前地区"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, reason)| {
+        message
+            .get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            .then_some(reason)
+    })
 }
 
 pub(crate) struct RequestTrace {
@@ -254,7 +328,10 @@ mod tests {
     fn errors_exclude_body_fields_and_credentials() {
         let error = error_fields(br#"{"error":{"code":"INSUFFICIENT_BALANCE","message":"Insufficient account balance secret-value sk-secret https://test/?token=secret Bearer opaque-secret"},"input":"private prompt","api_key":"secret-value"}"#);
         let text = error.to_string();
-        assert_eq!(error["error_code"], "INSUFFICIENT_BALANCE");
+        assert_eq!(
+            error,
+            json!({"error_code":"INSUFFICIENT_BALANCE","error_message":"账号余额不足"})
+        );
         for forbidden in [
             "private prompt",
             "secret-value",
@@ -268,6 +345,31 @@ mod tests {
             .as_object()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn gemini_numeric_error_has_a_safe_admin_reason() {
+        let body = br#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Request blocked by upstream content policy"},"request_id":"private"}"#;
+        assert_eq!(
+            error_fields(body),
+            json!({"error_code":"INVALID_ARGUMENT","error_message":"上游内容策略拦截"})
+        );
+        let unknown = br#"{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"Echoed input: Request blocked by upstream content policy sk-private"}}"#;
+        assert_eq!(
+            error_fields(unknown),
+            json!({"error_code":"INVALID_ARGUMENT"})
+        );
+    }
+
+    #[test]
+    fn structured_reasons_never_export_upstream_message_or_param() {
+        let body = br#"{"response":{"error":{"code":"context_length_exceeded","param":"private","message":"private"}}}"#;
+        assert_eq!(
+            error_fields(body),
+            json!({"error_message":"请求超出上游上下文或字段长度限制"})
+        );
+        let unknown = br#"{"error":{"code":"private","type":"private","status":"private","message":"private"}}"#;
+        assert_eq!(error_fields(unknown), json!({}));
     }
     #[tokio::test]
     async fn body_observation_preserves_bytes_status_and_headers() {
