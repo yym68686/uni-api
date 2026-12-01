@@ -1,3 +1,4 @@
+use crate::providers::gemini::{is_mp4, MAX_INLINE_MP4_BYTES, MP4_DATA_URL_PREFIX};
 use crate::providers::types::PreparedInput;
 use crate::runtime::context::AppState;
 use crate::runtime::resources::MemoryReservation;
@@ -23,13 +24,21 @@ pub(crate) const DEFAULT_IMAGE_MAX_BYTES: usize = 12 * 1024 * 1024;
 pub(crate) async fn prepare_image_inputs(
     state: &AppState,
     mut input: PreparedInput,
-) -> Result<(PreparedInput, Vec<MemoryReservation>), (StatusCode, String)> {
+    allow_mp4: bool,
+) -> Result<(PreparedInput, Vec<MemoryReservation>, bool), (StatusCode, String)> {
     let Some(payload) = input.payload.as_mut() else {
-        return Ok((input, Vec::new()));
+        return Ok((input, Vec::new(), false));
     };
     let mut reservations = Vec::new();
+    let mut has_mp4 = false;
     if let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) {
         for message in messages {
+            let allow_mp4 = allow_mp4
+                && message
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("user")
+                    == "user";
             let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
                 continue;
             };
@@ -40,7 +49,10 @@ pub(crate) async fn prepare_image_inputs(
                 let Some(Value::String(url)) = part.pointer_mut("/image_url/url") else {
                     continue;
                 };
-                *url = normalize_image_url(state, std::mem::take(url), &mut reservations).await?;
+                *url =
+                    normalize_image_url(state, std::mem::take(url), &mut reservations, allow_mp4)
+                        .await?;
+                has_mp4 |= url.starts_with(MP4_DATA_URL_PREFIX);
             }
         }
     }
@@ -56,23 +68,25 @@ pub(crate) async fn prepare_image_inputs(
                 let Some(Value::String(url)) = part.get_mut("image_url") else {
                     continue;
                 };
-                *url = normalize_image_url(state, std::mem::take(url), &mut reservations).await?;
+                *url = normalize_image_url(state, std::mem::take(url), &mut reservations, false)
+                    .await?;
             }
         }
     }
-    Ok((input, reservations))
+    Ok((input, reservations, has_mp4))
 }
 
 async fn normalize_image_url(
     state: &AppState,
     value: String,
     reservations: &mut Vec<MemoryReservation>,
+    allow_mp4: bool,
 ) -> Result<String, (StatusCode, String)> {
     if value
         .get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
     {
-        return normalize_image_data_url(state, value).await;
+        return normalize_image_data_url(state, value, allow_mp4).await;
     }
     let parsed =
         Url::parse(&value).map_err(|_| (StatusCode::BAD_REQUEST, "Invalid image URL".into()))?;
@@ -149,6 +163,15 @@ async fn normalize_image_url(
     }
     let media_type = match inspect_image_media_type(&bytes) {
         ImageMediaTypeInspection::Supported(media_type) => media_type,
+        ImageMediaTypeInspection::Unsupported if allow_mp4 && is_mp4(&bytes) => {
+            if bytes.len() > MAX_INLINE_MP4_BYTES {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "MP4 input exceeds the size limit".into(),
+                ));
+            }
+            "video/mp4"
+        }
         ImageMediaTypeInspection::AnimatedGif => {
             return Err((
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -175,6 +198,7 @@ async fn normalize_image_url(
 async fn normalize_image_data_url(
     state: &AppState,
     mut value: String,
+    allow_mp4: bool,
 ) -> Result<String, (StatusCode, String)> {
     let (header, encoded) = value
         .split_once(',')
@@ -189,10 +213,13 @@ async fn normalize_image_data_url(
         ));
     }
     let declared = header[5..header.len().saturating_sub(7)].to_ascii_lowercase();
-    if !matches!(
-        declared.as_str(),
-        "image/gif" | "image/jpeg" | "image/jpg" | "image/png" | "image/webp"
-    ) {
+    let declared_mp4 = allow_mp4 && declared == "video/mp4";
+    if !(declared_mp4
+        || matches!(
+            declared.as_str(),
+            "image/gif" | "image/jpeg" | "image/jpg" | "image/png" | "image/webp"
+        ))
+    {
         return Err((
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "Unsupported image media type".into(),
@@ -200,12 +227,31 @@ async fn normalize_image_data_url(
     }
     let header_len = header.len();
     let encoded_len = encoded.len();
-    let predicted = encoded_len.saturating_add(3) / 4 * 3;
-    if predicted > image_max_bytes() {
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "Image input exceeds the configured size limit".into(),
-        ));
+    let padding = (4 - encoded_len % 4) % 4;
+    let predicted = encoded_len.saturating_add(padding) / 4 * 3;
+    let maximum = if declared_mp4 {
+        MAX_INLINE_MP4_BYTES.min(image_max_bytes())
+    } else {
+        image_max_bytes()
+    };
+    let decoded_size = if declared_mp4 {
+        let existing_padding = encoded
+            .bytes()
+            .rev()
+            .take(2)
+            .take_while(|&b| b == b'=')
+            .count();
+        predicted.saturating_sub(existing_padding + padding)
+    } else {
+        predicted
+    };
+    if decoded_size > maximum {
+        let detail = if declared_mp4 {
+            "MP4 input exceeds the size limit"
+        } else {
+            "Image input exceeds the configured size limit"
+        };
+        return Err((StatusCode::PAYLOAD_TOO_LARGE, detail.into()));
     }
     let (_, mut reservation) = state
         .resource_governor
@@ -219,12 +265,23 @@ async fn normalize_image_data_url(
         })?;
     // Carry canonical padding into the outbound URL as well; a strict downstream
     // decoder should see the same base64 that was validated here.
-    value.push_str(&"==="[..(4 - encoded_len % 4) % 4]);
+    value.push_str(&"==="[..padding]);
     let decoded = BASE64
         .decode(&value.as_bytes()[header_len + 1..])
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid image base64".into()))?;
+        .map_err(|_| {
+            let detail = if declared_mp4 {
+                "Invalid MP4 base64"
+            } else {
+                "Invalid image base64"
+            };
+            (StatusCode::BAD_REQUEST, detail.into())
+        })?;
     reservation.materialize();
     let detected = match inspect_image_media_type(&decoded) {
+        _ if declared_mp4 && is_mp4(&decoded) => "video/mp4",
+        _ if declared_mp4 => {
+            return Err((StatusCode::BAD_REQUEST, "Invalid MP4 video input".into()));
+        }
         ImageMediaTypeInspection::Supported(media_type) => media_type,
         ImageMediaTypeInspection::AnimatedGif => {
             return Err((
@@ -242,8 +299,8 @@ async fn normalize_image_data_url(
             ));
         }
     };
-    // Clients sometimes label every attachment as JPEG or PNG. Use the
-    // detected, supported raster type before protocol adapters consume it.
+    // Carry the verified media type to protocol adapters even if the caller
+    // used a different raster MIME type or noncanonical casing.
     let canonical = format!("data:{detected};base64");
     if &value[..header_len] != canonical.as_str() {
         value.replace_range(..header_len, &canonical);

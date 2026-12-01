@@ -1,4 +1,5 @@
 """Offline HTTP protocol matrix. No provider credentials or paid requests."""
+import base64
 import http.client
 import json
 import os
@@ -36,6 +37,66 @@ GEMINI_CHAT_CASES = {
     'text-without-usage': (candidate('STOP', [{'text': 'hello without usage'}]), 200, 'stop'),
     'image-without-text': (candidate('STOP', [{'inlineData': {'mimeType': 'image/png', 'data': 'iVBORw0KGgo='}}]), 200, 'stop'),
 }
+
+# A recognizable MP4 container header is sufficient for the recording mock.
+MP4_BYTES = b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00mp42"
+MP4 = base64.b64encode(MP4_BYTES).decode()
+
+
+def verify_chat_mp4(call, upstream, upstream_base):
+    chat = '/v1/chat/completions'
+
+    def send(model, url, stream=False, role='user'):
+        upstream.hits.clear()
+        payload = {'model': model, 'stream': stream, 'messages': [{'role': role, 'content': [
+            {'type': 'image_url', 'image_url': {'url': url, 'detail': 'low'}},
+            {'type': 'text', 'text': 'describe the video'},
+        ]}]}
+        return call(chat, payload, 'bearer')
+
+    for stream, url in (
+        (False, f'data:video/mp4;base64,{MP4}'),
+        (True, f'DATA:VIDEO/MP4;BASE64,{MP4.rstrip("=")}'),
+        (False, upstream_base + '/fixture.mp4'),
+    ):
+        status, _, raw = send('gemini', url, stream)
+        assert status == 200, (status, raw)
+        if stream:
+            assert b'chat.completion.chunk' in raw and b'hello' in raw and b'[DONE]' in raw, raw
+        else:
+            assert json.loads(raw)['choices'][0]['message']['content'] == 'hello', raw
+        assert len(upstream.hits) == 1, upstream.hits
+        path, wire, _ = upstream.hits[0]
+        action = 'streamGenerateContent' if stream else 'generateContent'
+        assert f'/models/gemini:{action}' in path, path
+        assert wire['contents'] == [{'role': 'user', 'parts': [
+            {'inlineData': {'mimeType': 'video/mp4', 'data': MP4}},
+            {'text': 'describe the video'},
+        ]}], wire
+
+    for model, url, role, expected_status, detail in (
+        ('chat', f'data:video/mp4;base64,{MP4}', 'user', 415, 'requires a Gemini native channel'),
+        ('gemini', f'data:video/mp4;base64,{PNG}', 'user', 400, 'Invalid MP4 video input'),
+        ('gemini', 'data:video/mp4;base64,!!!', 'user', 400, 'Invalid MP4 base64'),
+        ('gemini', f'data:video/webm;base64,{MP4}', 'user', 415, 'Unsupported image media type'),
+        ('gemini', f'data:video/mp4;base64,{MP4}', 'assistant', 415, 'Unsupported image media type'),
+    ):
+        status, _, raw = send(model, url, role=role)
+        assert status == expected_status and detail.encode() in raw, (status, raw)
+        assert not upstream.hits, upstream.hits
+
+    status, _, raw = send('mixed', f'data:video/mp4;base64,{MP4}')
+    assert status == 200 and b'hello' in raw, (status, raw)
+    assert len(upstream.hits) == 1 and '/models/mixed:generateContent' in upstream.hits[0][0], upstream.hits
+
+    upstream.hits.clear()
+    status, _, raw = call('/v1/responses', {'model': 'gemini', 'input': [{'role': 'user', 'content': [
+        {'type': 'input_image', 'image_url': f'data:video/mp4;base64,{MP4}'},
+    ]}]}, 'bearer')
+    assert status == 415 and b'Unsupported image media type' in raw, (status, raw)
+    assert not upstream.hits, upstream.hits
+    print('Chat MP4 passed: Gemini wire body, streamed and non-streamed Chat output, and local rejections')
+
 
 def verify_image_data_urls(call, upstream):
     chat = '/v1/chat/completions'
@@ -91,6 +152,16 @@ def verify_image_data_urls(call, upstream):
 
 class Upstream(BaseHTTPRequestHandler):
     def log_message(self, *_): pass
+    def do_GET(self):
+        if self.path != '/fixture.mp4':
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/octet-stream')
+        self.send_header('Content-Length', str(len(MP4_BYTES)))
+        self.end_headers()
+        self.wfile.write(MP4_BYTES)
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.server.hits.append((self.path,body,dict(self.headers)))
@@ -161,6 +232,12 @@ def verify(binary):
         providers.append({'provider':'vertex','engine':'vertex','base_url':base,'api':['ab.fixture'],'model':[{'vertex':'vertex'}]})
         for name,engine,path in [('gemini','gemini','/v1beta'),('responses','gpt','/v1/responses'),('codex','codex','/v1/responses'),('claude','claude','/v1/messages'),('chat','gpt','/v1/chat/completions')]:
             providers.append({'provider':name,'engine':engine,'base_url':base+path,'api':'fixture-provider','model':[{name:name}]+([{'tool':'tool'},{'broken':'broken'},{'error':'error'}] if name=='chat' else [])})
+        providers.extend([
+            {'provider': 'mixed-chat', 'engine': 'gpt', 'base_url': base + '/v1/chat/completions',
+             'api': 'fixture-provider', 'model': ['mixed']},
+            {'provider': 'mixed-gemini', 'engine': 'gpt', 'base_url': base + '/v1/chat/completions',
+             'api': 'fixture-provider', 'model': ['mixed'], 'model_upstream_protocols': {'mixed': 'gemini'}},
+        ])
         providers.append({'provider':'openrouter','engine':'openrouter','base_url':base+'/v1/chat/completions',
                           'api':'fixture-provider','model':['openrouter']})
         for name in ['primary', 'fallback']:
@@ -201,6 +278,7 @@ def verify(binary):
                     time.sleep(.05)
                 body={'contents':[{'role':'user','parts':[{'text':'hello'}]}]}
                 verify_image_data_urls(call, upstream)
+                verify_chat_mp4(call, upstream, base)
                 for stream in (False, True):
                     for mode, (_, expected_status, finish) in GEMINI_CHAT_CASES.items():
                         payload = {'model': 'gemini', 'messages': [{'role': 'user', 'content': mode}], 'stream': stream}

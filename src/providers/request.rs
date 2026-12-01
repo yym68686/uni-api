@@ -24,6 +24,7 @@ use crate::providers::endpoints::responses_url;
 use crate::providers::endpoints::typesafe_endpoint_url;
 use crate::providers::gemini::chat_to_gemini;
 use crate::providers::gemini::gemini_url;
+use crate::providers::gemini::uses_native_api;
 use crate::providers::overrides::apply_overrides;
 use crate::providers::types::AttemptBody;
 use crate::providers::types::DownstreamProtocol;
@@ -188,8 +189,7 @@ pub(crate) fn build_attempt(
         && ((matches!(engine.as_str(), "gpt" | "codex") || request_type == Some("compaction"))
             && super::stream_mode::responses_wire(&engine, &provider.base_url));
     let gemini = crate::protocols::gemini::route(path);
-    let native_gemini =
-        gemini.is_some() && matches!(engine.as_str(), "gemini" | "vertex" | "vertex-gemini");
+    let native_gemini = gemini.is_some() && uses_native_api(&engine);
     let downstream_protocol = if gemini.is_some_and(|(_, a)| a != "countTokens") {
         DownstreamProtocol::Gemini
     } else if generation_path == "/v1/responses" && !native_responses_wire {
@@ -303,7 +303,7 @@ pub(crate) fn build_attempt(
     let mut summary_parts = None;
     if prompt_compaction {
         compaction::restore_history(&mut payload)?;
-        let gemini_wire = matches!(engine.as_str(), "gemini" | "vertex" | "vertex-gemini");
+        let gemini_wire = uses_native_api(&engine);
         let gemini_compat_image =
             !gemini_wire && super::gemini_effort::route(provider, original_model).is_some();
         summary_parts = compaction::summary_request(&mut payload, |part| {
@@ -479,7 +479,7 @@ pub(crate) fn build_attempt(
                 provider_stream,
             )
         }
-        "gemini" | "vertex" | "vertex-gemini" if wire_path == "/v1/chat/completions" => {
+        _ if uses_native_api(&engine) && wire_path == "/v1/chat/completions" => {
             let allow_continuation = downstream_protocol != DownstreamProtocol::ResponsesCompat
                 || input
                     .payload

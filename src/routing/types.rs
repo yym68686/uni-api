@@ -34,6 +34,14 @@ pub(crate) struct ResolvedRoute {
 }
 
 impl ResolvedRoute {
+    pub(crate) fn retain_providers(&mut self, keep: impl Fn(&Provider) -> bool) {
+        self.preferred_count = self.providers[..self.preferred_count]
+            .iter()
+            .filter(|provider| keep(provider))
+            .count();
+        self.providers.retain(|provider| keep(provider));
+    }
+
     pub(crate) fn scan_limit(&self, original: usize, provider_count: usize) -> usize {
         if self.preferred_count != 0 && self.preferred_count == provider_count {
             // A route may have tier-specific candidates but no standard fallback.

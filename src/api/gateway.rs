@@ -217,13 +217,30 @@ pub async fn handle(state: AppState, request: Request, resource_wait: Duration) 
     };
     let mut resolved = context.route.clone();
     if let Some(route) = video_task_route.as_ref() {
-        resolved
-            .providers
-            .retain(|provider| provider.name.as_ref() == route.provider_name);
+        resolved.retain_providers(|provider| provider.name.as_ref() == route.provider_name);
         if resolved.providers.is_empty() {
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "The provider used to create this video task is unavailable",
+            );
+        }
+    }
+    let (input, image_reservations, has_mp4) = match if native_interactions {
+        Ok((input, Vec::new(), false))
+    } else {
+        prepare_image_inputs(&state, input, path == "/v1/chat/completions").await
+    } {
+        Ok(prepared) => prepared,
+        Err((status, detail)) => return json_error(status, &detail),
+    };
+    if has_mp4 {
+        resolved.retain_providers(|provider| {
+            crate::providers::gemini::uses_native_api(&provider.engine)
+        });
+        if resolved.providers.is_empty() {
+            return json_error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "MP4 video input requires a Gemini native channel for this model",
             );
         }
     }
@@ -244,14 +261,6 @@ pub async fn handle(state: AppState, request: Request, resource_wait: Duration) 
         Default::default()
     };
     let auto_retry = !native_interactions && retry_policy.enabled();
-    let (input, image_reservations) = match if native_interactions {
-        Ok((input, Vec::new()))
-    } else {
-        prepare_image_inputs(&state, input).await
-    } {
-        Ok(prepared) => prepared,
-        Err((status, detail)) => return json_error(status, &detail),
-    };
     let (prompt_price, completion_price) =
         crate::routing::access::model_prices(&context.snapshot.preferences, &context.facts.model);
     let use_guarded_stream = matches!(path.as_str(), "/v1/chat/completions" | "/v1/responses")
@@ -282,7 +291,7 @@ pub async fn handle(state: AppState, request: Request, resource_wait: Duration) 
         api_key_role,
         request_model,
         video_task_route,
-        providers: resolved.providers,
+        route: resolved,
         max_attempts,
         auto_retry,
         input,

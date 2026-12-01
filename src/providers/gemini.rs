@@ -7,6 +7,54 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use url::Url;
 
+pub(crate) const MP4_DATA_URL_PREFIX: &str = "data:video/mp4;base64,";
+const MAX_INLINE_MEDIA_BASE64_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_INLINE_MP4_BYTES: usize = MAX_INLINE_MEDIA_BASE64_BYTES / 4 * 3;
+
+pub(crate) fn uses_native_api(engine: &str) -> bool {
+    let engine = engine.trim();
+    ["gemini", "vertex", "vertex-gemini"]
+        .iter()
+        .any(|native| engine.eq_ignore_ascii_case(native))
+}
+
+pub(crate) fn is_mp4(bytes: &[u8]) -> bool {
+    let Some(header) = bytes.get(..16) else {
+        return false;
+    };
+    if &header[4..8] != b"ftyp" {
+        return false;
+    }
+    let size = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let Some(brands) = bytes
+        .get(8..size as usize)
+        .filter(|brands| brands.len() >= 8)
+    else {
+        return false;
+    };
+    let major_brand = &brands[..4];
+    let mp4_brand = |brand: &[u8]| {
+        matches!(
+            brand,
+            b"isom"
+                | b"iso2"
+                | b"iso3"
+                | b"iso4"
+                | b"iso5"
+                | b"iso6"
+                | b"iso7"
+                | b"iso8"
+                | b"iso9"
+                | b"mp41"
+                | b"mp42"
+                | b"avc1"
+                | b"dash"
+                | b"M4V "
+        )
+    };
+    mp4_brand(major_brand) || brands[8..].chunks_exact(4).any(mp4_brand)
+}
+
 pub(crate) struct ThoughtSignatureCache {
     pub(crate) values: HashMap<String, String>,
     pub(crate) order: VecDeque<String>,
@@ -702,6 +750,16 @@ pub(crate) fn data_url_part(value: &str) -> Option<Value> {
 }
 
 fn validated_data_url_part(value: &str) -> Result<Option<Value>, String> {
+    if let Some(body) = value.strip_prefix(MP4_DATA_URL_PREFIX) {
+        if body.len() > MAX_INLINE_MEDIA_BASE64_BYTES
+            || !BASE64.decode(body).is_ok_and(|bytes| is_mp4(&bytes))
+        {
+            return Err("invalid MP4 data URL".into());
+        }
+        return Ok(Some(
+            json!({"inlineData":{"mimeType":"video/mp4","data":body}}),
+        ));
+    }
     let (mime, body) = validated_image_data_url(value)?;
     let mut part = json!({"inlineData":{"mimeType":mime,"data":body}});
     if let Some(signature) = gemini_image_thought_signature(body) {
@@ -734,7 +792,7 @@ pub(super) fn validated_image_data_url(value: &str) -> Result<(&str, &str), Stri
 }
 
 fn valid_inline_media(data: &str) -> bool {
-    !data.is_empty() && data.len() <= 16 * 1024 * 1024 && BASE64.decode(data).is_ok()
+    !data.is_empty() && data.len() <= MAX_INLINE_MEDIA_BASE64_BYTES && BASE64.decode(data).is_ok()
 }
 
 pub(crate) fn compaction_compat_image(part: &Value) -> Option<Value> {

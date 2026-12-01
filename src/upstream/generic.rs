@@ -72,7 +72,7 @@ pub(crate) struct AttemptLoop {
     pub(crate) api_key_role: String,
     pub(crate) request_model: String,
     pub(crate) video_task_route: Option<VideoTaskRoute>,
-    pub(crate) providers: Vec<Arc<Provider>>,
+    pub(crate) route: crate::routing::types::ResolvedRoute,
     pub(crate) max_attempts: usize,
     pub(crate) auto_retry: bool,
     pub(crate) input: PreparedInput,
@@ -132,13 +132,12 @@ pub(crate) async fn next_generic_hedge_plan(
     if !unknown_400.can_attempt(execution.max_attempts) {
         return None;
     }
-    let route = &execution.context.route;
-    while *cursor < route.scan_limit(execution.max_attempts, execution.providers.len()) {
+    let route = &execution.route;
+    while *cursor < route.scan_limit(execution.max_attempts, route.providers.len()) {
         let attempt_index = *cursor;
         *cursor += 1;
-        let provider = execution.providers
-            [route.candidate_index(attempt_index, execution.providers.len())]
-        .clone();
+        let provider =
+            route.providers[route.candidate_index(attempt_index, route.providers.len())].clone();
         if !execution
             .state
             .runtime
@@ -737,7 +736,7 @@ pub(crate) async fn run_hedged_attempt_loop(
                             provider: &context.provider,
                             key: &context.provider_key,
                             original_model: &context.original_model,
-                            has_alternative: execution.providers.len() > 1,
+                            has_alternative: execution.route.providers.len() > 1,
                             status: failure.status.as_u16(),
                             detail: &failure.detail,
                             provider_model_unavailable: policy.provider_model_unavailable,
@@ -866,7 +865,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         api_key_role,
         request_model,
         video_task_route,
-        providers,
+        route,
         max_attempts,
         auto_retry,
         input,
@@ -896,7 +895,8 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         &path,
     ) == Some("compaction");
     let mut compaction_visited = HashSet::new();
-    let scan_limit = context.route.scan_limit(max_attempts, providers.len());
+    let providers = &route.providers;
+    let scan_limit = route.scan_limit(max_attempts, providers.len());
     let mut cache_fallback = None;
     let mut dispatched = 0usize;
     let routing_trace = RoutingTrace {
@@ -920,10 +920,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         let provider = if cache_last_resort {
             cache_fallback.take().unwrap()
         } else {
-            providers[context
-                .route
-                .candidate_index(attempt_index, providers.len())]
-            .clone()
+            providers[route.candidate_index(attempt_index, providers.len())].clone()
         };
         cursor += 1;
         if !state
@@ -1274,8 +1271,8 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     let outcome_api_key = api_key.clone();
                     let outcome_path = path.clone();
                     let outcome_method = method.clone();
-                    let has_alternative = if context.route.preferred_count > 0 {
-                        context.route.has_alternative(&provider)
+                    let has_alternative = if route.preferred_count > 0 {
+                        route.has_alternative(&provider)
                     } else {
                         providers.len() > 1
                     };
@@ -1582,8 +1579,8 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                             provider: &provider,
                             key: &provider_key_raw,
                             original_model: &original_model,
-                            has_alternative: if context.route.preferred_count > 0 {
-                                context.route.has_alternative(&provider)
+                            has_alternative: if route.preferred_count > 0 {
+                                route.has_alternative(&provider)
                             } else {
                                 providers.len() > 1
                             },

@@ -48,6 +48,16 @@ as JPEG). It forwards the original image bytes with the canonical MIME type and
 base64 padding. Unrecognized image bytes, invalid base64, animated GIFs, and
 oversize inputs still fail locally without using a channel retry.
 
+On `POST /v1/chat/completions`, a user message can carry MP4 video in an
+`image_url.url` part as a `data:video/mp4;base64,...` URL or an HTTP(S) URL
+that returns MP4 bytes. The adapter sends the video as a Gemini
+`inlineData` part with MIME type `video/mp4` and preserves message part
+order. Only channels using native Gemini or Vertex Gemini are eligible.
+The caller receives the usual Chat Completions response, including for
+streaming. Each video is limited by `RUST_IMAGE_INPUT_MAX_BYTES` and a hard
+inline limit of 12 MiB. Larger videos can use the Gemini native API with a
+provider-supported file reference.
+
 For converted Chat/Responses requests ending in ordinary assistant text, the
 Gemini adapter preserves that text and appends a user turn containing `Continue.`.
 This supports Gemini providers that reject a final `model` turn. It is an explicit
