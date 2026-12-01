@@ -564,11 +564,13 @@ impl ChatResponseError {
     }
 }
 
-pub(crate) fn chat_prompt_block(value: &Value) -> Option<ChatResponseError> {
+fn prompt_block_reason(value: &Value) -> Option<&str> {
     let reason = value.pointer("/promptFeedback/blockReason")?.as_str()?;
-    if reason.is_empty() || reason == "BLOCK_REASON_UNSPECIFIED" {
-        return None;
-    }
+    (!reason.trim().is_empty() && reason != "BLOCK_REASON_UNSPECIFIED").then_some(reason)
+}
+
+pub(crate) fn chat_prompt_block(value: &Value) -> Option<ChatResponseError> {
+    let reason = prompt_block_reason(value)?;
     // Preserve the reason enum, not the upstream's free-form feedback.
     let reason = match reason {
         "SAFETY" => "SAFETY",
@@ -608,6 +610,50 @@ pub(crate) fn finish_chat_response(
         )),
         _ => Ok(finish),
     }
+}
+
+pub(crate) fn has_native_result(value: &Value) -> bool {
+    prompt_block_reason(value).is_some()
+        || value
+            .get("candidates")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|candidate| {
+                let reason = candidate["finishReason"].as_str().unwrap_or_default();
+                // Gemini reports filtering and token limits as native results,
+                // even when there are no content parts.
+                matches!(chat_finish_reason(reason), "content_filter" | "length")
+                    || matches!(reason, "LANGUAGE" | "MODEL_ARMOR")
+                    || candidate
+                        .pointer("/content/parts")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .any(native_part_has_output)
+            })
+}
+
+fn native_part_has_output(part: &Value) -> bool {
+    [
+        "/text",
+        "/inlineData/data",
+        "/inline_data/data",
+        "/fileData/fileUri",
+        "/file_data/file_uri",
+        "/functionCall/name",
+        "/functionResponse/name",
+        "/executableCode/code",
+        "/codeExecutionResult/outcome",
+        "/toolCall/toolType",
+        "/toolResponse/toolType",
+    ]
+    .iter()
+    .any(|field| {
+        part.pointer(field)
+            .and_then(Value::as_str)
+            .is_some_and(|text| !text.trim().is_empty())
+    })
 }
 
 pub(crate) fn finish_reason(reason: &str) -> &'static str {

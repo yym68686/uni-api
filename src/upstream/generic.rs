@@ -2773,7 +2773,6 @@ async fn dispatch_upstream_attempt(
     );
     let native_gemini = prepared.downstream_protocol == DownstreamProtocol::Gemini
         && prepared.adapter == ResponseAdapter::GeminiToChat;
-    let preserved_gemini = native_gemini.then(|| upstream.clone());
     let normalized = match prepared.adapter {
         ResponseAdapter::Search => normalize_search_response(&prepared.url, &upstream),
         ResponseAdapter::ResponsesToChat => responses_to_chat(&upstream, &prepared.original_model),
@@ -2863,15 +2862,25 @@ async fn dispatch_upstream_attempt(
             upstream_url: prepared.url,
         });
     }
-    let normalized = if prepared.downstream_protocol == DownstreamProtocol::Gemini {
-        preserved_gemini.unwrap_or_else(|| {
-            crate::protocols::gemini::response_from_chat(&normalized, &prepared.request_model)
-        })
+    let normalized = if prepared.downstream_protocol == DownstreamProtocol::Gemini && !native_gemini
+    {
+        crate::protocols::gemini::response_from_chat(&normalized, &prepared.request_model)
     } else if prepared.downstream_protocol == DownstreamProtocol::ResponsesCompat {
         chat_to_responses_response(&normalized, &prepared.request_model)
     } else {
         normalized
     };
+    if prepared.downstream_protocol == DownstreamProtocol::Gemini
+        && !crate::protocols::gemini::has_native_result(&normalized)
+    {
+        return Err(AttemptFailure {
+            failure_reason: "protocol_error".into(),
+            status: StatusCode::BAD_GATEWAY,
+            detail: "Gemini returned no usable response content or tool calls".into(),
+            upstream_url: prepared.url,
+            response: None,
+        });
+    }
     if matches!(
         prepared.adapter,
         ResponseAdapter::LingjingVideo | ResponseAdapter::CallxyqVideo

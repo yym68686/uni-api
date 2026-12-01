@@ -37,6 +37,21 @@ GEMINI_CHAT_CASES = {
     'text-without-usage': (candidate('STOP', [{'text': 'hello without usage'}]), 200, 'stop'),
     'image-without-text': (candidate('STOP', [{'inlineData': {'mimeType': 'image/png', 'data': 'iVBORw0KGgo='}}]), 200, 'stop'),
 }
+EMPTY_NATIVE_USAGE = {'promptTokenCount': 100, 'candidatesTokenCount': 0, 'totalTokenCount': 100}
+GEMINI_NATIVE_CASES = {
+    'usage-only': {'usageMetadata': EMPTY_NATIVE_USAGE},
+    'empty-stop-with-usage': {**candidate('STOP'), 'usageMetadata': EMPTY_NATIVE_USAGE},
+    'metadata-only-part': candidate('STOP', [{'thoughtSignature': 'opaque-fixture-signature'}]),
+    'zero-text': {**candidate('STOP', [{'text': '0'}]), 'usageMetadata': EMPTY_NATIVE_USAGE},
+    'later-candidate': {'candidates': [
+        {'index': 0, 'finishReason': 'STOP'},
+        {'index': 1, 'finishReason': 'STOP', 'content': {'parts': [{'text': 'second'}]}},
+    ]},
+    'file-output': candidate('STOP', [
+        {'fileData': {'mimeType': 'video/mp4', 'fileUri': 'gs://fixture/video.mp4'}},
+    ]),
+    'code-output': candidate('STOP', [{'codeExecutionResult': {'outcome': 'OUTCOME_OK'}}]),
+}
 
 # A recognizable MP4 container header is sufficient for the recording mock.
 MP4_BYTES = b"\x00\x00\x00\x14ftypisom\x00\x00\x00\x00mp42"
@@ -195,6 +210,12 @@ class Upstream(BaseHTTPRequestHandler):
                     events = [{'usageMetadata': {'promptTokenCount': 100}},
                               {'candidates': [{'content': {'parts': [TOOL_PART]}}]},
                               candidate('STOP'), {'usageMetadata': USAGE}]
+            if mode in GEMINI_NATIVE_CASES:
+                value = GEMINI_NATIVE_CASES[mode]
+                events = [value]
+                if mode == 'zero-text':
+                    events = [candidate('FINISH_REASON_UNSPECIFIED', [{'text': '  '}]), value]
+            if mode in GEMINI_CHAT_CASES or mode in GEMINI_NATIVE_CASES:
                 if '/models/gemini-failover:' in self.path and self.path.startswith('/fallback/'):
                     value = {**candidate('STOP', [{'text': 'fallback completed'}]), 'usageMetadata': USAGE}
                     events = [value]
@@ -330,6 +351,45 @@ def verify(binary):
                     status, _, raw = call(path, {'contents': [{'parts': [{'text': 'blocked-prompt'}]}]})
                     assert status == 200 and b'"blockReason":"SAFETY"' in raw, (stream, status, raw)
                 print(f'Gemini Chat response outcome matrix passed: {2 * (len(GEMINI_CHAT_CASES) + 3)} cases')
+                invalid_native = (
+                    'empty-object', 'empty-candidates', 'empty-stop', 'usage-only',
+                    'empty-stop-with-usage', 'metadata-only-part', 'nameless-tool',
+                )
+                valid_native = (
+                    'zero-text', 'later-candidate', 'tool-stop', 'image-without-text', 'file-output',
+                    'code-output', 'blocked-prompt', 'empty-filtered-candidate',
+                    'empty-truncated-candidate', 'text-without-usage',
+                )
+                for version, action in (
+                    ('v1beta', 'generateContent'),
+                    ('v1beta', 'streamGenerateContent?alt=sse'),
+                    ('v1', 'streamGenerateContent'),
+                ):
+                    stream = action.startswith('stream')
+                    for mode in invalid_native + valid_native:
+                        upstream.hits.clear()
+                        payload = {'contents': [{'parts': [{'text': mode}]}]}
+                        status, _, raw = call(f'/{version}/models/gemini-failover:{action}', payload, 'none',
+                                              extra={'Authorization': 'Bearer gemini-failover'})
+                        assert status == 200, (action, mode, status, raw)
+                        paths = [path.split('/')[1] for path, _, _ in upstream.hits]
+                        if mode in invalid_native:
+                            assert paths == ['primary', 'fallback'] and b'fallback completed' in raw, (mode, paths, raw)
+                            upstream.hits.clear()
+                            status, _, raw = call(f'/{version}/models/gemini:{action}', payload)
+                            assert status == 502 and json.loads(raw)['error']['code'] == 502, (action, mode, status, raw)
+                            assert len(upstream.hits) == 1, upstream.hits
+                            continue
+                        assert paths == ['primary'], (mode, paths)
+                        frames = (decode(raw) if '?alt=sse' in action else
+                                  (json.loads(raw) if stream else [json.loads(raw)]))
+                        if stream and mode == 'tool-stop':
+                            assert any(TOOL_PART in c.get('content', {}).get('parts', [])
+                                       for frame in frames for c in frame.get('candidates', [])), frames
+                        else:
+                            expected = (GEMINI_NATIVE_CASES if mode in GEMINI_NATIVE_CASES else GEMINI_CHAT_CASES)[mode]
+                            assert frames[-1] == (expected if mode in GEMINI_NATIVE_CASES else expected[0]), (action, mode, frames)
+                    print(f'Gemini {version} {action} output validation passed')
                 for model in ['gemini','responses','codex','claude','chat']:
                     for version in ['v1beta','v1']:
                         for action,suffix in [('generateContent',''),('streamGenerateContent','?alt=sse'),('streamGenerateContent','')]:

@@ -314,18 +314,7 @@ fn real_output(event: &[u8]) -> Result<bool, PrecommitFailure> {
         });
     }
     if payload.get("candidates").is_some() || payload.get("promptFeedback").is_some() {
-        return Ok(payload.pointer("/promptFeedback/blockReason").is_some()
-            || payload
-                .get("candidates")
-                .and_then(Value::as_array)
-                .is_some_and(|cs| {
-                    cs.iter().any(|c| {
-                        c.get("finishReason").is_some()
-                            || c.pointer("/content/parts")
-                                .and_then(Value::as_array)
-                                .is_some_and(|p| !p.is_empty())
-                    })
-                }));
+        return Ok(crate::protocols::gemini::has_native_result(&payload));
     }
     Ok(payload
         .get("choices")
