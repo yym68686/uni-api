@@ -16,11 +16,13 @@ import time
 RETRY = {"failed", "coalesced", "eof", "whitespace-failed", "empty-completed",
          "whitespace-completed", "empty-incomplete", "malformed", "wrong-type",
          "wrong-content-type", "done-only", "multiline-failed", "timeout", "overflow", "flat-error",
-         "reasoning-failed", "reasoning-eof", "reasoning-read-error", "reasoning-timeout"}
+         "reasoning-failed", "reasoning-eof", "reasoning-read-error", "reasoning-timeout",
+         "audio-marker-eof", "audio-marker-completed"}
 NO_RETRY = {"text-failed", "tool-failed", "custom-tool-failed", "partial-incomplete", "flat-error-after-output",
-            "reasoning-then-text-failed", "reasoning-then-tool-failed"}
+            "reasoning-then-text-failed", "reasoning-then-tool-failed", "real-audio-failed"}
 SUCCESS = {"tool-only", "terminal-only", "whitespace-success", "opaque-reasoning", "refusal", "long-reasoning-success"}
-CASES = sorted(RETRY | NO_RETRY | SUCCESS | {"semantic-400", "flat-400", "exhausted"})
+SEMANTIC_400 = {"semantic-400", "flat-400", "audio-marker-400", "audio-marker-coalesced-400"}
+CASES = sorted(RETRY | NO_RETRY | SUCCESS | SEMANTIC_400 | {"exhausted"})
 VARIANTS = [("gpt", False, 0, False), ("codex", False, 0, True),
             ("gpt", True, 0, False), ("gpt", True, 3, False), ("codex", True, 3, False)]
 
@@ -44,6 +46,17 @@ def fixture(case, role):
     ok = created + event("response.output_text.delta", delta="OK") + complete([text])
     if role != "first" and case != "exhausted":
         return [ok]
+    if case.startswith("audio-marker-"):
+        prefix = created + event("response.queued", response={"id": rid, "status": "queued"})
+        prefix += event("response.audio.delta", sequence_number=2, delta="AAAAAAAAAAAAAAAA")
+        rejected = event("response.failed", response={"id": rid, "status": "failed", "error": {
+            "type": "invalid_request_error", "code": "invalid_encrypted_content", "message": "synthetic failure"}})
+        if case == "audio-marker-400": return [prefix, rejected]
+        if case == "audio-marker-coalesced-400": return [prefix + rejected]
+        if case == "audio-marker-eof": return [prefix]
+        if case == "audio-marker-completed": return [prefix, complete([])]
+    if case == "real-audio-failed":
+        return [created + event("response.audio.delta", delta="AQIDBA=="), failure]
     if case in ("flat-error", "flat-400", "flat-error-after-output"):
         flat = event("error", code="invalid_request_error" if case == "flat-400" else "rate_limit_exceeded",
                      message="synthetic flat error", param=None, sequence_number=2)
@@ -184,7 +197,7 @@ def verify(binary, engine, mixed, budget, hedging, converted=False):
                         except http.client.IncompleteRead as error: wire = error.partial
                         conn.close()
                         hits = [role for model, role, _ in server.hits if model == case]
-                        retried = case in RETRY or case == "exhausted" or case in ("semantic-400", "flat-400") and budget > 0
+                        retried = case in RETRY or case == "exhausted" or case in SEMANTIC_400 and budget > 0
                         assert hits == (["first", "fallback"] if retried else ["first"]), (label, case, hits, wire)
                         if not converted:
                             assert len({sha for model, _, sha in server.hits if model == case}) == 1, (label, case, "request mutated")
@@ -194,6 +207,11 @@ def verify(binary, engine, mixed, budget, hedging, converted=False):
                         if retried:
                             assert f"resp_first_{case}".encode() not in wire, (label, case, "failed metadata leaked", wire)
                             assert b"fixture-private-reasoning" not in wire and b"opaque-fixture" not in wire, (label, case)
+                        if case.startswith("audio-marker-"):
+                            assert b"response.audio.delta" not in wire, (label, case, "placeholder leaked", wire)
+                        if not converted and case in {"text-failed", "tool-failed", "custom-tool-failed", "real-audio-failed"}:
+                            assert wire.count(b"event: response.failed\n") == 1 and b"synthetic failure" not in wire, (label, case, wire)
+                            assert b"[DONE]" not in wire, (label, case, wire)
                         if case == "long-reasoning-success":
                             assert wire.count(b"fixture-private-reasoning") == 257, (label, case)
                             assert wire.index(b"fixture-private-reasoning") < wire.index(b"response.output_text.delta")
@@ -208,7 +226,8 @@ def verify(binary, engine, mixed, budget, hedging, converted=False):
                             assert any(v.get("type") == "error" for v in values), (label, case, values)
                     deadline = time.monotonic() + 8
                     while time.monotonic() < deadline and sum(f.get("kind") == "request" for f in server.facts) < len(cases): time.sleep(.1)
-                    for case in ("whitespace-failed", "whitespace-completed", "empty-completed", "failed"):
+                    for case in [c for c in cases if c.startswith("audio-marker-") or c in
+                                 ("whitespace-failed", "whitespace-completed", "empty-completed", "failed")]:
                         fact = next(f for f in server.facts if f.get("kind") == "attempt" and f.get("request_id") == case and f.get("provider") == "first")
                         assert fact.get("first_output_ms") is None and fact.get("first_text_ms") is None, (label, case, fact)
                     if not mixed and not converted:

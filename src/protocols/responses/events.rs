@@ -1,3 +1,5 @@
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use base64::Engine as _;
 use bytes::Bytes;
 use serde_json::Value;
 
@@ -207,7 +209,13 @@ pub(crate) fn has_real_output(event_type: &str, payload: &Value) -> bool {
         return payload
             .get("delta")
             .and_then(Value::as_str)
-            .is_some_and(|value| !value.trim().is_empty());
+            .map(str::trim)
+            .is_some_and(|value| match event_type {
+                "response.audio.delta" | "response.output_audio.delta" => {
+                    !value.is_empty() && !is_empty_audio_marker(value)
+                }
+                _ => !value.is_empty(),
+            });
     }
     if matches!(
         event_type,
@@ -232,6 +240,20 @@ pub(crate) fn has_real_output(event_type: &str, payload: &Value) -> bool {
             });
     }
     false
+}
+
+fn is_empty_audio_marker(delta: &str) -> bool {
+    // Some Responses relays prime the stream with up to 12 zero bytes, encoded
+    // as a nonempty audio delta. This is not generated audio. Check only tiny
+    // packets so legitimate audio (including silence) retains its wire contract.
+    if delta.len() > 16 || !delta.starts_with('A') {
+        return false;
+    }
+    let mut decoded = [0; 12];
+    STANDARD
+        .decode_slice(delta, &mut decoded)
+        .or_else(|_| STANDARD_NO_PAD.decode_slice(delta, &mut decoded))
+        .is_ok_and(|len| len > 0 && decoded[..len].iter().all(|byte| *byte == 0))
 }
 
 pub(crate) fn part_has_text(part: &Value) -> bool {
@@ -313,4 +335,26 @@ pub(crate) fn encode_event(event_type: &str, payload: &Value) -> Result<Bytes, S
     Ok(Bytes::from(format!(
         "event: {event_type}\ndata: {data}\n\n"
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_real_output;
+    use serde_json::json;
+
+    #[test]
+    fn only_tiny_zero_audio_is_a_placeholder() {
+        for kind in ["response.audio.delta", "response.output_audio.delta"] {
+            for marker in ["", "  ", "AA==", "AA", "AAAAAAAAAAAAAAAA"] {
+                assert!(!has_real_output(kind, &json!({"delta": marker})));
+            }
+            for output in ["AQIDBA==", "AAAAAAAAAAAAAAAAAAAAAA=="] {
+                assert!(has_real_output(kind, &json!({"delta": output})));
+            }
+        }
+        assert!(has_real_output(
+            "response.output_text.delta",
+            &json!({"delta": "AAAAAAAAAAAAAAAA"})
+        ));
+    }
 }

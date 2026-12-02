@@ -94,18 +94,21 @@ def verify(binary, mixed):
                         assert response.status == 200, (case, response.status)
                         wire = b""
                         if case.endswith("close"):
-                            kind = case.split("-", 1)[0].encode()
-                            while b"event: response." + kind not in wire or not wire.endswith(b"\n\n"):
+                            kind = case.split("-", 1)[0]
+                            terminal = b"event: response." + kind.encode() + b"\n"
+                            while terminal not in wire or not wire.endswith(b"\n\n"):
                                 part = response.read(1)
-                                if not part:
-                                    # Native raw mode filters an upstream failure terminal.
-                                    assert not mixed and case.startswith("failed-"), (case, wire)
-                                    break
+                                assert part, (case, wire)
                                 wire += part
                         else:
                             wire = response.read()
                         response.close()
                         conn.close()
+                        if case.startswith("failed-"):
+                            assert wire.count(b"event: response.failed\n") == 1, (case, wire)
+                            assert b"synthetic failure" not in wire, (case, wire)
+                            if not mixed:
+                                assert b'"status_code":500' in wire, (case, wire)
                         assert server.hits.count(case) == 1, (case, server.hits)
                     deadline = time.monotonic() + 8
                     while time.monotonic() < deadline and sum(f.get('kind') == 'request' for f in server.facts) < len(cases): time.sleep(.1)

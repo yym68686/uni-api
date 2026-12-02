@@ -26,6 +26,12 @@ add a global provider/key cooldown or convert 400 into 502. Raw attempt and
 billing status remain 400 (an SSE semantic 400 may have upstream HTTP 200); if
 no eligible channel succeeds, the request ends with 400.
 
+Tiny all-zero Responses audio deltas used as stream-priming markers are not
+substantive output. A later failure can still advance to the next route if no
+real output has been sent. After genuine output, upstream semantic failures
+end the native stream with a sanitized SSE failure terminal, without replaying the
+request or forwarding the original provider error body.
+
 The console exposes this setting only when the gateway advertises
 `all_upstream_400_retries`; it will not silently restore nonzero intent to an
 older gateway. Existing persisted settings are preserved. The bootstrap header

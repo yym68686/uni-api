@@ -1423,25 +1423,14 @@ async fn run_active_attempt(
                     Err(_) => break 'request false,
                 }
             }
-            if let Terminal::SemanticFailure {
-                event_type,
-                payload,
-            } = terminal
-            {
-                let outcome = semantic_failure_outcome(&active, &event_type, &payload, true);
-                let _ = coordinator.complete(&state, &outcome).await;
-                break 'request false;
-            }
-            finish_terminal(
+            break 'request finish_observed_terminal(
                 &state,
                 &mut coordinator,
-                active.plan.attempt_id.clone(),
-                active.status,
-                &mut active.stats,
+                &mut active,
+                &mut output,
                 terminal,
             )
             .await;
-            break 'request true;
         }
 
         loop {
@@ -1775,8 +1764,14 @@ async fn run_raw_committed(
                             return false;
                         }
                         if let Some(terminal) = terminal {
-                            return finish_observed_terminal(state, coordinator, active, terminal)
-                                .await;
+                            return finish_observed_terminal(
+                                state,
+                                coordinator,
+                                active,
+                                output,
+                                terminal,
+                            )
+                            .await;
                         }
                     }
 
@@ -1826,8 +1821,14 @@ async fn run_raw_committed(
                             return false;
                         }
                         if let Some(terminal) = terminal {
-                            return finish_observed_terminal(state, coordinator, active, terminal)
-                                .await;
+                            return finish_observed_terminal(
+                                state,
+                                coordinator,
+                                active,
+                                output,
+                                terminal,
+                            )
+                            .await;
                         }
                         complete_failure(
                             state,
@@ -1902,8 +1903,8 @@ async fn send_raw_wire(
 /// Upstream providers sometimes append heartbeats or unrelated bytes after
 /// `response.completed` in the same HTTP chunk. Raw forwarding must stop at
 /// the semantic terminal instead of sending that suffix first. A semantic
-/// failure is omitted from the returned wire prefix so the downstream stream
-/// closes without exposing the provider's error event.
+/// failure is omitted from the returned wire prefix; the caller sends a
+/// sanitized terminal instead of exposing the provider's error event.
 fn raw_terminal_prefix(
     frames: Vec<SseFrame>,
     stats: &mut StreamStats,
@@ -1923,10 +1924,7 @@ fn raw_terminal_prefix(
         let wire = frame.wire.clone();
         let terminal = inspect_terminal_frame(&frame, stats)?;
         if let Some(terminal) = terminal {
-            // A semantic failure after committed output is an internal
-            // terminal only. Do not leak the provider's error event to the
-            // downstream SSE client; the transport closes after the already
-            // emitted content.
+            // Never forward the provider's raw error to the SSE client.
             if !matches!(terminal, Terminal::SemanticFailure { .. }) {
                 prefix.extend_from_slice(&wire);
             }
@@ -1941,6 +1939,7 @@ async fn finish_observed_terminal(
     state: &AppState,
     coordinator: &mut Coordinator,
     active: &mut ActiveAttempt,
+    output: &mut OutputSink,
     terminal: Terminal,
 ) -> bool {
     if let Terminal::SemanticFailure {
@@ -1949,7 +1948,7 @@ async fn finish_observed_terminal(
     } = &terminal
     {
         let outcome = semantic_failure_outcome(active, event_type, payload, true);
-        let _ = coordinator.complete(state, &outcome).await;
+        finish_committed_semantic_failure(state, coordinator, output, &outcome).await;
         return false;
     }
     finish_terminal(
@@ -1962,6 +1961,29 @@ async fn finish_observed_terminal(
     )
     .await;
     true
+}
+
+async fn finish_committed_semantic_failure(
+    state: &AppState,
+    coordinator: &mut Coordinator,
+    output: &mut OutputSink,
+    outcome: &Value,
+) {
+    let _ = coordinator.complete(state, outcome).await;
+    // Real output is already public. Preserve it, without replaying the
+    // request or leaking the provider's raw error to the downstream client.
+    let error = public_outcome_error(outcome);
+    let (kind, payload) = if outcome["event_type"] == "response.failed" {
+        (
+            "response.failed",
+            json!({"type":"response.failed","response":{"status":"failed","error":error}}),
+        )
+    } else {
+        ("error", json!({"type":"error","error":error}))
+    };
+    if let Ok(wire) = encode_event(kind, &payload) {
+        let _ = output.send_wire(wire).await;
+    }
 }
 
 async fn run_selective_committed(
@@ -2305,7 +2327,7 @@ async fn retry_after_public_start_python(
     }
 }
 
-async fn send_final_inband(output: &mut OutputSink, message: &Value) -> Result<(), ()> {
+fn public_outcome_error(message: &Value) -> Value {
     let status = message
         .get("status_code")
         .and_then(Value::as_u64)
@@ -2313,10 +2335,11 @@ async fn send_final_inband(output: &mut OutputSink, message: &Value) -> Result<(
         .and_then(|n| StatusCode::from_u16(n).ok())
         .filter(|s| !s.is_success())
         .unwrap_or(StatusCode::BAD_GATEWAY);
-    let error = json!({
-        "type": "error",
-        "error": PublicError::new(status).object(),
-    });
+    PublicError::new(status).object()
+}
+
+async fn send_final_inband(output: &mut OutputSink, message: &Value) -> Result<(), ()> {
+    let error = json!({"type":"error","error":public_outcome_error(message)});
     let wire = encode_event("error", &error).map_err(|_| ())?;
     output.send_wire(wire).await?;
     output
@@ -2434,7 +2457,7 @@ async fn process_active_frames(
                 return ActiveFrameResult::Retry(outcome);
             }
             let outcome = semantic_failure_outcome(active, event_type, payload, true);
-            let _ = coordinator.complete(state, &outcome).await;
+            finish_committed_semantic_failure(state, coordinator, output, &outcome).await;
             return ActiveFrameResult::Done(false);
         }
 
