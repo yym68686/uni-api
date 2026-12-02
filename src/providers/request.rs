@@ -294,6 +294,7 @@ pub(crate) fn build_attempt(
             wire_model: None,
             downstream_protocol,
             chat_stream_include_usage,
+            required_chat_tool: None,
             provider_key: provider_key.to_owned(),
             estimated_video_tokens: None,
         });
@@ -995,6 +996,14 @@ pub(crate) fn build_attempt(
             .map(str::to_owned),
         downstream_protocol,
         chat_stream_include_usage,
+        required_chat_tool: (path == "/v1/chat/completions")
+            .then(|| {
+                input
+                    .payload
+                    .as_ref()
+                    .and_then(crate::protocols::chat::RequiredTool::from_request)
+            })
+            .flatten(),
         provider_key: provider_key.to_owned(),
         estimated_video_tokens,
     })

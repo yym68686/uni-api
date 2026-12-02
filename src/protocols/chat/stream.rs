@@ -4,7 +4,7 @@ use axum::{
     body::Body,
     http::{HeaderValue, Response},
 };
-use std::{future::Future, io, time::Duration};
+use std::{collections::HashSet, future::Future, io, time::Duration};
 
 use bytes::Bytes;
 use futures_util::{stream, StreamExt};
@@ -14,6 +14,9 @@ use tokio::{
     time::Instant,
 };
 
+use super::{
+    explicit_no_call, has_refusal, RequiredTool, MISSING_TOOL_CALL, MISSING_TOOL_CALL_DETAIL,
+};
 use crate::protocols::provider_stream::PrecommitFailure;
 use crate::protocols::provider_stream::Translation;
 use tokio_stream::wrappers::ReceiverStream;
@@ -219,17 +222,19 @@ fn heartbeat_body(response: Response<Body>, interval: Option<Duration>) -> Respo
 pub async fn preflight(
     translation: Translation,
     deadline: Option<Instant>,
+    required_tool: Option<&RequiredTool>,
 ) -> Result<Translation, PrecommitFailure> {
     let Translation { response, outcome } = translation;
     let (parts, body) = response.into_parts();
     let mut body = body.into_data_stream();
     let mut buffer = Vec::new();
     let mut retained = Vec::new();
+    let mut tool_gate = required_tool.map(ToolGate::new);
     loop {
         while let Some((end, separator)) =
             crate::protocols::provider_stream::next_event_boundary(&buffer)
         {
-            let commit = real_output(&buffer[..end])?;
+            let commit = real_output(&buffer[..end], tool_gate.as_mut())?;
             retained.extend(buffer.drain(..end + separator));
             if retained.len() > MAX_PRECOMMIT_BYTES {
                 return Err(failure("Chat metadata exceeded 1 MiB before real output"));
@@ -277,7 +282,55 @@ fn failure(detail: &str) -> PrecommitFailure {
     }
 }
 
-fn real_output(event: &[u8]) -> Result<bool, PrecommitFailure> {
+fn missing_tool_call() -> PrecommitFailure {
+    PrecommitFailure {
+        failure_reason: Some(MISSING_TOOL_CALL),
+        status_code: 502,
+        detail: MISSING_TOOL_CALL_DETAIL.into(),
+    }
+}
+
+struct ToolGate<'a> {
+    required: &'a RequiredTool,
+    satisfied: HashSet<u64>,
+    refusals: HashSet<u64>,
+}
+
+impl<'a> ToolGate<'a> {
+    fn new(required: &'a RequiredTool) -> Self {
+        Self {
+            required,
+            satisfied: HashSet::new(),
+            refusals: HashSet::new(),
+        }
+    }
+
+    fn observe(&mut self, payload: &Value) -> Result<bool, PrecommitFailure> {
+        for choice in payload["choices"].as_array().into_iter().flatten() {
+            let index = choice["index"].as_u64().unwrap_or(0);
+            if index >= self.required.choices || self.satisfied.contains(&index) {
+                continue;
+            }
+            let delta = &choice["delta"];
+            if has_refusal(delta) {
+                self.refusals.insert(index);
+            }
+            if self.required.is_called(delta)
+                || explicit_no_call(choice, self.refusals.contains(&index))
+            {
+                self.satisfied.insert(index);
+            } else if choice["finish_reason"].is_string() {
+                return Err(missing_tool_call());
+            }
+        }
+        Ok(self.satisfied.len() as u64 == self.required.choices)
+    }
+}
+
+fn real_output(
+    event: &[u8],
+    tool_gate: Option<&mut ToolGate<'_>>,
+) -> Result<bool, PrecommitFailure> {
     let text =
         std::str::from_utf8(event).map_err(|_| failure("Invalid UTF-8 in chat SSE event"))?;
     let data = text
@@ -289,6 +342,9 @@ fn real_output(event: &[u8]) -> Result<bool, PrecommitFailure> {
         return Ok(false);
     }
     if data.trim() == "[DONE]" {
+        if tool_gate.is_some() {
+            return Err(missing_tool_call());
+        }
         return Err(failure(
             "Upstream chat stream emitted [DONE] before real output or a finish reason",
         ));
@@ -312,6 +368,9 @@ fn real_output(event: &[u8]) -> Result<bool, PrecommitFailure> {
             status_code: status,
             detail: error.to_string(),
         });
+    }
+    if let Some(gate) = tool_gate {
+        return gate.observe(&payload);
     }
     if payload.get("candidates").is_some() || payload.get("promptFeedback").is_some() {
         return Ok(crate::protocols::gemini::has_native_result(&payload));
@@ -364,7 +423,7 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}",
             "data: {\"choices\":[],\"usage\":{\"total_tokens\":1}}",
         ] {
-            assert!(!real_output(event.as_bytes()).unwrap());
+            assert!(!real_output(event.as_bytes(), None).unwrap());
         }
         for event in [
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}",
@@ -372,15 +431,38 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\"}]}}]}",
             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}",
         ] {
-            assert!(real_output(event.as_bytes()).unwrap());
+            assert!(real_output(event.as_bytes(), None).unwrap());
         }
-        assert!(real_output(b"data: [DONE]").is_err());
+        assert!(real_output(b"data: [DONE]", None).is_err());
         assert_eq!(
-            real_output(b"data: {\"error\":{\"message\":\"busy\",\"status_code\":429}}")
-                .unwrap_err()
-                .status_code,
+            real_output(
+                b"data: {\"error\":{\"message\":\"busy\",\"status_code\":429}}",
+                None
+            )
+            .unwrap_err()
+            .status_code,
             429
         );
+    }
+
+    #[test]
+    fn tool_preflight_requires_each_requested_choice() {
+        let required =
+            RequiredTool::from_request(&json!({"tool_choice":"required", "n":2})).unwrap();
+        let call = json!({"index":0,"delta":{"tool_calls":[{"function":{"name":"lookup"}}]}});
+        let mut gate = ToolGate::new(&required);
+        assert!(!gate.observe(&json!({"choices":[call.clone()]})).unwrap());
+        assert!(!gate.observe(&json!({"choices":[call.clone()]})).unwrap());
+        assert_eq!(
+            gate.observe(&json!({"choices":[{"index":1,"finish_reason":"stop"}]}))
+                .unwrap_err()
+                .failure_reason,
+            Some(MISSING_TOOL_CALL)
+        );
+        let mut gate = ToolGate::new(&required);
+        assert!(gate
+            .observe(&json!({"choices":[call,{"index":1,"finish_reason":"length"}]}))
+            .unwrap());
     }
 
     #[tokio::test]
@@ -398,6 +480,7 @@ mod tests {
                 outcome,
             },
             Some(Instant::now() + Duration::from_secs(1)),
+            None,
         )
         .await
         .unwrap();

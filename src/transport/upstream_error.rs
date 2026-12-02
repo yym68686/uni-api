@@ -202,7 +202,16 @@ fn safe_payload(
     {
         (Some("error"), json!({"type":"error","error":err.object()}))
     } else {
-        (None, json!({"error":err.object()}))
+        // A Chat heartbeat may already have sent HTTP 200 before the gateway
+        // generates this error. Keep the stable code, never the source fields.
+        let error = if err.status() == StatusCode::BAD_GATEWAY
+            && value["error"]["code"] == crate::protocols::chat::MISSING_TOOL_CALL
+        {
+            crate::protocols::chat::missing_tool_error()
+        } else {
+            err.object()
+        };
+        (None, json!({"error":error}))
     }
 }
 

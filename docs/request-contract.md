@@ -35,6 +35,13 @@ execution retains protocol conversion and other endpoint transports.
   status, downstream HTTP status and business commit. Missing evidence remains
   unknown. Responses completion requires a validated successful terminal event.
   HTTP 200, EOF, usage and first output do not by themselves prove completion.
+* Chat Completions with a required or named tool does not commit on plain text,
+  reasoning, or a tool-call placeholder. A normal completion without a
+  matching call can use the existing channel retry budget, without cooling the
+  model for ordinary requests. Explicit refusals, filtering and output limits
+  retain their existing semantics. When the last attempt misses the required
+  call, report `required_tool_call_missing` (HTTP 502, or an SSE error if a
+  keepalive already sent the HTTP headers).
 * `ReplayCapture` bounds capture memory for both paths. A validated complete
   response may be replayed; an incomplete, interrupted or oversized response
   keeps an executed/nonreplayable claim. Body EOF cannot authorize reexecution.

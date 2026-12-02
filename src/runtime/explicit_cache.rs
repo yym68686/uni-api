@@ -354,7 +354,7 @@ mod tests {
                 "messages":[{"role":"user","content":question}]})).unwrap()),
             adapter:ResponseAdapter::Passthrough,downstream_stream:true,upstream_stream:true,
             request_model:"claude".into(),original_model:"claude".into(),request_type:None,prompt_compaction:false,wire_model:None,
-            downstream_protocol:DownstreamProtocol::Native,chat_stream_include_usage:false,
+            downstream_protocol:DownstreamProtocol::Native,chat_stream_include_usage:false,required_chat_tool:None,
             provider_key:"private-upstream-key".into(),estimated_video_tokens:None };
         (provider, p)
     }

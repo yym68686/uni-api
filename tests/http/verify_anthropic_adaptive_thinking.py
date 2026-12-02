@@ -48,6 +48,16 @@ class Upstream(BaseHTTPRequestHandler):
                 {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}, 'usage': {'output_tokens': 1}},
                 {'type': 'message_stop'},
             ]
+            selected = payload.get('tool_choice', {})
+            if selected.get('type') == 'tool':
+                call = {'type': 'tool_use', 'id': 'call_fixture', 'name': selected['name'], 'input': {}}
+                response['content'].append(call)
+                response['stop_reason'] = 'tool_use'
+                events[-2]['delta']['stop_reason'] = 'tool_use'
+                events[-2:-2] = [
+                    {'type': 'content_block_start', 'index': 1, 'content_block': call},
+                    {'type': 'content_block_stop', 'index': 1},
+                ]
             content_type = 'text/event-stream' if payload.get('stream') else 'application/json'
             raw = (''.join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events).encode()
                    if payload.get('stream') else json.dumps(response).encode())

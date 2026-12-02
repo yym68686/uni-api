@@ -1696,12 +1696,22 @@ fn public_build_detail(error: &str) -> String {
 fn public_attempt_detail(failure: &AttemptFailure) -> String {
     if failure.failure_reason == "gemini_prompt_blocked" {
         "Gemini blocked the prompt (SAFETY)".into()
+    } else if failure.failure_reason == crate::protocols::chat::MISSING_TOOL_CALL {
+        crate::protocols::chat::MISSING_TOOL_CALL_DETAIL.into()
     } else {
         PublicError::new(failure.status).message().into()
     }
 }
 
 fn public_final_error(status: StatusCode, detail: &str) -> Response<Body> {
+    if status == StatusCode::BAD_GATEWAY
+        && detail == crate::protocols::chat::MISSING_TOOL_CALL_DETAIL
+    {
+        return json_response(
+            status,
+            json!({"error": crate::protocols::chat::missing_tool_error()}),
+        );
+    }
     if status == StatusCode::UNPROCESSABLE_ENTITY
         && crate::protocols::interactions::capability_unavailable(detail)
         || status == StatusCode::BAD_REQUEST
@@ -1760,6 +1770,16 @@ pub(crate) struct AttemptFailure {
 }
 
 impl AttemptFailure {
+    fn missing_required_tool(upstream_url: String) -> Self {
+        Self {
+            failure_reason: crate::protocols::chat::MISSING_TOOL_CALL.into(),
+            status: StatusCode::BAD_GATEWAY,
+            detail: crate::protocols::chat::MISSING_TOOL_CALL_DETAIL.into(),
+            upstream_url,
+            response: None,
+        }
+    }
+
     fn unknown_400(&self) -> bool {
         self.status == StatusCode::BAD_REQUEST
             && matches!(
@@ -1787,14 +1807,20 @@ impl AttemptFailure {
         auto_retry: bool,
         upstream_model: Option<&str>,
     ) -> crate::routing::types::ProviderFailurePolicy {
-        classify_provider_failure(
+        let mut policy = classify_provider_failure(
             self.status.as_u16(),
             &self.detail,
             provider,
             endpoint,
             auto_retry,
             upstream_model,
-        )
+        );
+        // Try another channel if allowed, but do not cool down an otherwise
+        // healthy text route based on failure to fulfill a tool request.
+        if self.failure_reason == crate::protocols::chat::MISSING_TOOL_CALL {
+            policy.request_scoped = true;
+        }
+        policy
     }
 }
 
@@ -2044,6 +2070,7 @@ async fn dispatch_upstream_attempt(
         timeouts,
         responses_policy,
     } = ready;
+    let required_tool = prepared.required_chat_tool.as_ref();
     let native_interactions = matches!(
         prepared.downstream_protocol,
         DownstreamProtocol::InteractionsNative(_)
@@ -2371,6 +2398,7 @@ async fn dispatch_upstream_attempt(
                     translation,
                     positive_duration(timeouts.first_byte)
                         .map(|duration| tokio::time::Instant::from_std(send_started + duration)),
+                    required_tool,
                 )
                 .await
                 .map_err(|failure| AttemptFailure {
@@ -2397,26 +2425,28 @@ async fn dispatch_upstream_attempt(
                 upstream_url: prepared.url,
             });
         }
-        let headers = filtered_response_headers(response.as_ref().unwrap().headers());
-        let mut output = Response::new(Body::from_stream(upstream_chunks(
-            response.take().unwrap(),
-            positive_duration(timeouts.idle),
-        )));
-        *output.status_mut() = status;
-        *output.headers_mut() = headers;
-        output
-            .headers_mut()
-            .insert("x-uni-api-runtime", HeaderValue::from_static("rust"));
-        return Ok(AttemptSuccess {
-            cache_completed: false,
-            response: output,
-            status,
-            usage: (0, 0, 0),
-            fact_usage: Default::default(),
-            collected_outcome: None,
-            stream_outcome: None,
-            upstream_url: prepared.url,
-        });
+        if required_tool.is_none() {
+            let headers = filtered_response_headers(response.as_ref().unwrap().headers());
+            let mut output = Response::new(Body::from_stream(upstream_chunks(
+                response.take().unwrap(),
+                positive_duration(timeouts.idle),
+            )));
+            *output.status_mut() = status;
+            *output.headers_mut() = headers;
+            output
+                .headers_mut()
+                .insert("x-uni-api-runtime", HeaderValue::from_static("rust"));
+            return Ok(AttemptSuccess {
+                cache_completed: false,
+                response: output,
+                status,
+                usage: (0, 0, 0),
+                fact_usage: Default::default(),
+                collected_outcome: None,
+                stream_outcome: None,
+                upstream_url: prepared.url,
+            });
+        }
     }
     let interaction_stream = translated_interactions
         && response
@@ -2430,7 +2460,12 @@ async fn dispatch_upstream_attempt(
             .and_then(|r| r.headers().get(CONTENT_TYPE))
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.to_ascii_lowercase().contains("application/json"));
-    if (prepared.upstream_stream && !interaction_json || interaction_stream) && !collect_responses {
+    if (prepared.upstream_stream
+        && !interaction_json
+        && !(required_tool.is_some() && prepared.adapter == ResponseAdapter::Passthrough)
+        || interaction_stream)
+        && !collect_responses
+    {
         let protocol = stream_protocol(prepared.adapter, provider).expect("streaming adapter");
         let output_protocol = match prepared.downstream_protocol {
             DownstreamProtocol::ResponsesCompat => StreamOutputProtocol::Responses,
@@ -2496,14 +2531,16 @@ async fn dispatch_upstream_attempt(
                 response: None,
             })?;
         }
-        if (endpoint == "/v1/chat/completions"
-            || prepared.downstream_protocol == DownstreamProtocol::Gemini)
-            && prepared.adapter != ResponseAdapter::ResponsesToChat
+        if required_tool.is_some()
+            || ((endpoint == "/v1/chat/completions"
+                || prepared.downstream_protocol == DownstreamProtocol::Gemini)
+                && prepared.adapter != ResponseAdapter::ResponsesToChat)
         {
             translation = crate::protocols::chat::stream::preflight(
                 translation,
                 positive_duration(timeouts.first_byte)
                     .map(|duration| tokio::time::Instant::from_std(send_started + duration)),
+                required_tool,
             )
             .await
             .map_err(|failure| AttemptFailure {
@@ -2609,6 +2646,26 @@ async fn dispatch_upstream_attempt(
             response: None,
         })?;
         let parsed = serde_json::from_slice::<Value>(&body).ok();
+        if let Some(required) = required_tool {
+            if let Some(error) = parsed
+                .as_ref()
+                .filter(|value| upstream_error::is_error(value))
+            {
+                return Err(AttemptFailure {
+                    failure_reason: "protocol_error".into(),
+                    status: upstream_error::semantic_status(error),
+                    detail: truncate_detail(&error.to_string()),
+                    upstream_url: prepared.url,
+                    response: None,
+                });
+            }
+            if !parsed
+                .as_ref()
+                .is_some_and(|value| required.response_satisfies(value))
+            {
+                return Err(AttemptFailure::missing_required_tool(prepared.url));
+            }
+        }
         let body = parsed
             .as_ref()
             .filter(|value| upstream_error::is_error(value))
@@ -2652,9 +2709,20 @@ async fn dispatch_upstream_attempt(
             );
             (parsed.as_ref().map(usage).unwrap_or((0, 0, 0)), facts, None)
         };
-        let mut output = Response::new(Body::from(body));
+        let mut output = if required_tool.is_some() && prepared.downstream_stream {
+            let mut stream = synthetic_chat_stream(parsed.expect("validated Chat response"));
+            let content_type = stream.headers().get(CONTENT_TYPE).cloned();
+            *stream.headers_mut() = headers;
+            if let Some(value) = content_type {
+                stream.headers_mut().insert(CONTENT_TYPE, value);
+            }
+            stream
+        } else {
+            let mut response = Response::new(Body::from(body));
+            *response.headers_mut() = headers;
+            response
+        };
         *output.status_mut() = status;
-        *output.headers_mut() = headers;
         output
             .headers_mut()
             .insert("x-uni-api-runtime", HeaderValue::from_static("rust"));
@@ -2822,6 +2890,9 @@ async fn dispatch_upstream_attempt(
         ),
         ResponseAdapter::Passthrough => upstream,
     };
+    if required_tool.is_some_and(|required| !required.response_satisfies(&normalized)) {
+        return Err(AttemptFailure::missing_required_tool(prepared.url));
+    }
     let measured_usage = if native_gemini {
         usage(
             &json!({"usage": provider_stream::gemini_usage_to_chat(normalized.get("usageMetadata").unwrap_or(&Value::Null))}),

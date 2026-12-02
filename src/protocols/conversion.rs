@@ -640,6 +640,17 @@ pub(crate) fn chat_to_cloudflare(input: &Value, include_history: bool) -> Result
     Ok(output)
 }
 
+pub(crate) fn responses_refusal(value: &Value) -> Option<&str> {
+    value["output"]
+        .as_array()?
+        .iter()
+        .filter(|item| item["type"] == "message")
+        .flat_map(|item| item["content"].as_array().into_iter().flatten())
+        .filter(|part| part["type"] == "refusal")
+        .filter_map(|part| part["refusal"].as_str())
+        .find(|text| !text.trim().is_empty())
+}
+
 pub(crate) fn responses_to_chat(value: &Value, model: &str) -> Value {
     let mut text = String::new();
     let mut tool_calls = Vec::new();
@@ -681,18 +692,38 @@ pub(crate) fn responses_to_chat(value: &Value, model: &str) -> Value {
         Value::String(text)
     };
     let mut message = json!({"role":"assistant","content":content});
+    if let Some(refusal) = responses_refusal(value) {
+        message["refusal"] = json!(refusal);
+    }
     if has_tool_calls {
         message
             .as_object_mut()
             .expect("chat message")
             .insert("tool_calls".into(), Value::Array(tool_calls));
     }
+    let finish = if value["status"] == "incomplete" {
+        match value["incomplete_details"]["reason"].as_str() {
+            Some("max_output_tokens") => "length",
+            Some("content_filter") => "content_filter",
+            _ => {
+                if has_tool_calls {
+                    "tool_calls"
+                } else {
+                    "stop"
+                }
+            }
+        }
+    } else if has_tool_calls {
+        "tool_calls"
+    } else {
+        "stop"
+    };
     json!({
         "id":value.get("id").cloned().unwrap_or_else(|| Value::String(format!("chatcmpl-{}", unix_seconds()))),
         "object":"chat.completion",
         "created":unix_seconds(),
         "model":model,
-        "choices":[{"index":0,"message":message,"finish_reason":if has_tool_calls { "tool_calls" } else { "stop" }}],
+        "choices":[{"index":0,"message":message,"finish_reason":finish}],
         "usage":provider_stream::responses_usage_to_chat(value.get("usage")),
     })
 }
@@ -911,16 +942,33 @@ pub(crate) fn normalize_search_response(url: &str, value: &Value) -> Value {
 }
 
 pub(crate) fn synthetic_chat_stream(value: Value) -> Response<Body> {
-    let message = value
-        .pointer("/choices/0/message")
-        .cloned()
-        .unwrap_or_else(|| json!({"role":"assistant","content":""}));
+    let choices: Vec<_> = value["choices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(index, choice)| {
+            let mut delta = choice["message"].clone();
+            if let Some(calls) = delta["tool_calls"].as_array_mut() {
+                for (index, call) in calls.iter_mut().enumerate() {
+                    if let Some(call) = call.as_object_mut() {
+                        call.entry("index").or_insert(json!(index));
+                    }
+                }
+            }
+            json!({
+                "index": choice.get("index").cloned().unwrap_or(json!(index)),
+                "delta": delta,
+                "finish_reason": choice["finish_reason"]
+            })
+        })
+        .collect();
     let chunk = json!({
         "id":value.get("id").cloned().unwrap_or_else(|| Value::String(format!("chatcmpl-{}",unix_seconds()))),
         "object":"chat.completion.chunk",
         "created":value.get("created").cloned().unwrap_or_else(|| json!(unix_seconds())),
         "model":value.get("model").cloned().unwrap_or(Value::Null),
-        "choices":[{"index":0,"delta":message,"finish_reason":"stop"}],
+        "choices":choices,
         "usage":value.get("usage").cloned().unwrap_or(Value::Null),
     });
     let wire = format!("data: {}\n\ndata: [DONE]\n\n", chunk);

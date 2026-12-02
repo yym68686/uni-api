@@ -483,6 +483,7 @@ pub(crate) fn prepare(
         wire_model: Some(upstream_model.to_owned()),
         downstream_protocol: DownstreamProtocol::InteractionsNative(compat),
         chat_stream_include_usage: false,
+        required_chat_tool: None,
         prompt_compaction: false,
         provider_key: key.to_owned(),
         estimated_video_tokens: None,

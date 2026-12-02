@@ -1247,6 +1247,7 @@ struct StreamState {
     gemini_tools: crate::providers::gemini_tools::StreamTools,
     gemini_has_output: bool,
     response_tool_output_indexes: HashMap<u64, usize>,
+    response_refusal_emitted: bool,
     prompt_tokens: i64,
     completion_tokens: i64,
     chat_usage: Option<Value>,
@@ -1288,6 +1289,7 @@ impl StreamState {
             gemini_tools: Default::default(),
             gemini_has_output: false,
             response_tool_output_indexes: HashMap::new(),
+            response_refusal_emitted: false,
             prompt_tokens: 0,
             completion_tokens: 0,
             chat_usage: None,
@@ -1586,6 +1588,15 @@ impl StreamState {
                 .and_then(Value::as_str)
                 .map(|text| vec![self.chunk(json!({"content":text}), None, None)])
                 .unwrap_or_default(),
+            "response.refusal.delta" if self.output_protocol == OutputProtocol::Chat => value
+                .get("delta")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| {
+                    self.response_refusal_emitted = true;
+                    vec![self.chunk(json!({"refusal":text}), None, None)]
+                })
+                .unwrap_or_default(),
             "response.reasoning_summary_text.delta" if self.interactions_output.is_some() => value
                 .get("delta")
                 .and_then(Value::as_str)
@@ -1635,14 +1646,23 @@ impl StreamState {
                     self.completion_tokens = number(usage.get("completion_tokens"));
                     self.chat_usage = Some(usage);
                 }
-                self.finish_chunks_with_usage(
+                let mut chunks = Vec::new();
+                if self.output_protocol == OutputProtocol::Chat && !self.response_refusal_emitted {
+                    if let Some(refusal) =
+                        crate::protocols::conversion::responses_refusal(&value["response"])
+                    {
+                        chunks.push(self.chunk(json!({"refusal":refusal}), None, None));
+                    }
+                }
+                chunks.extend(self.finish_chunks_with_usage(
                     if self.tools.is_empty() {
                         "stop"
                     } else {
                         "tool_calls"
                     },
                     false,
-                )
+                ));
+                chunks
             }
             "response.completed" => self.responses_failure(value, "response.failed"),
             "response.failed" | "error" => self.responses_failure(value, event),
