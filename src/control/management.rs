@@ -33,6 +33,12 @@ fn catalog(
         })
         .collect();
     rows.sort_by_key(|row| {
+        if snapshot.routing.explicit(
+            key.unwrap_or_default(),
+            row["model"].as_str().unwrap_or_default(),
+        ) {
+            return usize::MAX;
+        }
         controls
             .order(
                 key.unwrap_or_default(),
@@ -75,8 +81,7 @@ impl GatewayRuntime {
         }
         let effective = controls.overlay(base.clone());
         let caller = effective
-            .api_keys
-            .get(&token)
+            .caller(&token)
             .ok_or((StatusCode::FORBIDDEN, "Invalid API key".into()))?;
         if !crate::routing::catalog::can_inspect_all(&effective, caller) {
             return Err((StatusCode::FORBIDDEN, "Permission denied".into()));
@@ -109,13 +114,12 @@ impl GatewayRuntime {
         }
         let effective = controls.overlay(base.clone());
         let caller = effective
-            .api_keys
-            .get(&token)
+            .caller(&token)
             .ok_or((StatusCode::FORBIDDEN, "Invalid API key".into()))?;
         // Match the existing settings/export authorization at this very
         // snapshot too; a concurrently revoked administrator cannot read it.
         if !crate::routing::catalog::can_inspect_all(&effective, caller)
-            || effective.api_keys.len() > 1 && !caller.role.to_ascii_lowercase().contains("admin")
+            || base.api_keys.len() > 1 && !caller.role.to_ascii_lowercase().contains("admin")
         {
             return Err((StatusCode::FORBIDDEN, "Permission denied".into()));
         }
@@ -211,6 +215,7 @@ mod tests {
             })
             .collect();
         let snapshot = Snapshot {
+            routing: Arc::default(),
             revision: "base-one".into(),
             preferences: Arc::new(Map::new()),
             api_keys: Arc::new(keys),

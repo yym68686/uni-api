@@ -180,6 +180,7 @@ impl GatewayRuntime {
             })
             .collect::<HashMap<_, _>>();
         Arc::new(Snapshot {
+            routing: Arc::default(),
             revision: raw.revision.into(),
             preferences: Arc::new(raw.preferences),
             api_keys: Arc::new(api_keys),
@@ -228,11 +229,24 @@ impl GatewayRuntime {
     }
 
     pub(crate) async fn channel_enabled(&self, caller: &str, model: &str, provider: &str) -> bool {
-        !self.channel_controls.read().await.disabled(
-            &crate::routing::catalog::key_id(caller),
-            model,
-            provider,
-        )
+        let id = crate::routing::catalog::key_id(caller);
+        let controls = self.channel_controls.read().await;
+        let routing = self
+            .request_snapshot
+            .as_ref()
+            .and_then(|s| s.as_ref())
+            .map(|s| &s.routing)
+            .unwrap_or(&controls.routing);
+        !routing.disabled(&id, model, provider)
+            && !controls.disabled(
+                if routing.explicit(&id, model) {
+                    ""
+                } else {
+                    &id
+                },
+                model,
+                provider,
+            )
     }
 
     pub async fn is_ready(&self) -> bool {

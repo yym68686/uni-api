@@ -1047,6 +1047,8 @@ impl ResponsesRoute {
             "upstream_attempts_omitted_count": self.upstream_attempts.saturating_sub(self.upstream_ledger.len()),
             "last_failure_origin": self.last_failure_origin,
             "snapshot_revision": self.snapshot.revision.to_string(),
+            "route_group_id": self.snapshot.routing.group_id(&self.api_key.token, &self.request_model),
+            "routing_revision": self.snapshot.routing.revision(),
             "rust_responses_data_plane": true,
         });
         let (prompt_tokens, completion_tokens, total_tokens) = usage_tokens(outcome);

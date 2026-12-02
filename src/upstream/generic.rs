@@ -643,6 +643,8 @@ pub(crate) async fn run_hedged_attempt_loop(
                         "stream_collection": collected_outcome,
                         "terminal": "hedge_winner",
                         "snapshot_revision": execution.context.snapshot.revision.as_ref(),
+                        "route_group_id": execution.context.snapshot.routing.group_id(&execution.api_key, &execution.request_model),
+                        "routing_revision": execution.context.snapshot.routing.revision(),
                         "final_facts": final_facts,
                         "attempt_count": unknown_400.sent(),
                         "winner_attempt_index": context.attempt_index + 1,
@@ -802,6 +804,11 @@ pub(crate) async fn run_hedged_attempt_loop(
     let mut final_facts =
         crate::observability::outcome::FinalFacts::exhausted(response.status().as_u16());
     final_facts.upstream_http_status = last_response_route.as_ref().map(|route| route.2);
+    let route_group_id = execution
+        .context
+        .snapshot
+        .routing
+        .group_id(&execution.api_key, &execution.request_model);
     execution.state.persistence.record_request(RequestStat {
         request_type: execution.context.facts.log_request_type(),
         requested_service_tier: execution.context.facts.log_service_tier(),
@@ -835,6 +842,8 @@ pub(crate) async fn run_hedged_attempt_loop(
             "runtime":"rust",
             "terminal":"hedge_exhausted",
             "snapshot_revision": execution.context.snapshot.revision.as_ref(),
+            "route_group_id": route_group_id,
+            "routing_revision": execution.context.snapshot.routing.revision(),
             "final_facts": final_facts,
             "unknown_400_retry_used": unknown_400.used(),
             "attempt_count": unknown_400.sent(),
@@ -883,6 +892,8 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         crate::routing::context::AdmissionReceipt::Request
     );
     let snapshot_revision = context.snapshot.revision.to_string();
+    let route_group_id = context.snapshot.routing.group_id(&api_key, &request_model);
+    let routing_revision = context.snapshot.routing.revision();
     let mut last_status = StatusCode::BAD_GATEWAY;
     let mut last_detail = String::from("No upstream attempt succeeded");
     let mut last_upstream_response = None;
@@ -1244,6 +1255,8 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     timing_spans: json!({
                         "runtime": "rust",
                         "snapshot_revision": snapshot_revision,
+                        "route_group_id": route_group_id,
+                        "routing_revision": routing_revision,
                         "final_facts": final_facts,
                         "unknown_400_retry_used": unknown_400.used(),
                         "stream_collection": collected_outcome,
@@ -1271,6 +1284,8 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     let outcome_api_key = api_key.clone();
                     let outcome_path = path.clone();
                     let outcome_method = method.clone();
+                    let stream_route_group_id = route_group_id.map(str::to_owned);
+                    let stream_routing_revision = routing_revision.map(str::to_owned);
                     let has_alternative = if route.preferred_count > 0 {
                         route.has_alternative(&provider)
                     } else {
@@ -1335,6 +1350,8 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                         request_stat.timing_spans = json!({
                             "runtime": "rust",
                             "snapshot_revision": snapshot_revision,
+                            "route_group_id": stream_route_group_id,
+                            "routing_revision": stream_routing_revision,
                             "final_facts": final_facts,
                             "downstream_http_status": downstream_status,
                             "attempt_count": dispatched,
@@ -1662,7 +1679,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         process_time: started.elapsed().as_secs_f64(),
         model: request_model,
         api_key,
-        timing_spans: json!({"runtime":"rust","snapshot_revision":snapshot_revision,"final_facts":final_facts,"terminal":"route_exhausted","unknown_400_retry_used":unknown_400.used(),"attempt_count":dispatched}).to_string(),
+        timing_spans: json!({"runtime":"rust","snapshot_revision":snapshot_revision,"route_group_id":route_group_id,"routing_revision":routing_revision,"final_facts":final_facts,"terminal":"route_exhausted","unknown_400_retry_used":unknown_400.used(),"attempt_count":dispatched}).to_string(),
         ..RequestStat::default()
     });
     response

@@ -18,6 +18,16 @@ pub async fn handle(
 ) -> Option<Response<Body>> {
     let path = request_path.trim_end_matches('/');
     let path = if path.is_empty() { "/" } else { path };
+    if *method == Method::GET && path == crate::control::route_groups::PATH {
+        let mut response = match state.runtime.route_groups(headers).await {
+            Ok(value) => json_response(StatusCode::OK, value),
+            Err((status, message)) => json_error(status, &message),
+        };
+        response
+            .headers_mut()
+            .insert("cache-control", HeaderValue::from_static("no-store"));
+        return Some(response);
+    }
     if *method == Method::GET && path.starts_with("/v1/channel-settings") {
         if let Err(response) = require_admin(state, headers).await {
             return Some(response);
@@ -481,7 +491,11 @@ async fn channel_metrics_timeseries_response(
 }
 
 pub fn supports_mutation(method: &Method, path: &str) -> bool {
-    (*method == Method::POST && path == crate::api::service_tier::PATH)
+    (*method == Method::POST
+        && matches!(
+            path,
+            crate::api::service_tier::PATH | crate::control::route_groups::PATH
+        ))
         || ((*method == Method::PATCH || *method == Method::POST)
             && matches!(
                 path,
@@ -519,6 +533,26 @@ pub async fn handle_mutation(state: &AppState, request: Request) -> Response<Bod
 pub(crate) async fn handle_local_mutation(state: &AppState, request: Request) -> Response<Body> {
     let path = request.uri().path().trim_end_matches('/').to_owned();
     let headers = request.headers().clone();
+    if path == crate::control::route_groups::PATH {
+        let raw = match to_bytes(request.into_body(), crate::control::config_body_limit()).await {
+            Ok(raw) => raw,
+            Err(_) => {
+                return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Routing request too large")
+            }
+        };
+        let input = match serde_json::from_slice(&raw) {
+            Ok(input) => input,
+            Err(_) => return json_error(StatusCode::BAD_REQUEST, "Invalid routing request"),
+        };
+        let mut response = match state.runtime.change_route_groups(&headers, input).await {
+            Ok(value) => json_response(StatusCode::OK, value),
+            Err((status, message)) => json_error(status, &message),
+        };
+        response
+            .headers_mut()
+            .insert("cache-control", HeaderValue::from_static("no-store"));
+        return response;
+    }
     if path == "/v1/channel-settings"
         || path == "/v1/channel-settings/validate"
         || path == "/v1/channel-settings/discover"
@@ -578,6 +612,7 @@ pub(crate) async fn handle_local_mutation(state: &AppState, request: Request) ->
                     }
                 };
             if !input.snapshot.channel_settings.is_empty()
+                || !input.snapshot.routing.is_empty()
                 || input
                     .snapshot
                     .temporary_channels
@@ -772,10 +807,8 @@ async fn token_usage_response(state: &AppState, uri: &Uri, headers: &HeaderMap) 
         Ok(auth) => auth,
         Err(error) => return json_error(error.status, &error.message),
     };
-    let is_admin =
-        auth.api_key.role.to_ascii_lowercase().contains("admin") || auth.api_key_count == 1;
     let requested_key = query_value(uri, "api_key_param");
-    let filter_key = if is_admin {
+    let filter_key = if auth.is_admin {
         requested_key.as_deref()
     } else {
         Some(auth.api_key.token.as_ref())
@@ -847,7 +880,7 @@ pub(crate) async fn require_admin(
         .authorize(headers)
         .await
         .map_err(|error| json_error(error.status, &error.message))?;
-    if auth.api_key_count > 1 && !auth.api_key.role.to_ascii_lowercase().contains("admin") {
+    if !auth.is_admin {
         return Err(json_error(StatusCode::FORBIDDEN, "Permission denied"));
     }
     Ok(())

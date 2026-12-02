@@ -1,0 +1,924 @@
+use crate::config::snapshot::{ApiKey, Snapshot};
+use crate::control::channels::Controls;
+use crate::runtime::state::GatewayRuntime;
+use axum::http::{HeaderMap, StatusCode};
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+pub(crate) const PATH: &str = "/v1/route-groups";
+type Failure = (StatusCode, String);
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Routing {
+    #[serde(default)]
+    groups: BTreeMap<String, Group>,
+    #[serde(default)]
+    keys: BTreeMap<String, Key>,
+    #[serde(default)]
+    last_operation: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Group {
+    name: String,
+    model: String,
+    channels: Vec<String>,
+    #[serde(default)]
+    disabled: BTreeSet<String>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Key {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    token: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    disabled: bool,
+    #[serde(default)]
+    deleted: bool,
+    // An explicit null removes authorization even for a legacy wildcard rule.
+    #[serde(default)]
+    models: BTreeMap<String, Option<String>>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct Mutation {
+    revision: String,
+    operation_id: String,
+    #[serde(flatten)]
+    action: Action,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Action {
+    SaveGroup {
+        #[serde(default)]
+        id: String,
+        name: String,
+        model: String,
+        channels: Vec<String>,
+        #[serde(default)]
+        disabled: BTreeSet<String>,
+    },
+    RemoveGroup {
+        id: String,
+    },
+    CreateKey {
+        name: String,
+    },
+    CreateChannel {
+        id: String,
+        model: String,
+        definition: Value,
+    },
+    KeyStatus {
+        id: String,
+        enabled: bool,
+    },
+    DeleteKey {
+        id: String,
+    },
+    Assign {
+        id: String,
+        model: String,
+        group: Option<String>,
+    },
+}
+
+fn bad(message: &str) -> Failure {
+    (StatusCode::BAD_REQUEST, message.into())
+}
+
+fn valid_label(label: &str, max: usize) -> bool {
+    !label.is_empty() && label.len() <= max && !label.chars().any(char::is_control)
+}
+
+fn legacy_group_id(key: &str, model: &str) -> String {
+    format!(
+        "default-{}",
+        crate::control::settings::digest(&(key, model))
+    )
+}
+
+impl Routing {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.groups.is_empty() && self.keys.is_empty() && self.last_operation.is_empty()
+    }
+
+    pub(crate) fn digest(&self) -> String {
+        if self.is_empty() {
+            String::new()
+        } else {
+            crate::control::settings::digest(self)
+        }
+    }
+
+    pub(crate) fn is_managed_key(&self, token: &str) -> bool {
+        self.keys
+            .get(&crate::routing::catalog::key_id(token))
+            .is_some_and(|key| !key.token.is_empty())
+    }
+
+    pub(crate) fn enabled(&self, token: &str) -> bool {
+        self.keys.is_empty()
+            || self
+                .keys
+                .get(&crate::routing::catalog::key_id(token))
+                .is_none_or(|key| !key.disabled && !key.deleted)
+    }
+
+    pub(crate) fn install_keys(&self, snapshot: &mut Snapshot) {
+        for key in self.keys.values().filter(|key| !key.token.is_empty()) {
+            let token = &key.token;
+            Arc::make_mut(&mut snapshot.api_key_order).push(token.clone());
+            Arc::make_mut(&mut snapshot.api_keys).insert(
+                token.clone(),
+                Arc::new(ApiKey {
+                    token: token.as_str().into(),
+                    model_rules: Arc::default(),
+                    role: "user".into(),
+                    preferences: Arc::default(),
+                    weights: Arc::default(),
+                    native_supported: true,
+                }),
+            );
+        }
+    }
+
+    fn assignment(&self, key_id: &str, model: &str) -> Option<Option<&Group>> {
+        let selected = self.keys.get(key_id)?.models.get(model)?;
+        Some(selected.as_ref().and_then(|id| self.groups.get(id)))
+    }
+
+    pub(crate) fn explicit(&self, key_id: &str, model: &str) -> bool {
+        self.assignment(key_id, model).is_some()
+    }
+
+    pub(crate) fn overrides(&self, key_id: &str) -> impl Iterator<Item = &String> {
+        self.keys
+            .get(key_id)
+            .into_iter()
+            .flat_map(|key| key.models.keys())
+    }
+
+    pub(crate) fn providers(
+        &self,
+        snapshot: &Snapshot,
+        key: &ApiKey,
+        model: &str,
+    ) -> Option<Vec<Arc<crate::config::snapshot::Provider>>> {
+        if self.keys.is_empty() || key.preferences.contains_key("__diagnostic_provider") {
+            return None;
+        }
+        let group = self.assignment(&crate::routing::catalog::key_id(&key.token), model)?;
+        Some(
+            group
+                .into_iter()
+                .flat_map(|group| &group.channels)
+                .filter_map(|name| snapshot.providers_by_name.get(name))
+                .filter(|provider| provider.models.contains_key(model))
+                .cloned()
+                .collect(),
+        )
+    }
+
+    pub(crate) fn replace_catalog(
+        &self,
+        snapshot: &Snapshot,
+        key: &ApiKey,
+        entries: &mut Vec<(Arc<crate::config::snapshot::Provider>, String)>,
+    ) {
+        let id = crate::routing::catalog::key_id(&key.token);
+        let Some(key) = self.keys.get(&id) else {
+            return;
+        };
+        entries.retain(|(_, model)| !key.models.contains_key(model));
+        entries.extend(self.group_entries(snapshot, &id));
+    }
+
+    pub(crate) fn group_entries<'a>(
+        &'a self,
+        snapshot: &'a Snapshot,
+        id: &str,
+    ) -> impl Iterator<Item = (Arc<crate::config::snapshot::Provider>, String)> + 'a {
+        self.keys.get(id).into_iter().flat_map(move |key| {
+            key.models
+                .iter()
+                .filter_map(|(model, id)| self.groups.get(id.as_ref()?).map(|group| (model, group)))
+                .flat_map(move |(model, group)| {
+                    group.channels.iter().filter_map(move |name| {
+                        let provider = snapshot.providers_by_name.get(name)?;
+                        provider
+                            .models
+                            .contains_key(model)
+                            .then(|| (provider.clone(), model.clone()))
+                    })
+                })
+        })
+    }
+
+    pub(crate) fn disabled(&self, id: &str, model: &str, provider: &str) -> bool {
+        self.assignment(id, model)
+            .flatten()
+            .is_some_and(|group| group.disabled.contains(provider))
+    }
+
+    pub(crate) fn group_id(&self, token: &str, model: &str) -> Option<&str> {
+        if self.keys.is_empty() {
+            return None;
+        }
+        self.keys
+            .get(&crate::routing::catalog::key_id(token))?
+            .models
+            .get(model)?
+            .as_deref()
+    }
+
+    pub(crate) fn revision(&self) -> Option<&str> {
+        (!self.last_operation.is_empty()).then_some(self.last_operation.as_str())
+    }
+
+    fn materialize(
+        &mut self,
+        base: &Snapshot,
+        snapshot: &Snapshot,
+        controls: &Controls,
+        id: &str,
+        model: &str,
+    ) -> bool {
+        if self.groups.contains_key(id) {
+            return true;
+        }
+        let resolved = snapshot.api_keys.values().find_map(|caller| {
+            let owner = crate::routing::catalog::key_id(&caller.token);
+            if self.keys.get(&owner).is_some_and(|key| key.deleted)
+                || id != legacy_group_id(&owner, model)
+            {
+                return None;
+            }
+            defaults(base, snapshot, controls, caller, &owner)
+                .remove(model)
+                .map(|group| (owner, group))
+        });
+        let Some((owner, group)) = resolved else {
+            return false;
+        };
+        self.keys
+            .entry(owner)
+            .or_default()
+            .models
+            .insert(model.into(), Some(id.into()));
+        self.groups.insert(id.into(), group);
+        true
+    }
+
+    pub(crate) fn needs_provider(&self, name: &str) -> bool {
+        self.groups
+            .values()
+            .any(|group| group.channels.iter().any(|channel| channel == name))
+    }
+
+    pub(crate) fn validate(&self, base: &Snapshot, effective: &Snapshot) -> Result<(), Failure> {
+        for (id, key) in &self.keys {
+            let original = base
+                .api_keys
+                .values()
+                .find(|caller| crate::routing::catalog::key_id(&caller.token) == *id);
+            if !key.token.is_empty()
+                && (base.api_keys.contains_key(&key.token)
+                    || crate::routing::catalog::key_id(&key.token) != *id
+                    || key.deleted
+                    || !key.token.starts_with("sk-uni-")
+                    || key.token.len() != 71)
+            {
+                return Err(bad("Invalid managed API key"));
+            }
+            if (key.disabled || key.deleted)
+                && original.is_some_and(|caller| protected(base, caller))
+            {
+                return Err(bad("The source administrator credential is protected"));
+            }
+            for (model, group) in &key.models {
+                if group.as_ref().is_some_and(|id| {
+                    self.groups
+                        .get(id)
+                        .is_none_or(|group| &group.model != model)
+                }) {
+                    return Err(bad("API key references an unavailable model group"));
+                }
+            }
+        }
+        for group in self.groups.values() {
+            if !valid_label(&group.name, 520)
+                || !valid_label(&group.model, 512)
+                || group.channels.iter().collect::<BTreeSet<_>>().len() != group.channels.len()
+                || group
+                    .disabled
+                    .iter()
+                    .any(|name| !group.channels.contains(name))
+                || group.channels.iter().any(|name| {
+                    effective
+                        .providers_by_name
+                        .get(name)
+                        .is_none_or(|provider| !provider.models.contains_key(&group.model))
+                })
+            {
+                return Err(bad(
+                    "Group contains an invalid or unavailable channel or model",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn protected(base: &Snapshot, key: &ApiKey) -> bool {
+    base.api_key_order
+        .first()
+        .is_some_and(|token| token == key.token.as_ref())
+        || key.role.to_ascii_lowercase().contains("admin")
+}
+
+fn defaults(
+    base: &Snapshot,
+    snapshot: &Snapshot,
+    controls: &Controls,
+    key: &ApiKey,
+    id: &str,
+) -> BTreeMap<String, Group> {
+    let mut routes = BTreeMap::<String, Group>::new();
+    for (provider, model) in crate::routing::catalog::legacy_entries(snapshot, key) {
+        if !crate::control::channels::temporary_allowed(&provider, key)
+            || snapshot.routing.explicit(id, &model)
+        {
+            continue;
+        }
+        let disabled = controls.disabled(id, &model, &provider.name);
+        let group = routes.entry(model.clone()).or_insert_with(|| Group {
+            name: format!("{model}default"),
+            model,
+            channels: Vec::new(),
+            disabled: BTreeSet::new(),
+        });
+        if disabled {
+            group.disabled.insert(provider.name.to_string());
+        }
+        group.channels.push(provider.name.to_string());
+    }
+    for group in routes.values_mut() {
+        if let Some(order) = controls.order(id, &group.model) {
+            let priority: BTreeMap<_, _> = order
+                .iter()
+                .enumerate()
+                .map(|(i, name)| (name, i))
+                .collect();
+            group
+                .channels
+                .sort_by_key(|name| priority.get(name).copied().unwrap_or(usize::MAX));
+        }
+    }
+    if !base.api_keys.contains_key(key.token.as_ref()) {
+        routes.clear();
+    }
+    routes
+}
+
+fn public(base: &Snapshot, snapshot: &Snapshot, controls: &Controls) -> Value {
+    let routing = &snapshot.routing;
+    let mut groups: Vec<_> = routing.groups.iter().map(|(id, group)| json!({
+        "id":id, "name":group.name, "model":group.model, "channels":group.channels, "disabled":group.disabled
+    })).collect();
+    let mut keys = Vec::new();
+    for key in crate::routing::catalog::key_directory(snapshot) {
+        let position = key["position"].as_u64().expect("key position") as usize - 1;
+        let token = snapshot.api_key_order[position].as_str();
+        let Some(caller) = snapshot.api_keys.get(token) else {
+            continue;
+        };
+        let id = key["key_id"].as_str().expect("caller key id");
+        let profile = routing.keys.get(id);
+        if profile.is_some_and(|key| key.deleted) {
+            continue;
+        }
+        let mut models = profile.map(|key| key.models.clone()).unwrap_or_default();
+        for (model, group) in defaults(base, snapshot, controls, caller, id) {
+            let group_id = legacy_group_id(id, &model);
+            models.insert(model, Some(group_id.clone()));
+            groups.push(json!({
+                "id":group_id, "name":group.name, "model":group.model, "channels":group.channels,
+                "disabled":group.disabled, "legacy_key_id":id
+            }));
+        }
+        keys.push(json!({
+            "id":id, "name":profile.map(|key| key.name.as_str()).filter(|name| !name.is_empty()).map(str::to_owned)
+                .unwrap_or_else(|| format!("Key {}", position+1)),
+            "prefix":key["prefix"], "enabled":routing.enabled(token), "protected":protected(base, caller),
+            "models":models
+        }));
+    }
+    let providers: BTreeMap<_, _> = snapshot
+        .providers
+        .iter()
+        .map(|provider| {
+            (
+                provider.name.to_string(),
+                provider.models.keys().collect::<BTreeSet<_>>(),
+            )
+        })
+        .collect();
+    let startup_restore = std::env::var("UNI_API_CONTROL_RESTORE_URL")
+        .is_ok_and(|url| !url.trim().is_empty())
+        && std::env::var("UNI_API_CONTROL_RESTORE_TOKEN")
+            .is_ok_and(|token| !token.trim().is_empty());
+    json!({"revision":controls.revision(base),"last_operation":routing.last_operation,"groups":groups,"keys":keys,"providers":providers,"startup_restore":startup_restore})
+}
+
+fn authorize(base: &Snapshot, snapshot: &Snapshot, headers: &HeaderMap) -> Result<(), Failure> {
+    let token = crate::routing::access::extract_api_key(headers).ok_or((
+        StatusCode::FORBIDDEN,
+        "Administrator credential required".into(),
+    ))?;
+    if snapshot.caller(&token).is_none()
+        || base.api_keys.get(&token).is_none_or(|caller| {
+            base.api_keys.len() != 1 && !caller.role.to_ascii_lowercase().contains("admin")
+        })
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "Administrator credential required".into(),
+        ));
+    }
+    Ok(())
+}
+
+impl GatewayRuntime {
+    pub(crate) async fn route_groups(&self, headers: &HeaderMap) -> Result<Value, Failure> {
+        let controls = self.channel_controls.read().await;
+        let base = self.base_snapshot().await.ok_or((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Configuration unavailable".into(),
+        ))?;
+        let snapshot = controls.overlay(base.clone());
+        authorize(&base, &snapshot, headers)?;
+        Ok(public(&base, &snapshot, &controls))
+    }
+
+    pub(crate) async fn change_route_groups(
+        &self,
+        headers: &HeaderMap,
+        input: Mutation,
+    ) -> Result<Value, Failure> {
+        let mut controls = self.channel_controls.write().await;
+        let base_guard = self.current.read().await;
+        let base = base_guard.clone().ok_or((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Configuration unavailable".into(),
+        ))?;
+        let snapshot = controls.overlay(base.clone());
+        authorize(&base, &snapshot, headers)?;
+        if input.revision != controls.revision(&base) {
+            return Err((StatusCode::CONFLICT, "Configuration changed".into()));
+        }
+        if !valid_label(&input.operation_id, 128) {
+            return Err(bad("Invalid routing operation"));
+        }
+        let mut next = (*controls.routing).clone();
+        if next.last_operation == input.operation_id {
+            return Err((
+                StatusCode::CONFLICT,
+                "Routing operation already applied".into(),
+            ));
+        }
+        let mut candidate = controls.clone();
+        let find_key = |id: &str| {
+            snapshot
+                .api_keys
+                .values()
+                .find(|caller| crate::routing::catalog::key_id(&caller.token) == id)
+                .filter(|_| !next.keys.get(id).is_some_and(|key| key.deleted))
+                .ok_or_else(|| bad("API key not found"))
+        };
+        let mut created = None;
+        match input.action {
+            Action::SaveGroup {
+                id,
+                name,
+                model,
+                channels,
+                disabled,
+            } => {
+                let id = if id.is_empty() {
+                    format!(
+                        "group-{}",
+                        crate::control::settings::digest(&input.operation_id)
+                    )
+                } else if let Some(previous) = next.groups.get(&id) {
+                    if previous.model != model {
+                        return Err(bad("A group's model cannot be changed"));
+                    }
+                    id
+                } else {
+                    let owner = snapshot
+                        .api_keys
+                        .values()
+                        .find_map(|caller| {
+                            let key_id = crate::routing::catalog::key_id(&caller.token);
+                            (id == legacy_group_id(&key_id, &model)
+                                && defaults(&base, &snapshot, &controls, caller, &key_id)
+                                    .contains_key(&model))
+                            .then_some(key_id)
+                        })
+                        .ok_or_else(|| bad("Routing group not found"))?;
+                    next.keys
+                        .entry(owner)
+                        .or_default()
+                        .models
+                        .insert(model.clone(), Some(id.clone()));
+                    id
+                };
+                if !next.groups.contains_key(&id)
+                    && id.starts_with("group-")
+                    && channels
+                        .iter()
+                        .any(|name| !snapshot.providers_by_name.contains_key(name))
+                {
+                    return Err(bad("Channel not found"));
+                }
+                next.groups.insert(
+                    id,
+                    Group {
+                        name,
+                        model,
+                        channels,
+                        disabled,
+                    },
+                );
+            }
+            Action::RemoveGroup { id } => {
+                if next.keys.values().any(|key| {
+                    key.models
+                        .values()
+                        .any(|group| group.as_deref() == Some(&id))
+                }) {
+                    return Err(bad("The routing group is still assigned to a key"));
+                }
+                if next.groups.remove(&id).is_none() {
+                    return Err(bad("Routing group not found"));
+                }
+            }
+            Action::CreateKey { name } => {
+                if !valid_label(&name, 100) {
+                    return Err(bad("Invalid API key name"));
+                }
+                let mut bytes = [0; 32];
+                SystemRandom::new().fill(&mut bytes).map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Credential generation failed".into(),
+                    )
+                })?;
+                let token = format!("sk-uni-{}", hex::encode(bytes));
+                let id = crate::routing::catalog::key_id(&token);
+                next.keys.insert(
+                    id.clone(),
+                    Key {
+                        token: token.clone(),
+                        name,
+                        ..Key::default()
+                    },
+                );
+                created = Some(json!({"id":id,"secret":token}));
+            }
+            Action::CreateChannel {
+                id,
+                model,
+                definition,
+            } => {
+                if !next.materialize(&base, &snapshot, &controls, &id, &model) {
+                    return Err(bad("Routing group not found"));
+                }
+                let group = next.groups.get_mut(&id).expect("materialized group");
+                if group.model != model {
+                    return Err(bad("Routing group's model changed"));
+                }
+                let name = definition
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !crate::control::settings::valid_created_name(name)
+                    || snapshot.providers_by_name.contains_key(name)
+                {
+                    return Err(bad("Invalid or duplicate channel name"));
+                }
+                let name = name.to_owned();
+                let channel =
+                    crate::control::settings::compile_unowned(&definition).map_err(|e| bad(&e))?;
+                if !channel.models.contains_key(&group.model) {
+                    return Err(bad("The channel does not provide this group's model"));
+                }
+                group.channels.push(name.clone());
+                candidate
+                    .temporary_documents
+                    .insert(name.clone(), definition);
+                candidate.temporary.insert(name, channel);
+            }
+            Action::KeyStatus { id, enabled } => {
+                if protected(&base, find_key(&id)?) {
+                    return Err(bad("The source administrator credential is protected"));
+                }
+                next.keys.entry(id).or_default().disabled = !enabled;
+            }
+            Action::DeleteKey { id } => {
+                if protected(&base, find_key(&id)?) {
+                    return Err(bad("The source administrator credential is protected"));
+                }
+                let record = next.keys.entry(id).or_default();
+                record.deleted = true;
+                record.token.clear();
+                record.models.clear();
+            }
+            Action::Assign { id, model, group } => {
+                find_key(&id)?;
+                if !valid_label(&model, 512) {
+                    return Err(bad("Invalid model"));
+                }
+                if let Some(selected) = &group {
+                    if !next.groups.contains_key(selected) {
+                        let (owner, group) = snapshot
+                            .api_keys
+                            .values()
+                            .find_map(|caller| {
+                                let owner = crate::routing::catalog::key_id(&caller.token);
+                                (selected == &legacy_group_id(&owner, &model))
+                                    .then(|| {
+                                        defaults(&base, &snapshot, &controls, caller, &owner)
+                                            .remove(&model)
+                                            .map(|group| (owner, group))
+                                    })
+                                    .flatten()
+                            })
+                            .ok_or_else(|| bad("Routing group not found"))?;
+                        next.keys
+                            .entry(owner)
+                            .or_default()
+                            .models
+                            .insert(model.clone(), Some(selected.clone()));
+                        next.groups.insert(selected.clone(), group);
+                    }
+                }
+                next.keys.entry(id).or_default().models.insert(model, group);
+            }
+        }
+        next.last_operation = input.operation_id;
+        candidate.routing = Arc::new(next);
+        candidate.sequence += 1;
+        let effective = candidate.overlay(base.clone());
+        candidate.routing.validate(&base, &effective)?;
+        *controls = candidate;
+        let mut result = public(&base, &effective, &controls);
+        if let Some(created) = created {
+            result["created"] = created;
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routing::catalog::key_id;
+
+    fn auth(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        headers
+    }
+
+    async fn fixture() -> GatewayRuntime {
+        let config = json!({
+            "providers": [
+                {"provider":"first","base_url":"https://unused.invalid/v1/chat/completions","api":"upstream-one","model":["m","n"]},
+                {"provider":"second","base_url":"https://unused.invalid/v1/chat/completions","api":"upstream-two","model":["m"]}
+            ],
+            "api_keys":[
+                {"api":"admin-fixture","role":"admin","model":["first/*","second/*"]},
+                {"api":"caller-a","model":["second/*","first/*"]},
+                {"api":"caller-b","model":["first/*"]}
+            ]
+        });
+        let compiled = crate::config::compiler::compile_config_document(config, true).unwrap();
+        let runtime = GatewayRuntime::new();
+        let snapshot = runtime
+            .build_snapshot(GatewayRuntime::decode_snapshot(&compiled).unwrap())
+            .await;
+        *runtime.current.write().await = Some(snapshot);
+        runtime
+    }
+
+    async fn mutate(
+        runtime: &GatewayRuntime,
+        operation: &str,
+        mut change: Value,
+    ) -> Result<Value, Failure> {
+        let headers = auth("admin-fixture");
+        change["revision"] = runtime.route_groups(&headers).await.unwrap()["revision"].clone();
+        change["operation_id"] = json!(operation);
+        runtime
+            .change_route_groups(&headers, serde_json::from_value(change).unwrap())
+            .await
+    }
+
+    #[tokio::test]
+    async fn projects_exact_legacy_order_then_shares_and_restores() {
+        let gateway = fixture().await;
+        let admin = auth("admin-fixture");
+        let view = gateway.route_groups(&admin).await.unwrap();
+        let id = key_id("caller-a");
+        let default = legacy_group_id(&id, "m");
+        let before = view["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| group["id"] == default)
+            .unwrap();
+        assert_eq!(before["name"], "mdefault");
+        assert_eq!(before["channels"], json!(["second", "first"]));
+        assert!(!view.to_string().contains("upstream-two"));
+        assert_eq!(
+            gateway.route_groups(&auth("caller-a")).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        mutate(&gateway, "save", json!({"action":"save_group","id":default,"model":"m","name":"mdefault","channels":["second","first"],"disabled":["first"]})).await.unwrap();
+        mutate(
+            &gateway,
+            "share",
+            json!({"action":"assign","id":key_id("caller-b"),"model":"m","group":default}),
+        )
+        .await
+        .unwrap();
+        let live = gateway.snapshot().await.unwrap();
+        for token in ["caller-a", "caller-b"] {
+            let key = live.caller(token).unwrap();
+            let routes = crate::routing::planner::matching_providers(
+                &live,
+                key,
+                "m",
+                0,
+                None,
+                None,
+                "/v1/chat/completions",
+            )
+            .unwrap();
+            assert_eq!(
+                routes.iter().map(|p| p.name.as_ref()).collect::<Vec<_>>(),
+                ["second", "first"]
+            );
+            assert!(live.routing.disabled(&key_id(token), "m", "first"));
+            assert_eq!(
+                gateway.models_for_headers(&auth(token)).await.unwrap(),
+                ["m", "n"]
+            );
+        }
+        assert!(mutate(
+            &gateway,
+            "remove",
+            json!({"action":"remove_group","id":default})
+        )
+        .await
+        .is_err());
+        let retained = gateway.channel_controls.read().await.retained();
+        let fresh = fixture().await;
+        let base = fresh.base_snapshot().await.unwrap();
+        let rev = fresh.channel_controls.read().await.revision(&base);
+        fresh
+            .restore_controls_authorized(crate::control::channels::RestoreMutation {
+                revision: rev,
+                snapshot: retained,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            fresh.route_groups(&admin).await.unwrap()["groups"],
+            gateway.route_groups(&admin).await.unwrap()["groups"]
+        );
+    }
+
+    #[tokio::test]
+    async fn lifecycle_cannot_widen_wildcards_or_repeat_creation() {
+        let gateway = fixture().await;
+        let admin = auth("admin-fixture");
+        let created = mutate(
+            &gateway,
+            "create",
+            json!({"action":"create_key","name":"service"}),
+        )
+        .await
+        .unwrap();
+        let token = created["created"]["secret"].as_str().unwrap();
+        let id = created["created"]["id"].as_str().unwrap();
+        let headers = auth(token);
+        assert!(gateway
+            .models_for_headers(&headers)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!gateway
+            .route_groups(&admin)
+            .await
+            .unwrap()
+            .to_string()
+            .contains(token));
+        assert!(mutate(
+            &gateway,
+            "create",
+            json!({"action":"create_key","name":"service"})
+        )
+        .await
+        .is_err());
+        let group = mutate(
+            &gateway,
+            "group",
+            json!({"action":"save_group","model":"m","name":"shared","channels":[]}),
+        )
+        .await
+        .unwrap();
+        let group_id = group["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| group["name"] == "shared")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap();
+        mutate(&gateway,"channel",json!({"action":"create_channel","id":group_id,"model":"m","definition":{
+            "provider":"new", "base_url":"https://unused.invalid/v1/chat/completions","api":"private-upstream", "model":["m"]
+        }})).await.unwrap();
+        mutate(
+            &gateway,
+            "assign",
+            json!({"action":"assign","id":id,"model":"m","group":group_id}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gateway.models_for_headers(&headers).await.unwrap(), ["m"]);
+        let snapshot = gateway.snapshot().await.unwrap();
+        assert!(crate::routing::planner::matching_providers(
+            &snapshot,
+            snapshot.caller("admin-fixture").unwrap(),
+            "m",
+            0,
+            None,
+            None,
+            "/v1/chat/completions"
+        )
+        .unwrap()
+        .iter()
+        .all(|p| p.name.as_ref() != "new"));
+        mutate(
+            &gateway,
+            "off",
+            json!({"action":"key_status","id":id,"enabled":false}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gateway.models_for_headers(&headers).await, Err(403));
+        assert!(mutate(
+            &gateway,
+            "protect",
+            json!({"action":"delete_key","id":key_id("admin-fixture")})
+        )
+        .await
+        .is_err());
+        mutate(
+            &gateway,
+            "on",
+            json!({"action":"key_status","id":id,"enabled":true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(gateway.models_for_headers(&headers).await.unwrap(), ["m"]);
+        mutate(&gateway, "delete", json!({"action":"delete_key","id":id}))
+            .await
+            .unwrap();
+        assert_eq!(gateway.models_for_headers(&headers).await, Err(403));
+        assert!(gateway
+            .snapshot()
+            .await
+            .unwrap()
+            .routing
+            .needs_provider("new"));
+        assert!(
+            !serde_json::to_string(&gateway.channel_controls.read().await.retained())
+                .unwrap()
+                .contains(token)
+        );
+    }
+}

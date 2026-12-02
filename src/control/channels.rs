@@ -51,6 +51,7 @@ struct BootstrapReceipt {
 }
 
 pub(crate) struct Controls {
+    pub(crate) routing: Arc<crate::control::route_groups::Routing>,
     instance: String,
     pub(crate) sequence: u64,
     rules: BTreeMap<(String, String), Rule>,
@@ -66,6 +67,7 @@ pub(crate) struct Controls {
 impl Clone for Controls {
     fn clone(&self) -> Self {
         Self {
+            routing: self.routing.clone(),
             instance: self.instance.clone(),
             sequence: self.sequence,
             rules: self.rules.clone(),
@@ -82,6 +84,7 @@ impl Clone for Controls {
 impl Default for Controls {
     fn default() -> Self {
         Self {
+            routing: Arc::default(),
             instance: format!(
                 "{}-{}",
                 std::process::id(),
@@ -115,6 +118,7 @@ impl Controls {
     // payloads. Keep request-path work independent of settings history size.
     pub(crate) fn routing_rules(&self) -> Self {
         Self {
+            routing: Arc::default(),
             instance: self.instance.clone(),
             sequence: self.sequence,
             rules: self.rules.clone(),
@@ -141,10 +145,15 @@ impl Controls {
         definitions
     }
     pub(crate) fn export(&self, base: &Snapshot) -> Value {
-        json!({"revision":self.revision(base),"channel_settings":self.settings,"digest":crate::control::settings::digest(&self.settings),"temporary_definitions":self.settings_definitions(base)})
+        let mut export = json!({"revision":self.revision(base),"channel_settings":self.settings,"digest":crate::control::settings::digest(&self.settings),"temporary_definitions":self.settings_definitions(base)});
+        if !self.routing.is_empty() {
+            export["routing"] = json!(self.routing.as_ref());
+        }
+        export
     }
     pub(crate) fn retained(&self) -> RetainedSnapshot {
         RetainedSnapshot {
+            routing: self.routing.as_ref().clone(),
             version: 2,
             rules: self.rules.values().cloned().collect(),
             channel_settings: self.settings.clone(),
@@ -179,6 +188,7 @@ impl Controls {
     }
     pub(crate) fn management_read_copy(&self) -> Self {
         Self {
+            routing: self.routing.clone(),
             instance: self.instance.clone(),
             sequence: self.sequence,
             rules: self.rules.clone(),
@@ -210,10 +220,10 @@ impl Controls {
         let bootstrap = self.bootstrap_restore.as_ref().map(|b| {
             json!({"snapshot_id":b.snapshot_id,"applied_revision":b.applied_revision,"unchanged":b.applied_revision == self.revision(snapshot)})
         });
-        json!({"revision":self.revision(snapshot),"instance_id":self.instance,"config_revision":snapshot.revision.as_ref(),"bootstrap_restore":bootstrap,"storage":"process_memory","channel_definitions":!self.temporary_documents.is_empty(),"channel_definitions_digest":crate::control::settings::digest(&self.settings_definitions(snapshot)),"channel_settings":true,"automatic_engine":true,"model_upstream_protocols":true,"compaction_ultrafast_only":true,"channel_settings_digest":crate::control::settings::digest(&self.settings),"temporary_channel_import":true,"temporary_channel_management":true,"temporary_channel_restore":true,"reset_on_restart":true,"expires_at":null,"rules":self.rules.values().collect::<Vec<_>>(),"temporary_channels":self.temporary.values().map(|p|json!({"provider":p.name.as_ref(),"identity_changed":self.settings.get(p.name.as_ref()).is_some_and(crate::control::settings::identity_changed),"api_key_id":p.preferences.get("__temporary_key_id"),"models":self.effective_temporary(p,snapshot).models.keys().cloned().collect::<BTreeSet<_>>()})).collect::<Vec<_>>()})
+        json!({"revision":self.revision(snapshot),"instance_id":self.instance,"config_revision":snapshot.revision.as_ref(),"bootstrap_restore":bootstrap,"storage":"process_memory","channel_definitions":!self.temporary_documents.is_empty(),"channel_definitions_digest":crate::control::settings::digest(&self.settings_definitions(snapshot)),"channel_settings":true,"automatic_engine":true,"model_upstream_protocols":true,"compaction_ultrafast_only":true,"channel_settings_digest":crate::control::settings::digest(&self.settings),"routing_digest":self.routing.digest(),"temporary_channel_import":true,"temporary_channel_management":true,"temporary_channel_restore":true,"reset_on_restart":true,"expires_at":null,"rules":self.rules.values().collect::<Vec<_>>(),"temporary_channels":self.temporary.values().map(|p|json!({"provider":p.name.as_ref(),"identity_changed":self.settings.get(p.name.as_ref()).is_some_and(crate::control::settings::identity_changed),"api_key_id":p.preferences.get("__temporary_key_id"),"models":self.effective_temporary(p,snapshot).models.keys().cloned().collect::<BTreeSet<_>>()})).collect::<Vec<_>>()})
     }
     pub fn overlay(&self, base: Arc<Snapshot>) -> Arc<Snapshot> {
-        if self.temporary.is_empty() && self.settings.is_empty() {
+        if self.temporary.is_empty() && self.settings.is_empty() && self.routing.is_empty() {
             return base;
         }
         let mut cache = self.overlay_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -239,6 +249,11 @@ impl Controls {
                 .get("__temporary_key_id")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            if owner.is_empty() {
+                providers.push(provider.clone());
+                by_name.insert(provider.name.to_string(), provider.clone());
+                continue;
+            }
             let Some(token) = base
                 .api_key_order
                 .iter()
@@ -287,12 +302,17 @@ impl Controls {
         snapshot.providers = Arc::new(providers);
         snapshot.providers_by_name = Arc::new(by_name);
         snapshot.api_keys = Arc::new(keys);
+        snapshot.routing = self.routing.clone();
+        self.routing.install_keys(&mut snapshot);
         let snapshot = Arc::new(snapshot);
         *cache = Some((base.revision.to_string(), self.sequence, snapshot.clone()));
         snapshot
     }
     pub(crate) fn remove_settings_copy(&mut self, name: &str) -> bool {
-        if !self.temporary.contains_key(name) || !self.temporary_documents.contains_key(name) {
+        if self.routing.needs_provider(name)
+            || !self.temporary.contains_key(name)
+            || !self.temporary_documents.contains_key(name)
+        {
             return false;
         }
         self.temporary.remove(name);
@@ -313,6 +333,9 @@ impl Controls {
                 .get("__temporary_key_id")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            if owner.is_empty() || self.routing.needs_provider(&provider.name) {
+                return true;
+            }
             if !key.is_empty() && owner != key {
                 return true;
             }
@@ -401,6 +424,12 @@ impl GatewayRuntime {
         if input.model.len() > 512 || input.api_key_id.len() > 128 {
             return Err(bad("Control scope too large"));
         }
+        if !input.api_key_id.is_empty()
+            && !input.model.is_empty()
+            && snapshot.routing.explicit(&input.api_key_id, &input.model)
+        {
+            return Err(bad("Edit this model in its routing group"));
+        }
         if input.action == "set" {
             let caller = snapshot
                 .api_keys
@@ -438,7 +467,7 @@ impl GatewayRuntime {
         match input.action.as_str() {
             "reset_all" => {
                 state.rules.clear();
-                state.temporary.clear();
+                state.reset_temporary("", "");
             }
             "reset" => {
                 state.rules.remove(&scope);
@@ -480,7 +509,7 @@ pub(crate) fn temporary_allowed(
         .get("__temporary_key_id")
         .and_then(Value::as_str)
         .is_none_or(|owner| {
-            owner == crate::routing::catalog::key_id(&key.token)
+            (!owner.is_empty() && owner == crate::routing::catalog::key_id(&key.token))
                 || key
                     .preferences
                     .get("__diagnostic_provider")
@@ -569,6 +598,14 @@ impl GatewayRuntime {
             .values()
             .find(|k| crate::routing::catalog::key_id(&k.token) == input.api_key_id)
             .ok_or(bad("Selected API key does not exist"))?;
+        if snapshot.routing.is_managed_key(&selected.token)
+            || input
+                .models
+                .iter()
+                .any(|model| snapshot.routing.explicit(&input.api_key_id, model))
+        {
+            return Err(bad("Add channels directly to the model's routing group"));
+        }
         let caller = snapshot
             .api_keys
             .values()
@@ -686,6 +723,16 @@ impl GatewayRuntime {
             StatusCode::NOT_FOUND,
             "Temporary channel no longer exists".into(),
         ))?;
+        if state.routing.needs_provider(&input.provider)
+            || input
+                .models
+                .iter()
+                .any(|model| state.routing.explicit(&input.api_key_id, model))
+        {
+            return Err(bad(
+                "Edit the routing group before editing its channels here",
+            ));
+        }
         if existing
             .preferences
             .get("__temporary_key_id")
@@ -816,6 +863,11 @@ pub(crate) struct RetainedChannel {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RetainedSnapshot {
+    #[serde(
+        default,
+        skip_serializing_if = "crate::control::route_groups::Routing::is_empty"
+    )]
+    pub(crate) routing: crate::control::route_groups::Routing,
     pub version: u8,
     #[serde(default)]
     pub rules: Vec<Rule>,
@@ -870,6 +922,11 @@ impl GatewayRuntime {
         }
         // Construct and validate the whole overlay before touching serving state.
         let mut candidate = Controls {
+            routing: if input.snapshot.routing.is_empty() {
+                state.routing.clone()
+            } else {
+                Arc::new(input.snapshot.routing)
+            },
             instance: state.instance.clone(),
             sequence: state.sequence + 1,
             bootstrap_restore: state.bootstrap_restore.clone(),
@@ -894,10 +951,11 @@ impl GatewayRuntime {
             {
                 return Err(bad("Invalid retained temporary channel"));
             }
-            if !base
+            if !(base
                 .api_keys
                 .values()
                 .any(|k| crate::routing::catalog::key_id(&k.token) == p.api_key_id)
+                || p.api_key_id.is_empty() && p.definition.is_some())
             {
                 return Err(bad("Retained API key no longer exists"));
             }
@@ -981,6 +1039,7 @@ impl GatewayRuntime {
             candidate.settings.insert(name, setting);
         }
         let overlay = candidate.overlay(base.clone());
+        candidate.routing.validate(&base, &overlay)?;
         let caller = overlay
             .api_keys
             .values()
@@ -994,7 +1053,9 @@ impl GatewayRuntime {
                 return Err(bad("Retained rule too large"));
             }
             if !catalogs.contains_key(&rule.api_key_id) {
-                let allowed = entries(&overlay, caller, Some(&rule.api_key_id))
+                let mut legacy = (*overlay).clone();
+                legacy.routing = Arc::default();
+                let allowed = entries(&legacy, caller, Some(&rule.api_key_id))
                     .map_err(|_| bad("Retained key unavailable"))?;
                 let mut models: HashMap<String, BTreeSet<String>> = HashMap::new();
                 for (provider, model) in allowed {
@@ -1082,6 +1143,7 @@ impl GatewayRuntime {
                 let response = client
                     .get(&url)
                     .header("X-Uni-Channel-Settings-Version", "1")
+                    .header("X-Uni-Route-Groups-Version", "1")
                     .header("X-Uni-Upstream-Stream-Mode", "1")
                     .header("X-Uni-Unknown-Upstream-400-Retries", "1")
                     .header("X-Uni-All-Upstream-400-Retries", "1")

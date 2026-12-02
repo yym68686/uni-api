@@ -29,6 +29,17 @@ pub(crate) fn can_inspect_all(snapshot: &Snapshot, caller: &ApiKey) -> bool {
 }
 
 pub(crate) fn keys(snapshot: &Snapshot, caller: &ApiKey) -> Vec<Value> {
+    key_directory(snapshot)
+        .into_iter()
+        .map(|mut key| {
+            key["is_current"] = json!(key["key_id"].as_str() == Some(&key_id(&caller.token)));
+            key
+        })
+        .filter(|key| key["enabled"] == true)
+        .collect()
+}
+
+pub(crate) fn key_directory(snapshot: &Snapshot) -> Vec<Value> {
     snapshot.api_key_order.iter().enumerate()
         .filter_map(|(index, token)| {
             snapshot.api_keys.get(token)?;
@@ -36,7 +47,7 @@ pub(crate) fn keys(snapshot: &Snapshot, caller: &ApiKey) -> Vec<Value> {
             let prefix = if token.chars().count() > 14 {
                 format!("{}…{}", token.chars().take(7).collect::<String>(), token.chars().rev().take(4).collect::<Vec<_>>().into_iter().rev().collect::<String>())
             } else { "••••".to_owned() };
-            Some(json!({"key_id":key_id(token),"prefix":prefix,"position":index+1,"is_current":token==caller.token.as_ref()}))
+            Some(json!({"key_id":key_id(token),"prefix":prefix,"position":index+1,"enabled":snapshot.routing.enabled(token)}))
         }).collect()
 }
 
@@ -57,7 +68,7 @@ pub(crate) fn entries(
             .ok_or(404u16)?;
         return Ok(ordered_entries(snapshot, selected)
             .into_iter()
-            .filter(|(p, _)| crate::control::channels::temporary_allowed(p, selected))
+            .filter(|(p, model)| visible(snapshot, selected, model, p))
             .collect());
     }
     Ok(snapshot
@@ -151,6 +162,19 @@ impl Expansion {
 }
 
 pub(crate) fn ordered_entries(snapshot: &Snapshot, key: &ApiKey) -> Vec<Entry> {
+    let mut entries = legacy_entries(snapshot, key);
+    snapshot
+        .routing
+        .replace_catalog(snapshot, key, &mut entries);
+    entries
+}
+
+pub(crate) fn visible(snapshot: &Snapshot, key: &ApiKey, model: &str, provider: &Provider) -> bool {
+    snapshot.routing.explicit(&key_id(&key.token), model)
+        || crate::control::channels::temporary_allowed(provider, key)
+}
+
+pub(crate) fn legacy_entries(snapshot: &Snapshot, key: &ApiKey) -> Vec<Entry> {
     let mut expansion = Expansion::default();
     expansion.walk(snapshot, key, None);
     expansion.entries

@@ -46,8 +46,7 @@ impl GatewayRuntime {
         let token = extract_api_key(headers)
             .ok_or_else(|| reject(StatusCode::FORBIDDEN, "Invalid or missing API Key"))?;
         let api_key = snapshot
-            .api_keys
-            .get(&token)
+            .caller(&token)
             .cloned()
             .ok_or_else(|| reject(StatusCode::FORBIDDEN, "Invalid or missing API Key"))?;
         if !api_key.native_supported {
@@ -191,15 +190,31 @@ impl GatewayRuntime {
         } else {
             providers
         };
-        let providers = self
-            .schedule_providers(&api_key, &facts.model, providers)
-            .await;
+        let key_id = crate::routing::catalog::key_id(&api_key.token);
+        let grouped = !headers.contains_key(TARGET_PROVIDER_HEADER)
+            && snapshot.routing.explicit(&key_id, &facts.model);
+        let providers = if grouped {
+            providers
+                .into_iter()
+                .filter(|provider| {
+                    !snapshot
+                        .routing
+                        .disabled(&key_id, &facts.model, &provider.name)
+                })
+                .collect()
+        } else {
+            self.schedule_providers(&api_key, &facts.model, providers)
+                .await
+        };
         let all_disabled = {
             let controls = self.channel_controls.read().await;
-            let key = crate::routing::catalog::key_id(&api_key.token);
-            providers
-                .iter()
-                .all(|provider| controls.disabled(&key, &facts.model, &provider.name))
+            providers.iter().all(|provider| {
+                controls.disabled(
+                    if grouped { "" } else { &key_id },
+                    &facts.model,
+                    &provider.name,
+                )
+            })
         };
         if providers.is_empty() || all_disabled {
             return Err(reject(
@@ -362,6 +377,12 @@ pub(crate) fn nested_keys_for_model(
     key: &ApiKey,
     model: &str,
 ) -> Vec<Arc<ApiKey>> {
+    if snapshot
+        .routing
+        .explicit(&crate::routing::catalog::key_id(&key.token), model)
+    {
+        return Vec::new();
+    }
     fn walk(
         snapshot: &Snapshot,
         key: &ApiKey,
@@ -655,14 +676,19 @@ pub(crate) fn matching_providers(
         }
         visiting.remove(key.token.as_ref());
     }
-    let mut matches = Vec::new();
-    collect(
-        snapshot,
-        api_key,
-        request_model,
-        &mut matches,
-        &mut std::collections::BTreeSet::new(),
-    );
+    let grouped = snapshot.routing.providers(snapshot, api_key, request_model);
+    let explicit = grouped.is_some();
+    let mut matches = grouped.unwrap_or_else(|| {
+        let mut matches = Vec::new();
+        collect(
+            snapshot,
+            api_key,
+            request_model,
+            &mut matches,
+            &mut std::collections::BTreeSet::new(),
+        );
+        matches
+    });
     // Only an authenticated diagnostic key can opt in. Extend a request-local
     // provider clone; preserve configured aliases and every other provider rule.
     // The live snapshot, caller model lists and future requests are untouched.
@@ -713,7 +739,7 @@ pub(crate) fn matching_providers(
         })
         .collect();
     matches.retain(|provider| {
-        crate::control::channels::temporary_allowed(provider, api_key)
+        (explicit || crate::control::channels::temporary_allowed(provider, api_key))
             && provider_accepts_endpoint(provider, endpoint)
             && (!crate::protocols::interactions::is_route(endpoint)
                 || crate::providers::interactions::supports_model(provider, request_model))

@@ -1361,6 +1361,16 @@ without switching protocols. Ordinary targeted Responses requests are unchanged.
 
 ### Temporary channel controls (no database)
 
+The administrator-only `/v1/route-groups` endpoint separates caller API keys,
+public model names and reusable per-model channel groups. Existing routes appear
+as `<model>default` with their configured channel order. When different keys have
+different legacy routes for the same model, the default views have distinct IDs;
+they are not merged. Unmodified routes continue to use their legacy scheduling
+and limits. An explicit group uses its listed fallback order rather than legacy
+key-specific weights or nested-key limits. The gateway's shared health and
+protocol restrictions still apply. Use uni-api-web for encrypted persistence;
+the gateway's mutation endpoint itself changes live controls, not `api.yaml`.
+
 The first configured key and administrator keys can read or update
 `/v1/channel-controls`. All rules are process-local memory with **no expiry**.
 Restarting uni-api discards them and uses the configured routing policy again;

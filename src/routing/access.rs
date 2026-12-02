@@ -28,7 +28,7 @@ impl GatewayRuntime {
         let base = self.base_snapshot().await.ok_or(503u16)?;
         let controls = self.channel_controls.read().await;
         let snapshot = controls.overlay(base);
-        let key = snapshot.api_keys.get(&token).ok_or(403u16)?;
+        let key = snapshot.caller(&token).ok_or(403u16)?;
         let key_id = crate::routing::catalog::key_id(&token);
         let now = crate::runtime::clock::unix_seconds();
         let mut models = BTreeMap::<_, Capabilities>::new();
@@ -38,9 +38,11 @@ impl GatewayRuntime {
             .and_then(Value::as_object);
         for (provider, model) in crate::routing::catalog::ordered_entries(&snapshot, key) {
             let provider = crate::config::model_protocol::effective(provider, &model);
-            if !crate::control::channels::temporary_allowed(&provider, key)
+            let grouped = snapshot.routing.explicit(&key_id, &model);
+            if !crate::routing::catalog::visible(&snapshot, key, &model, &provider)
                 || !accepts_codex_catalog_model(&provider, &model)
-                || controls.disabled(&key_id, &model, &provider.name)
+                || snapshot.routing.disabled(&key_id, &model, &provider.name)
+                || controls.disabled(if grouped { "" } else { &key_id }, &model, &provider.name)
             {
                 continue;
             }
@@ -85,7 +87,8 @@ impl GatewayRuntime {
     ) -> Result<Vec<String>, u16> {
         let token = extract_api_key(headers).ok_or(403u16)?;
         let snapshot = self.snapshot().await.ok_or(503u16)?;
-        let api_key = snapshot.api_keys.get(&token).ok_or(403u16)?;
+        let api_key = snapshot.caller(&token).ok_or(403u16)?;
+        let id = crate::routing::catalog::key_id(&token);
         let allowed = |p: &Arc<Provider>, model: &str| {
             let p = crate::config::model_protocol::effective(p.clone(), model);
             crate::control::channels::temporary_allowed(&p, api_key)
@@ -146,6 +149,23 @@ impl GatewayRuntime {
                 models.insert(rule.clone());
             }
         }
+        for model in snapshot.routing.overrides(&id) {
+            models.remove(model);
+        }
+        for (provider, model) in snapshot.routing.group_entries(&snapshot, &id) {
+            let provider = crate::config::model_protocol::effective(provider, &model);
+            if !snapshot.routing.disabled(&id, &model, &provider.name)
+                && provider_accepts_endpoint(&provider, endpoint)
+                && !provider
+                    .excluded_endpoints
+                    .iter()
+                    .any(|v| v.trim_end_matches('/').eq_ignore_ascii_case(endpoint))
+                && (!crate::protocols::interactions::is_route(endpoint)
+                    || crate::providers::interactions::supports_model(&provider, &model))
+            {
+                models.insert(model);
+            }
+        }
         Ok(models.into_iter().collect())
     }
 
@@ -161,19 +181,23 @@ impl GatewayRuntime {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: "Runtime configuration is not ready".into(),
         })?;
-        let api_key =
-            snapshot
-                .api_keys
-                .get(&token)
-                .cloned()
-                .ok_or_else(|| RouteResolutionError {
-                    status: StatusCode::FORBIDDEN,
-                    message: "Invalid or missing API Key".into(),
-                })?;
-        Ok(AuthContext {
-            api_key,
-            api_key_count: snapshot.api_keys.len(),
-        })
+        let api_key = snapshot
+            .caller(&token)
+            .cloned()
+            .ok_or_else(|| RouteResolutionError {
+                status: StatusCode::FORBIDDEN,
+                message: "Invalid or missing API Key".into(),
+            })?;
+        let is_admin = api_key.role.to_ascii_lowercase().contains("admin")
+            || (!snapshot.routing.is_managed_key(&token)
+                && snapshot
+                    .api_key_order
+                    .iter()
+                    .filter(|t| !snapshot.routing.is_managed_key(t))
+                    .take(2)
+                    .count()
+                    == 1);
+        Ok(AuthContext { api_key, is_admin })
     }
 
     pub(crate) async fn moderation_enabled(
@@ -199,7 +223,7 @@ impl GatewayRuntime {
     ) -> Result<(Vec<Value>, String, String), u16> {
         let token = extract_api_key(headers).ok_or(403u16)?;
         let snapshot = self.snapshot().await.ok_or(503u16)?;
-        let caller = snapshot.api_keys.get(&token).ok_or(403u16)?;
+        let caller = snapshot.caller(&token).ok_or(403u16)?;
         let selected_id = selected_key_id.unwrap_or_default();
         let entries = crate::routing::catalog::entries(&snapshot, caller, Some(selected_id))?;
         let cooldowns = self.scheduling.channel_cooldowns.lock().await.clone();
@@ -215,7 +239,8 @@ impl GatewayRuntime {
             }
             let upstream = provider.models.get(&model)?;
             let route_cooling = cooldowns.get(&(provider.name.to_string(), upstream.clone())).is_some_and(|until| *until > now);
-            let (eligible, reason) = if controls.disabled(selected_id,&model,&provider.name) {
+            let scope = if snapshot.routing.explicit(selected_id, &model) { "" } else { selected_id };
+            let (eligible, reason) = if snapshot.routing.disabled(selected_id, &model, &provider.name) || controls.disabled(scope,&model,&provider.name) {
                 (false,"temporarily_disabled")
             } else if provider.api_keys.is_empty() && provider.client_email.is_none() {
                 (false, "no_provider_key")
@@ -233,6 +258,12 @@ impl GatewayRuntime {
             Some(row)
         }).collect();
         rows.sort_by_key(|row| {
+            if snapshot
+                .routing
+                .explicit(selected_id, row["model"].as_str().unwrap_or_default())
+            {
+                return usize::MAX;
+            }
             controls
                 .order(selected_id, row["model"].as_str().unwrap_or_default())
                 .and_then(|order| {
@@ -248,7 +279,7 @@ impl GatewayRuntime {
     pub(crate) async fn authorize_catalog(&self, headers: &HeaderMap) -> Result<(), u16> {
         let token = extract_api_key(headers).ok_or(403u16)?;
         let snapshot = self.snapshot().await.ok_or(503u16)?;
-        let caller = snapshot.api_keys.get(&token).ok_or(403u16)?;
+        let caller = snapshot.caller(&token).ok_or(403u16)?;
         if !crate::routing::catalog::can_inspect_all(&snapshot, caller) {
             return Err(403);
         }
@@ -262,7 +293,7 @@ impl GatewayRuntime {
     ) -> Result<(Arc<Provider>, Option<String>), u16> {
         let token = extract_api_key(headers).ok_or(403u16)?;
         let snapshot = self.snapshot().await.ok_or(503u16)?;
-        let caller = snapshot.api_keys.get(&token).ok_or(403u16)?;
+        let caller = snapshot.caller(&token).ok_or(403u16)?;
         if !crate::routing::catalog::can_inspect_all(&snapshot, caller) {
             return Err(403);
         }
@@ -279,7 +310,7 @@ impl GatewayRuntime {
     pub(crate) async fn api_key_catalog(&self, headers: &HeaderMap) -> Result<Value, u16> {
         let token = extract_api_key(headers).ok_or(403u16)?;
         let snapshot = self.snapshot().await.ok_or(503u16)?;
-        let caller = snapshot.api_keys.get(&token).ok_or(403u16)?;
+        let caller = snapshot.caller(&token).ok_or(403u16)?;
         if !crate::routing::catalog::can_inspect_all(&snapshot, caller) {
             return Err(403);
         }

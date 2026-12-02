@@ -73,6 +73,7 @@ pub(crate) struct RawProvider {
 
 #[derive(Clone)]
 pub(crate) struct Snapshot {
+    pub(crate) routing: Arc<crate::control::route_groups::Routing>,
     pub(crate) revision: Arc<str>,
     pub(crate) preferences: Arc<Map<String, Value>>,
     pub(crate) api_keys: Arc<HashMap<String, Arc<ApiKey>>>,
@@ -80,6 +81,14 @@ pub(crate) struct Snapshot {
     pub(crate) providers: Arc<Vec<Arc<Provider>>>,
     pub(crate) providers_by_name: Arc<HashMap<String, Arc<Provider>>>,
     pub(crate) api_config: Arc<Value>,
+}
+
+impl Snapshot {
+    pub(crate) fn caller(&self, token: &str) -> Option<&Arc<ApiKey>> {
+        self.api_keys
+            .get(token)
+            .filter(|_| self.routing.enabled(token))
+    }
 }
 
 #[derive(Clone)]

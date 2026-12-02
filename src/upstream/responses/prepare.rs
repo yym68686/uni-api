@@ -121,7 +121,7 @@ pub async fn prepare_request(
             json!({"error": "Invalid or missing API Key"}),
         ));
     };
-    let Some(api_key) = snapshot.api_keys.get(&token).cloned() else {
+    let Some(api_key) = snapshot.caller(&token).cloned() else {
         emit_native_rejection(
             403,
             NativeRejectionObservation {

@@ -76,6 +76,7 @@ fn named_provider(name: &str) -> Arc<Provider> {
 async fn native_route_for_test(provider: Arc<Provider>, max_attempts: usize) -> ResponsesRoute {
     let store = GatewayRuntime::new();
     let snapshot = Arc::new(Snapshot {
+        routing: Arc::default(),
         revision: Arc::from("0".repeat(64)),
         preferences: Arc::new(Map::new()),
         api_keys: Arc::new(HashMap::new()),
@@ -263,6 +264,7 @@ async fn catalog_fixture() -> GatewayRuntime {
         );
     }
     *store.current.write().await = Some(Arc::new(Snapshot {
+        routing: Arc::default(),
         revision: "0".repeat(64).into(),
         preferences: Arc::new(Map::new()),
         api_keys: Arc::new(keys),
@@ -510,6 +512,7 @@ async fn retained_controls_replace_atomically_and_validate_before_serving() {
     let admin = catalog_headers("dashboard-first");
     let key = crate::routing::catalog::key_id("restricted");
     let snapshot = RetainedSnapshot {
+        routing: Default::default(),
         channel_settings: std::collections::BTreeMap::new(),
         version: 1,
         rules: vec![Rule {
@@ -1325,6 +1328,7 @@ fn hedging_preferences_parse_with_safe_defaults() {
 fn nonstream_total_policy_replaces_only_the_implicit_first_byte_fallback() {
     let mut provider = provider();
     let mut snapshot = Snapshot {
+        routing: Arc::default(),
         revision: Arc::from("0".repeat(64)),
         preferences: Arc::new(Map::from_iter([("model_timeout".into(), json!(20))])),
         api_keys: Arc::new(HashMap::new()),
@@ -1396,6 +1400,7 @@ fn nonstream_total_policy_replaces_only_the_implicit_first_byte_fallback() {
 fn timeout_policy_matches_compaction_request_type_without_affecting_regular_requests() {
     let provider = provider();
     let snapshot = Snapshot {
+        routing: Arc::default(),
         revision: Arc::from("0".repeat(64)),
         preferences: Arc::new(Map::from_iter([
             ("model_timeout".into(), json!({"gpt-public": 20})),
@@ -1528,6 +1533,7 @@ fn model_timeout_matches_legacy_fuzzy_and_fallback_order() {
 
     let resolved = resolve_timeouts(
         &Snapshot {
+            routing: Arc::default(),
             revision: Arc::from("0".repeat(64)),
             preferences: Arc::new(global),
             api_keys: Arc::new(HashMap::new()),

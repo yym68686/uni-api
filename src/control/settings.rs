@@ -58,6 +58,59 @@ pub(crate) struct Change {
     pub delete_copy: bool,
 }
 
+pub(crate) fn compile_unowned(
+    raw: &Value,
+) -> Result<Arc<crate::config::snapshot::Provider>, String> {
+    let document = raw.as_object().ok_or("Invalid channel definition")?;
+    fn visit(path: String, node: &Value, out: &mut BTreeMap<String, Value>) {
+        let direct = supported_paths()
+            .iter()
+            .any(|(root, _, _)| path == format!("/{root}"));
+        if let Some(object) = node
+            .as_object()
+            .filter(|_| !direct && path.starts_with("/preferences"))
+        {
+            for (key, value) in object {
+                visit(
+                    format!("{path}/{}", key.replace('~', "~0").replace('/', "~1")),
+                    value,
+                    out,
+                );
+            }
+        } else {
+            out.insert(path, node.clone());
+        }
+    }
+    let mut set = BTreeMap::new();
+    for (key, node) in document
+        .iter()
+        .filter(|(key, _)| key.as_str() != "provider")
+    {
+        visit(format!("/{key}"), node, &mut set);
+    }
+    let change: Change = serde_json::from_value(json!({"provider":raw["provider"],"set":set}))
+        .map_err(|_| "Invalid channel definition")?;
+    validate_paths(&change).map_err(|(_, message)| message)?;
+    if raw
+        .get("engine")
+        .is_some_and(|engine| !schema()["engines"].as_array().unwrap().contains(engine))
+    {
+        return Err("Invalid channel setting: /engine".into());
+    }
+    let compiled =
+        crate::config::compiler::compile_provider(raw).ok_or("Invalid channel setting: /model")?;
+    let parsed =
+        serde_json::from_value(compiled).map_err(|_| "Invalid channel setting: definition")?;
+    let mut prototype =
+        (*crate::config::snapshot::runtime_provider(parsed, Arc::default())).clone();
+    Arc::make_mut(&mut prototype.preferences).insert("__temporary_key_id".into(), json!(""));
+    let built = compile(raw, &Arc::new(prototype))?;
+    if built.api_keys.is_empty() {
+        return Err("Invalid channel setting: /api".into());
+    }
+    Ok(built)
+}
+
 pub(crate) fn identity_changed(s: &ProviderSettings) -> bool {
     s.set
         .keys()
@@ -398,6 +451,7 @@ fn supported_paths() -> Vec<(&'static str, &'static str, &'static str)> {
 pub(crate) fn schema() -> Value {
     let mut schema = json!({"version":1,"supported":true,"global_settings":true,"unknown_upstream_400_retries":true,"all_upstream_400_retries":true,"all_upstream_400_retries_max":crate::routing::unknown_400::MAX_RETRIES,"create_provider":true,"automatic_engine":true,"upstream_stream_mode":1,"create_typesafe":true,"storage":"console_overlay","fields":supported_paths().iter().map(|(p,g,t)|json!({"path":format!("/{p}"),"group":g,"type":t,"hot_update":true})).collect::<Vec<_>>(),"engines":["typesafe","gpt","codex","claude","gemini","vertex","vertex-gemini","vertex-claude","aws","azure","azure-databricks","openrouter","cloudflare","cohere","jina","tavily","exa","doubao-translation"],"key_algorithms":["round_robin","fixed_priority","random","lottery"],"algorithm_note":"smart_round_robin 在本运行时按轮询执行，不能作为成功率策略","separate_scopes":{"api_key":["SCHEDULING_ALGORITHM","weights","AUTO_RETRY"],"global":["hedging","unknown_upstream_400_retries"]}});
     schema["ultrafast_only_supports_fast"] = json!(true);
+    schema["route_groups"] = json!(true);
     schema
 }
 
@@ -1307,6 +1361,7 @@ impl GatewayRuntime {
             previews.push(json!({"provider":c.provider,"created":!original_change.copy_to_key.is_empty() || !original_change.create_to_key.is_empty(),"before":redact_at(&current,""),"after":redact_at(&merged,""),"sample":{"model":request_model,"upstream_model":upstream,"endpoint":endpoint,"timeouts":timeout,"excluded_endpoint":compiled.excluded_endpoints.iter().any(|e|e==endpoint),"excluded_request_type":excluded_type,"engine":compiled.engine.as_ref(),"base_url":compiled.base_url.as_ref(),"wire_request":wire,"excluded_rule":!crate::routing::filters::provider_accepts_request_rules(compiled,endpoint,request_model,input.sample.get("reasoning_effort").and_then(Value::as_str),request_type),"body":redact_at(&json!({"preferences":{"post_body_parameter_overrides":body}}),"")["preferences"]["post_body_parameter_overrides"]}}));
         }
         let effective = candidate.overlay(base.clone());
+        candidate.routing.validate(&base, &effective)?;
         for p in &mut previews {
             let name = p["provider"].as_str().unwrap().to_owned();
             if name == crate::control::global_settings::SCOPE {
@@ -1321,6 +1376,11 @@ impl GatewayRuntime {
                 p["previous_keys"] = json!(affected(&state.overlay(base.clone()), &name));
                 p["affected_keys"] = json!(affected(&effective, &name));
             }
+        }
+        if !candidate.routing.is_empty() {
+            candidate
+                .routing
+                .validate(&base, &candidate.overlay(base.clone()))?;
         }
         let mut result = json!({"operation_id":input.operation_id,"status":if apply{"applied"}else{"validated"},"revision":if apply{candidate.revision(&base)}else{state.revision(&base)},"previews":previews,"settings_digest":digest(&candidate.settings)});
         result["intent"] = json!({"settings":candidate.settings,"temporary_definitions":candidate.settings_definitions(&base)});
@@ -1893,6 +1953,7 @@ mod tests {
             },
         ));
         let base = Snapshot {
+            routing: Arc::default(),
             revision: "base-one".into(),
             preferences: Arc::new(serde_json::Map::new()),
             api_keys: Arc::new(keys),
@@ -2043,6 +2104,7 @@ mod tests {
                 crate::control::channels::RestoreMutation {
                     revision: view["revision"].as_str().unwrap().into(),
                     snapshot: crate::control::channels::RetainedSnapshot {
+                        routing: Default::default(),
                         version: 2,
                         rules: vec![],
                         channel_settings: settings,
