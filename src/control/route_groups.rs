@@ -16,6 +16,8 @@ type Failure = (StatusCode, String);
 pub(crate) struct Routing {
     #[serde(default)]
     groups: BTreeMap<String, Group>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    legacy_names: BTreeMap<String, String>,
     #[serde(default)]
     keys: BTreeMap<String, Key>,
     #[serde(default)]
@@ -71,6 +73,11 @@ enum Action {
     RemoveGroup {
         id: String,
     },
+    RenameGroup {
+        id: String,
+        model: String,
+        name: String,
+    },
     CreateKey {
         name: String,
     },
@@ -110,7 +117,10 @@ fn legacy_group_id(key: &str, model: &str) -> String {
 
 impl Routing {
     pub(crate) fn is_empty(&self) -> bool {
-        self.groups.is_empty() && self.keys.is_empty() && self.last_operation.is_empty()
+        self.groups.is_empty()
+            && self.legacy_names.is_empty()
+            && self.keys.is_empty()
+            && self.last_operation.is_empty()
     }
 
     pub(crate) fn digest(&self) -> String {
@@ -271,6 +281,7 @@ impl Routing {
         let Some((owner, group)) = resolved else {
             return false;
         };
+        self.legacy_names.remove(id);
         self.keys
             .entry(owner)
             .or_default()
@@ -315,6 +326,13 @@ impl Routing {
                     return Err(bad("API key references an unavailable model group"));
                 }
             }
+        }
+        if self
+            .legacy_names
+            .values()
+            .any(|name| !valid_label(name, 520))
+        {
+            return Err(bad("Invalid routing group name"));
         }
         for group in self.groups.values() {
             if !valid_label(&group.name, 520)
@@ -363,7 +381,12 @@ fn defaults(
         }
         let disabled = controls.disabled(id, &model, &provider.name);
         let group = routes.entry(model.clone()).or_insert_with(|| Group {
-            name: format!("{model}default"),
+            name: snapshot
+                .routing
+                .legacy_names
+                .get(&legacy_group_id(id, &model))
+                .cloned()
+                .unwrap_or_else(|| format!("{model}default")),
             model,
             channels: Vec::new(),
             disabled: BTreeSet::new(),
@@ -552,6 +575,7 @@ impl GatewayRuntime {
                 {
                     return Err(bad("Channel not found"));
                 }
+                next.legacy_names.remove(&id);
                 next.groups.insert(
                     id,
                     Group {
@@ -561,6 +585,33 @@ impl GatewayRuntime {
                         disabled,
                     },
                 );
+            }
+            Action::RenameGroup { id, model, name } => {
+                if !valid_label(&name, 520) || !valid_label(&model, 512) {
+                    return Err(bad("Invalid routing group name or model"));
+                }
+                if let Some(group) = next.groups.get_mut(&id) {
+                    if group.model != model {
+                        return Err(bad("A group's model cannot be changed"));
+                    }
+                    group.name = name;
+                } else if snapshot.api_keys.values().any(|caller| {
+                    let owner = crate::routing::catalog::key_id(&caller.token);
+                    id == legacy_group_id(&owner, &model)
+                        && !next.keys.get(&owner).is_some_and(|key| key.deleted)
+                        && defaults(&base, &snapshot, &controls, caller, &owner)
+                            .contains_key(&model)
+                }) {
+                    // Display metadata must not materialize a legacy route, whose
+                    // order and membership still follow the live route rules.
+                    if name == format!("{model}default") {
+                        next.legacy_names.remove(&id);
+                    } else {
+                        next.legacy_names.insert(id, name);
+                    }
+                } else {
+                    return Err(bad("Routing group not found"));
+                }
             }
             Action::RemoveGroup { id } => {
                 if next.keys.values().any(|key| {
@@ -671,6 +722,7 @@ impl GatewayRuntime {
                             .or_default()
                             .models
                             .insert(model.clone(), Some(selected.clone()));
+                        next.legacy_names.remove(selected);
                         next.groups.insert(selected.clone(), group);
                     }
                 }
@@ -734,6 +786,87 @@ mod tests {
         runtime
             .change_route_groups(&headers, serde_json::from_value(change).unwrap())
             .await
+    }
+
+    #[tokio::test]
+    async fn rename_changes_only_the_label_for_legacy_and_managed_groups() {
+        let gateway = fixture().await;
+        let admin = auth("admin-fixture");
+        let caller = key_id("caller-a");
+        let id = legacy_group_id(&caller, "m");
+        let view = gateway.route_groups(&admin).await.unwrap();
+        let renamed = mutate(
+            &gateway,
+            "rename",
+            json!({"action":"rename_group","id":id,"model":"m","name":"preferred"}),
+        )
+        .await
+        .unwrap();
+        let find = |view: &Value| {
+            view["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["id"] == id)
+                .cloned()
+                .unwrap()
+        };
+        let mut expected = find(&view);
+        expected["name"] = json!("preferred");
+        assert_eq!(find(&renamed), expected);
+        assert_eq!(renamed["keys"], view["keys"]);
+        assert!(!gateway
+            .snapshot()
+            .await
+            .unwrap()
+            .routing
+            .explicit(&caller, "m"));
+        assert!(mutate(
+            &gateway,
+            "stale-model",
+            json!({"action":"rename_group","id":id,"model":"n","name":"wrong"})
+        )
+        .await
+        .is_err());
+
+        let retained = gateway.channel_controls.read().await.retained();
+        let fresh = fixture().await;
+        let base = fresh.base_snapshot().await.unwrap();
+        let revision = fresh.channel_controls.read().await.revision(&base);
+        fresh
+            .restore_controls_authorized(crate::control::channels::RestoreMutation {
+                revision,
+                snapshot: retained,
+            })
+            .await
+            .unwrap();
+        assert_eq!(find(&fresh.route_groups(&admin).await.unwrap()), expected);
+        assert!(!fresh
+            .snapshot()
+            .await
+            .unwrap()
+            .routing
+            .explicit(&caller, "m"));
+
+        let managed = mutate(
+            &fresh,
+            "assign",
+            json!({"action":"assign","id":key_id("caller-b"),"model":"m","group":id}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(find(&managed)["name"], "preferred");
+        let renamed = mutate(
+            &fresh,
+            "rename-managed",
+            json!({"action":"rename_group","id":id,"model":"m","name":"shared"}),
+        )
+        .await
+        .unwrap();
+        let mut expected = find(&managed);
+        expected["name"] = json!("shared");
+        assert_eq!(find(&renamed), expected);
+        assert_eq!(renamed["keys"], managed["keys"]);
     }
 
     #[tokio::test]
