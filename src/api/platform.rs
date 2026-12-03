@@ -317,19 +317,19 @@ async fn model_channels_response(
             return json_error(
                 StatusCode::FORBIDDEN,
                 "Invalid API key or catalog access denied",
-            )
+            );
         }
         Err(404) => {
             return json_error(
                 StatusCode::NOT_FOUND,
                 "Selected API key no longer exists; refresh the key list",
-            )
+            );
         }
         Err(_) => {
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Runtime configuration is not ready",
-            )
+            );
         }
     };
     let all_streams = query_value(uri, "stream").as_deref() == Some("all");
@@ -431,19 +431,19 @@ async fn channel_metrics_response_inner(
             return json_error(
                 StatusCode::FORBIDDEN,
                 "Invalid API key or catalog access denied",
-            )
+            );
         }
         Err(404) => {
             return json_error(
                 StatusCode::NOT_FOUND,
                 "Selected API key no longer exists; refresh the key list",
-            )
+            );
         }
         Err(_) => {
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Runtime configuration is not ready",
-            )
+            );
         }
     };
     let all_streams = query_value(uri, "stream").as_deref() == Some("all");
@@ -549,7 +549,7 @@ pub(crate) async fn handle_local_mutation(state: &AppState, request: Request) ->
         let raw = match to_bytes(request.into_body(), crate::control::config_body_limit()).await {
             Ok(raw) => raw,
             Err(_) => {
-                return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Routing request too large")
+                return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Routing request too large");
             }
         };
         let input = match serde_json::from_slice(&raw) {
@@ -575,7 +575,7 @@ pub(crate) async fn handle_local_mutation(state: &AppState, request: Request) ->
         let raw = match to_bytes(request.into_body(), crate::control::config_body_limit()).await {
             Ok(v) => v,
             Err(_) => {
-                return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Settings request too large")
+                return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Settings request too large");
             }
         };
         let input = match serde_json::from_slice::<crate::control::settings::Mutation>(&raw) {
@@ -605,11 +605,13 @@ pub(crate) async fn handle_local_mutation(state: &AppState, request: Request) ->
                 "Platform administrator key required",
             );
         }
+        let keep_new_models_private =
+            query_value(request.uri(), "keep_new_models_private").as_deref() == Some("true");
         let limit = crate::control::config_body_limit();
         let body = match to_bytes(request.into_body(), limit).await {
             Ok(body) => body,
             Err(_) => {
-                return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Control request too large")
+                return json_error(StatusCode::PAYLOAD_TOO_LARGE, "Control request too large");
             }
         };
         if path == "/v1/channel-controls/restore" {
@@ -620,10 +622,11 @@ pub(crate) async fn handle_local_mutation(state: &AppState, request: Request) ->
                         return json_error(
                             StatusCode::BAD_REQUEST,
                             "Invalid retained configuration",
-                        )
+                        );
                     }
                 };
-            if !input.snapshot.channel_settings.is_empty()
+            if keep_new_models_private
+                || !input.snapshot.channel_settings.is_empty()
                 || !input.snapshot.routing.is_empty()
                 || input
                     .snapshot
@@ -635,7 +638,11 @@ pub(crate) async fn handle_local_mutation(state: &AppState, request: Request) ->
                     return response;
                 }
             }
-            return match state.runtime.restore_controls(&headers, input).await {
+            return match state
+                .runtime
+                .restore_channel_import(&headers, input, keep_new_models_private)
+                .await
+            {
                 Ok(v) => json_response(StatusCode::OK, v),
                 Err((code, msg)) => json_error(code, &msg),
             };
@@ -645,7 +652,7 @@ pub(crate) async fn handle_local_mutation(state: &AppState, request: Request) ->
                 match serde_json::from_slice::<crate::control::channels::ImportMutation>(&body) {
                     Ok(v) => v,
                     Err(_) => {
-                        return json_error(StatusCode::BAD_REQUEST, "Invalid temporary channel")
+                        return json_error(StatusCode::BAD_REQUEST, "Invalid temporary channel");
                     }
                 };
             return match state
@@ -660,7 +667,7 @@ pub(crate) async fn handle_local_mutation(state: &AppState, request: Request) ->
         let input = match serde_json::from_slice::<crate::control::channels::Mutation>(&body) {
             Ok(input) => input,
             Err(_) => {
-                return json_error(StatusCode::BAD_REQUEST, "Invalid channel control request")
+                return json_error(StatusCode::BAD_REQUEST, "Invalid channel control request");
             }
         };
         return match state.runtime.mutate_controls(&headers, input).await {
@@ -680,7 +687,7 @@ pub(crate) async fn handle_local_mutation(state: &AppState, request: Request) ->
                     return json_error(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         &format!("Configuration update body is too large: {error}"),
-                    )
+                    );
                 }
             };
             let patch = match serde_json::from_slice::<Value>(&body) {
@@ -689,13 +696,13 @@ pub(crate) async fn handle_local_mutation(state: &AppState, request: Request) ->
                     return json_error(
                         StatusCode::BAD_REQUEST,
                         "Configuration patch must be an object",
-                    )
+                    );
                 }
                 Err(error) => {
                     return json_error(
                         StatusCode::BAD_REQUEST,
                         &format!("Invalid configuration patch: {error}"),
-                    )
+                    );
                 }
             };
             match state.config_publisher.apply_patch(&patch).await {
@@ -743,7 +750,7 @@ async fn models_response(state: &AppState, uri: &Uri, headers: &HeaderMap) -> Re
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Runtime configuration is not ready",
-            )
+            );
         }
     };
     let systemone_models = match state
@@ -757,7 +764,7 @@ async fn models_response(state: &AppState, uri: &Uri, headers: &HeaderMap) -> Re
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Runtime configuration is not ready",
-            )
+            );
         }
     };
     json_response(
@@ -794,7 +801,7 @@ async fn codex_models_response(state: &AppState, headers: &HeaderMap) -> Respons
             return json_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Runtime configuration is not ready",
-            )
+            );
         }
     };
     crate::providers::codex::models::response(&models, headers)

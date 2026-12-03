@@ -310,6 +310,9 @@ impl Controls {
         snapshot.api_keys = Arc::new(keys);
         snapshot.routing = self.routing.clone();
         self.routing.install_keys(&mut snapshot);
+        if let Some(routing) = self.routing.resolve_imported_groups(&snapshot, self) {
+            snapshot.routing = Arc::new(routing);
+        }
         let snapshot = Arc::new(snapshot);
         *cache = Some((base.revision.to_string(), self.sequence, snapshot.clone()));
         snapshot
@@ -868,10 +871,20 @@ pub(crate) struct RestoreMutation {
 }
 
 impl GatewayRuntime {
+    #[cfg(test)]
     pub(crate) async fn restore_controls(
         &self,
         headers: &HeaderMap,
         input: RestoreMutation,
+    ) -> Result<Value, (StatusCode, String)> {
+        self.restore_channel_import(headers, input, false).await
+    }
+
+    pub(crate) async fn restore_channel_import(
+        &self,
+        headers: &HeaderMap,
+        input: RestoreMutation,
+        keep_new_models_private: bool,
     ) -> Result<Value, (StatusCode, String)> {
         self.authorize_catalog(headers).await.map_err(|s| {
             (
@@ -879,7 +892,8 @@ impl GatewayRuntime {
                 "Platform administrator key required".into(),
             )
         })?;
-        self.restore_controls_authorized(input).await
+        self.restore_controls_with_policy(input, keep_new_models_private)
+            .await
     }
 
     // Managed configuration has its own transport authentication and does not
@@ -887,6 +901,14 @@ impl GatewayRuntime {
     pub(crate) async fn restore_controls_authorized(
         &self,
         input: RestoreMutation,
+    ) -> Result<Value, (StatusCode, String)> {
+        self.restore_controls_with_policy(input, false).await
+    }
+
+    pub(crate) async fn restore_controls_with_policy(
+        &self,
+        input: RestoreMutation,
+        keep_new_models_private: bool,
     ) -> Result<Value, (StatusCode, String)> {
         let base = self.base_snapshot().await.ok_or((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1083,6 +1105,17 @@ impl GatewayRuntime {
                 candidate.rules.insert(scope, rule);
             }
         }
+        if keep_new_models_private {
+            let mut routing = (*candidate.routing).clone();
+            routing.pause_new_imports(&state.overlay(base.clone()), &overlay, &candidate);
+            candidate.routing = Arc::new(routing);
+        }
+        // The preliminary overlay was built before restored routing/ordering rules.
+        candidate
+            .overlay_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         if self
             .base_snapshot()
             .await

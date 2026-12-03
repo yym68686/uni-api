@@ -32,6 +32,8 @@ struct Group {
     channels: Vec<String>,
     #[serde(default)]
     disabled: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    imported_owner: String,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -109,6 +111,8 @@ enum Action {
         id: String,
         model: String,
         group: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
     },
 }
 
@@ -370,7 +374,14 @@ impl Routing {
         {
             return Err(bad("Invalid routing group name"));
         }
-        for group in self.groups.values() {
+        for (id, group) in &self.groups {
+            if !group.imported_owner.is_empty()
+                && (*id != imported_group_id(&group.imported_owner, &group.model)
+                    || !group.channels.is_empty()
+                    || !group.disabled.is_empty())
+            {
+                return Err(bad("Invalid imported routing group"));
+            }
             if !valid_label(&group.name, 520)
                 || !valid_label(&group.model, 512)
                 || group.channels.iter().collect::<BTreeSet<_>>().len() != group.channels.len()
@@ -427,6 +438,7 @@ fn defaults(
             model,
             channels: Vec::new(),
             disabled: BTreeSet::new(),
+            imported_owner: String::new(),
         });
         if disabled {
             group.disabled.insert(provider.name.to_string());
@@ -451,12 +463,132 @@ fn defaults(
     routes
 }
 
+fn imported_group_id(key: &str, model: &str) -> String {
+    format!(
+        "imported-{}",
+        crate::control::settings::digest(&(key, model))
+    )
+}
+
+// Only channel copies that actually belong to the destination Key qualify.
+// This inventory is administrative: it is not an authorization or serving rule.
+fn owned_imports(
+    snapshot: &Snapshot,
+    controls: &Controls,
+) -> BTreeMap<String, BTreeMap<String, Group>> {
+    let mut keys = BTreeMap::<String, BTreeMap<String, Group>>::new();
+    for provider in snapshot.providers.iter() {
+        let Some(owner) = provider
+            .preferences
+            .get("__temporary_key_id")
+            .and_then(Value::as_str)
+            .filter(|owner| !owner.is_empty())
+        else {
+            continue;
+        };
+        let groups = keys.entry(owner.to_owned()).or_default();
+        for model in provider.models.keys() {
+            let group = groups.entry(model.clone()).or_insert_with(|| Group {
+                name: format!("{model}default"),
+                model: model.clone(),
+                channels: Vec::new(),
+                disabled: BTreeSet::new(),
+                imported_owner: owner.to_owned(),
+            });
+            group.channels.push(provider.name.to_string());
+            if controls.disabled(owner, model, &provider.name) {
+                group.disabled.insert(provider.name.to_string());
+            }
+        }
+    }
+    for (owner, groups) in &mut keys {
+        for (model, group) in groups {
+            if let Some(order) = controls.order(owner, model) {
+                let ranks: BTreeMap<_, _> = order
+                    .iter()
+                    .enumerate()
+                    .map(|(rank, channel)| (channel, rank))
+                    .collect();
+                group
+                    .channels
+                    .sort_by_key(|channel| ranks.get(channel).copied().unwrap_or(usize::MAX));
+            }
+        }
+    }
+    keys
+}
+
+impl Routing {
+    pub(crate) fn pause_new_imports(
+        &mut self,
+        previous: &Snapshot,
+        next: &Snapshot,
+        controls: &Controls,
+    ) {
+        let mut owned = owned_imports(next, controls);
+        for token in previous.api_key_order.iter() {
+            let id = crate::routing::catalog::key_id(token);
+            let Some(caller) = previous.api_keys.get(token) else {
+                continue;
+            };
+            let Some(imports) = owned.remove(&id) else {
+                continue;
+            };
+            let before: BTreeSet<_> = crate::routing::catalog::ordered_entries(previous, caller)
+                .into_iter()
+                .filter(|(provider, model)| {
+                    crate::routing::catalog::visible(previous, caller, model, provider)
+                })
+                .map(|(_, model)| model)
+                .collect();
+            for model in imports.into_keys().filter(|model| !before.contains(model)) {
+                // Keep any explicit assignment as the operator set it.
+                let key = self.keys.entry(id.clone()).or_default();
+                if !key.models.contains_key(&model) {
+                    key.disabled_models.insert(model);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn resolve_imported_groups(
+        &self,
+        snapshot: &Snapshot,
+        controls: &Controls,
+    ) -> Option<Self> {
+        if !self
+            .groups
+            .values()
+            .any(|group| !group.imported_owner.is_empty())
+        {
+            return None;
+        }
+        let owned = owned_imports(snapshot, controls);
+        let mut effective = self.clone();
+        for group in effective
+            .groups
+            .values_mut()
+            .filter(|group| !group.imported_owner.is_empty())
+        {
+            if let Some(import) = owned
+                .get(&group.imported_owner)
+                .and_then(|models| models.get(&group.model))
+            {
+                group.channels.clone_from(&import.channels);
+                group.disabled.clone_from(&import.disabled);
+            }
+        }
+        Some(effective)
+    }
+}
+
 fn public(base: &Snapshot, snapshot: &Snapshot, controls: &Controls) -> Value {
     let routing = &snapshot.routing;
     let mut groups: Vec<_> = routing.groups.iter().map(|(id, group)| json!({
         "id":id, "name":group.name, "model":group.model, "channels":group.channels, "disabled":group.disabled
     })).collect();
     let mut keys = Vec::new();
+    let mut owned = owned_imports(snapshot, controls);
     for key in crate::routing::catalog::key_directory(snapshot) {
         let position = key["position"].as_u64().expect("key position") as usize - 1;
         let token = snapshot.api_key_order[position].as_str();
@@ -477,12 +609,27 @@ fn public(base: &Snapshot, snapshot: &Snapshot, controls: &Controls) -> Value {
                 "disabled":group.disabled, "legacy_key_id":id
             }));
         }
+        let imported: BTreeMap<_, _> = owned
+            .remove(id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|(model, _)| models.get(model).and_then(Option::as_ref).is_none())
+            .map(|(model, group)| {
+                (
+                    model.clone(),
+                    json!({
+                        "id": imported_group_id(id, &model), "name":group.name, "model":model,
+                        "channels":group.channels, "disabled":group.disabled,
+                    }),
+                )
+            })
+            .collect();
         keys.push(json!({
             "id":id, "name":profile.map(|key| key.name.as_str()).filter(|name| !name.is_empty()).map(str::to_owned)
                 .unwrap_or_else(|| format!("Key {}", position+1)),
             "prefix":key["prefix"], "enabled":routing.enabled(token), "protected":protected(base, caller),
             "managed":routing.is_managed_key(token),
-            "models":models, "disabled_models":profile.map(|key| &key.disabled_models)
+            "models":models, "imported_models":imported, "disabled_models":profile.map(|key| &key.disabled_models)
                 .map_or_else(|| json!([]), |disabled| json!(disabled))
         }));
     }
@@ -622,6 +769,7 @@ impl GatewayRuntime {
                         model,
                         channels,
                         disabled,
+                        imported_owner: String::new(),
                     },
                 );
             }
@@ -696,6 +844,10 @@ impl GatewayRuntime {
                     return Err(bad("Routing group not found"));
                 }
                 let group = next.groups.get_mut(&id).expect("materialized group");
+                if !group.imported_owner.is_empty() {
+                    *group = snapshot.routing.groups[&id].clone();
+                    group.imported_owner.clear();
+                }
                 if group.model != model {
                     return Err(bad("Routing group's model changed"));
                 }
@@ -769,13 +921,32 @@ impl GatewayRuntime {
                     key.disabled_models.insert(model);
                 }
             }
-            Action::Assign { id, model, group } => {
+            Action::Assign {
+                id,
+                model,
+                group,
+                enabled,
+            } => {
                 find_key(&id)?;
                 if !valid_label(&model, 512) {
                     return Err(bad("Invalid model"));
                 }
+                let mut enabled = enabled;
                 if let Some(selected) = &group {
-                    if !next.groups.contains_key(selected) {
+                    if !next.groups.contains_key(selected)
+                        && selected == &imported_group_id(&id, &model)
+                    {
+                        let mut imported = owned_imports(&snapshot, &controls)
+                            .remove(&id)
+                            .and_then(|mut groups| groups.remove(&model))
+                            .ok_or_else(|| {
+                                bad("No imported channels for this model and API key")
+                            })?;
+                        imported.channels.clear();
+                        imported.disabled.clear();
+                        next.groups.insert(selected.clone(), imported);
+                        enabled = Some(enabled.unwrap_or(false));
+                    } else if !next.groups.contains_key(selected) {
                         let (owner, group) = snapshot
                             .api_keys
                             .values()
@@ -800,8 +971,10 @@ impl GatewayRuntime {
                     }
                 }
                 let key = next.keys.entry(id).or_default();
-                if group.is_none() {
+                if group.is_none() || enabled == Some(true) {
                     key.disabled_models.remove(&model);
+                } else if enabled == Some(false) {
+                    key.disabled_models.insert(model.clone());
                 }
                 key.models.insert(model, group);
             }
@@ -863,6 +1036,136 @@ mod tests {
         runtime
             .change_route_groups(&headers, serde_json::from_value(change).unwrap())
             .await
+    }
+
+    #[tokio::test]
+    async fn imported_models_are_private_until_enabled_and_follow_channel_changes() {
+        let gateway = fixture().await;
+        let admin = auth("admin-fixture");
+        let created = mutate(
+            &gateway,
+            "create",
+            json!({"action":"create_key","name":"new"}),
+        )
+        .await
+        .unwrap();
+        let id = created["created"]["id"].as_str().unwrap();
+        let secret = created["created"]["secret"].as_str().unwrap();
+        let legacy = key_id("caller-a");
+        let apply = |name: &str, owner: &str, models: &[&str]| {
+            serde_json::from_value::<crate::control::channels::RetainedChannel>(json!({
+            "provider":name, "api_key_id":owner, "base_url":"https://unused.invalid/v1/responses", "api_key":"fixture", "models":models
+        })).unwrap()
+        };
+        let restore = |channels, rules| {
+            let gateway = &gateway;
+            async move {
+                let base = gateway.base_snapshot().await.unwrap();
+                let controls = gateway.channel_controls.read().await;
+                let revision = controls.revision(&base);
+                let mut snapshot = controls.retained();
+                drop(controls);
+                snapshot.temporary_channels = channels;
+                snapshot.rules = rules;
+                gateway
+                    .restore_controls_with_policy(
+                        crate::control::channels::RestoreMutation { revision, snapshot },
+                        true,
+                    )
+                    .await
+                    .unwrap();
+            }
+        };
+        let read = |view: &Value, id: &str| {
+            view["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|key| key["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        let first = apply("sub2api-fixture-one", id, &["new-model"]);
+        let legacy_import = apply("sub2api-fixture-legacy", &legacy, &["m", "legacy-new"]);
+        restore(vec![first.clone(), legacy_import.clone()], vec![]).await;
+        let view = gateway.route_groups(&admin).await.unwrap();
+        let offered = read(&view, id);
+        let group = offered["imported_models"]["new-model"]["id"]
+            .as_str()
+            .unwrap();
+        assert!(offered["models"].as_object().unwrap().is_empty());
+        assert!(read(&view, &legacy)["imported_models"]["new-model"].is_null());
+        assert_eq!(
+            read(&view, &legacy)["disabled_models"],
+            json!(["legacy-new"])
+        );
+        assert!(gateway
+            .models_for_headers(&auth(secret))
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            gateway.models_for_headers(&auth("caller-a")).await.unwrap(),
+            ["m", "n"]
+        );
+        assert!(mutate(
+            &gateway,
+            "wrong-owner",
+            json!({"action":"assign","id":legacy,"model":"new-model","group":group,"enabled":true})
+        )
+        .await
+        .is_err());
+        let enabled = mutate(
+            &gateway,
+            "enabled",
+            json!({"action":"assign","id":id,"model":"new-model","group":group,"enabled":true}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(&enabled, id)["models"]["new-model"], group);
+        assert_eq!(
+            gateway.models_for_headers(&auth(secret)).await.unwrap(),
+            ["new-model"]
+        );
+        let second = apply("sub2api-fixture-two", id, &["new-model"]);
+        let ordering = serde_json::from_value(json!({"api_key_id":id,"model":"new-model","order":["sub2api-fixture-two","sub2api-fixture-one"]})).unwrap();
+        restore(
+            vec![first, second.clone(), legacy_import.clone()],
+            vec![ordering],
+        )
+        .await;
+        let view = gateway.route_groups(&admin).await.unwrap();
+        let channels = |view: &Value| {
+            view["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|candidate| candidate["id"] == group)
+                .unwrap()["channels"]
+                .clone()
+        };
+        assert_eq!(
+            channels(&view),
+            json!(["sub2api-fixture-two", "sub2api-fixture-one"])
+        );
+        restore(vec![second, legacy_import], vec![]).await;
+        assert_eq!(
+            channels(&gateway.route_groups(&admin).await.unwrap()),
+            json!(["sub2api-fixture-two"])
+        );
+        let paused = mutate(
+            &gateway,
+            "paused",
+            json!({"action":"model_status","id":id,"model":"new-model","enabled":false}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(&paused, id)["models"]["new-model"], group);
+        assert!(gateway
+            .models_for_headers(&auth(secret))
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
