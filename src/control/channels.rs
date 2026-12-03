@@ -871,7 +871,6 @@ pub(crate) struct RestoreMutation {
 }
 
 impl GatewayRuntime {
-    #[cfg(test)]
     pub(crate) async fn restore_controls(
         &self,
         headers: &HeaderMap,
