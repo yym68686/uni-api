@@ -743,13 +743,12 @@ impl GatewayRuntime {
                 };
                 // Allow clearing a pause after an inherited model disappeared, but
                 // never report an unassigned or missing model as newly disabled.
-                if !assigned
-                    && !(enabled
-                        && next
-                            .keys
-                            .get(&id)
-                            .is_some_and(|key| key.disabled_models.contains(&model)))
-                {
+                let clearing_pause = enabled
+                    && next
+                        .keys
+                        .get(&id)
+                        .is_some_and(|key| key.disabled_models.contains(&model));
+                if !(assigned || clearing_pause) {
                     return Err(bad("The API key has no route for this model"));
                 }
                 let key = next.keys.entry(id).or_default();
