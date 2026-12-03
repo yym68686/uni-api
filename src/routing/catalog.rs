@@ -28,14 +28,20 @@ pub(crate) fn can_inspect_all(snapshot: &Snapshot, caller: &ApiKey) -> bool {
         || caller.role.to_ascii_lowercase().starts_with("admin-")
 }
 
-pub(crate) fn keys(snapshot: &Snapshot, caller: &ApiKey) -> Vec<Value> {
+pub(crate) fn visible_keys(snapshot: &Snapshot, caller: &ApiKey, internal: bool) -> Vec<Value> {
     key_directory(snapshot)
         .into_iter()
         .map(|mut key| {
             key["is_current"] = json!(key["key_id"].as_str() == Some(&key_id(&caller.token)));
             key
         })
-        .filter(|key| key["enabled"] == true)
+        .filter(|key| {
+            key["enabled"] == true
+                || (internal
+                    && !snapshot
+                        .routing
+                        .deleted(key["key_id"].as_str().unwrap_or_default()))
+        })
         .collect()
 }
 
@@ -177,5 +183,34 @@ pub(crate) fn visible(snapshot: &Snapshot, key: &ApiKey, model: &str, provider: 
 pub(crate) fn legacy_entries(snapshot: &Snapshot, key: &ApiKey) -> Vec<Entry> {
     let mut expansion = Expansion::default();
     expansion.walk(snapshot, key, None);
+    expansion.entries
+}
+
+// Internal imports use their destination's legacy order, not its public
+// assignments. Managed (and retired) keys have no legacy serving rules;
+// their owned copies are still valid internal configuration.
+pub(crate) fn internal_entries(snapshot: &Snapshot, id: &str) -> Vec<Entry> {
+    let mut expansion = Expansion::default();
+    if let Some(key) = snapshot
+        .api_keys
+        .values()
+        .find(|key| key_id(&key.token) == id)
+    {
+        expansion.append(
+            legacy_entries(snapshot, key)
+                .into_iter()
+                .filter(|(provider, _)| crate::control::channels::temporary_allowed(provider, key))
+                .collect(),
+        );
+    }
+    for provider in snapshot.providers.iter().filter(|provider| {
+        provider
+            .preferences
+            .get("__temporary_key_id")
+            .and_then(Value::as_str)
+            == Some(id)
+    }) {
+        expansion.append(provider_entries(provider, None));
+    }
     expansion.entries
 }

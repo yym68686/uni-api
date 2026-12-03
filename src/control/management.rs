@@ -134,7 +134,7 @@ impl GatewayRuntime {
         let captured = controls.management_read_copy();
         drop(controls);
         let controls = captured;
-        let keys = crate::routing::catalog::keys(&effective, caller);
+        let keys = crate::routing::catalog::visible_keys(&effective, caller, false);
         let options_by_provider = effective
             .providers
             .iter()

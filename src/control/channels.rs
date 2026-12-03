@@ -259,6 +259,12 @@ impl Controls {
                 .iter()
                 .find(|token| crate::routing::catalog::key_id(token) == owner)
             else {
+                // Keep managed/retired-key copies available for management
+                // and explicit groups without granting any serving rules.
+                if self.routing.knows_key(owner) {
+                    providers.push(provider.clone());
+                    by_name.insert(provider.name.to_string(), provider.clone());
+                }
                 continue;
             };
             let Some(key) = keys.get(token) else { continue };
@@ -593,26 +599,15 @@ impl GatewayRuntime {
         {
             return Err(bad("Invalid Responses address"));
         }
-        let selected = snapshot
-            .api_keys
-            .values()
-            .find(|k| crate::routing::catalog::key_id(&k.token) == input.api_key_id)
-            .ok_or(bad("Selected API key does not exist"))?;
-        if snapshot.routing.is_managed_key(&selected.token)
-            || input
-                .models
+        if snapshot.routing.deleted(&input.api_key_id)
+            || !snapshot
+                .api_key_order
                 .iter()
-                .any(|model| snapshot.routing.explicit(&input.api_key_id, model))
+                .any(|token| crate::routing::catalog::key_id(token) == input.api_key_id)
         {
-            return Err(bad("Add channels directly to the model's routing group"));
+            return Err(bad("Selected API key does not exist"));
         }
-        let caller = snapshot
-            .api_keys
-            .values()
-            .find(|k| crate::routing::catalog::can_inspect_all(&snapshot, k))
-            .ok_or(bad("Administrator unavailable"))?;
-        let entries = entries(&snapshot, caller, Some(&input.api_key_id))
-            .map_err(|_| bad("Selected key unavailable"))?;
+        let entries = crate::routing::catalog::internal_entries(&snapshot, &input.api_key_id);
         let mut state = self.channel_controls.write().await;
         if input.revision != state.revision(&snapshot) {
             return Err((
@@ -682,7 +677,6 @@ impl GatewayRuntime {
             names.insert(input.position - 1, input.provider.clone());
             orders.push((model.clone(), names));
         }
-        let _ = selected;
         state.temporary.insert(input.provider.clone(), provider);
         for (model, order) in orders {
             let rule = state
@@ -723,12 +717,7 @@ impl GatewayRuntime {
             StatusCode::NOT_FOUND,
             "Temporary channel no longer exists".into(),
         ))?;
-        if state.routing.needs_provider(&input.provider)
-            || input
-                .models
-                .iter()
-                .any(|model| state.routing.explicit(&input.api_key_id, model))
-        {
+        if state.routing.needs_provider(&input.provider) {
             return Err(bad(
                 "Edit the routing group before editing its channels here",
             ));
@@ -752,13 +741,7 @@ impl GatewayRuntime {
             {
                 return Err(bad("Invalid models or position"));
             }
-            let caller = snapshot
-                .api_keys
-                .values()
-                .find(|k| crate::routing::catalog::can_inspect_all(&snapshot, k))
-                .ok_or(bad("Administrator unavailable"))?;
-            let available = entries(&snapshot, caller, Some(&input.api_key_id))
-                .map_err(|_| bad("Selected key unavailable"))?;
+            let available = crate::routing::catalog::internal_entries(&snapshot, &input.api_key_id);
             for model in &input.models {
                 let mut names = available
                     .iter()
@@ -955,6 +938,7 @@ impl GatewayRuntime {
                 .api_keys
                 .values()
                 .any(|k| crate::routing::catalog::key_id(&k.token) == p.api_key_id)
+                || candidate.routing.knows_key(&p.api_key_id)
                 || p.api_key_id.is_empty() && p.definition.is_some())
             {
                 return Err(bad("Retained API key no longer exists"));
@@ -1053,10 +1037,19 @@ impl GatewayRuntime {
                 return Err(bad("Retained rule too large"));
             }
             if !catalogs.contains_key(&rule.api_key_id) {
-                let mut legacy = (*overlay).clone();
-                legacy.routing = Arc::default();
-                let allowed = entries(&legacy, caller, Some(&rule.api_key_id))
-                    .map_err(|_| bad("Retained key unavailable"))?;
+                let allowed = if rule.api_key_id.is_empty() {
+                    entries(&overlay, caller, None).map_err(|_| bad("Retained key unavailable"))?
+                } else {
+                    if !candidate.routing.knows_key(&rule.api_key_id)
+                        && !overlay
+                            .api_key_order
+                            .iter()
+                            .any(|token| crate::routing::catalog::key_id(token) == rule.api_key_id)
+                    {
+                        return Err(bad("Retained key unavailable"));
+                    }
+                    crate::routing::catalog::internal_entries(&overlay, &rule.api_key_id)
+                };
                 let mut models: HashMap<String, BTreeSet<String>> = HashMap::new();
                 for (provider, model) in allowed {
                     models

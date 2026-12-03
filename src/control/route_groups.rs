@@ -149,6 +149,16 @@ impl Routing {
             .is_some_and(|key| !key.token.is_empty())
     }
 
+    pub(crate) fn deleted(&self, id: &str) -> bool {
+        self.keys.get(id).is_some_and(|key| key.deleted)
+    }
+
+    pub(crate) fn knows_key(&self, id: &str) -> bool {
+        self.keys
+            .get(id)
+            .is_some_and(|key| !key.token.is_empty() || key.deleted)
+    }
+
     pub(crate) fn enabled(&self, token: &str) -> bool {
         self.keys.is_empty()
             || self

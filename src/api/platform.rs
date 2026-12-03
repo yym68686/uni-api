@@ -211,7 +211,7 @@ pub async fn handle(
         (&Method::GET, "/v1/model-channels") => {
             Some(model_channels_response(state, uri, headers).await)
         }
-        (&Method::GET, "/v1/api-keys") => Some(api_keys_response(state, headers).await),
+        (&Method::GET, "/v1/api-keys") => Some(api_keys_response(state, uri, headers).await),
         (&Method::GET, "/v1/channel-balances") => {
             Some(channel_balances_response(state, uri, headers).await)
         }
@@ -300,9 +300,16 @@ async fn model_channels_response(
         .map(|v| v != "false" && v != "all")
         .unwrap_or(true);
     let selected_key = query_value(uri, "api_key_id");
+    let internal = query_value(uri, "scope").as_deref() == Some("internal");
     let (rows, revision, selected_key_id) = match state
         .runtime
-        .channel_catalog(headers, &endpoint, stream, selected_key.as_deref())
+        .channel_catalog_scoped(
+            headers,
+            &endpoint,
+            stream,
+            selected_key.as_deref(),
+            internal,
+        )
         .await
     {
         Ok(v) => v,
@@ -471,8 +478,13 @@ async fn channel_metrics_response_inner(
     json_response(StatusCode::OK, response)
 }
 
-async fn api_keys_response(state: &AppState, headers: &HeaderMap) -> Response<Body> {
-    match state.runtime.api_key_catalog(headers).await {
+async fn api_keys_response(state: &AppState, uri: &Uri, headers: &HeaderMap) -> Response<Body> {
+    let data = if query_value(uri, "scope").as_deref() == Some("internal") {
+        state.runtime.api_key_catalog_scoped(headers, true).await
+    } else {
+        state.runtime.api_key_catalog(headers).await
+    };
+    match data {
         Ok(data) => json_response(StatusCode::OK, data),
         Err(403) => json_error(StatusCode::FORBIDDEN, "Invalid or missing API Key"),
         Err(_) => json_error(

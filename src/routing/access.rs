@@ -221,11 +221,38 @@ impl GatewayRuntime {
         stream: bool,
         selected_key_id: Option<&str>,
     ) -> Result<(Vec<Value>, String, String), u16> {
+        self.channel_catalog_scoped(headers, endpoint, stream, selected_key_id, false)
+            .await
+    }
+
+    pub(crate) async fn channel_catalog_scoped(
+        &self,
+        headers: &HeaderMap,
+        endpoint: &str,
+        stream: bool,
+        selected_key_id: Option<&str>,
+        internal: bool,
+    ) -> Result<(Vec<Value>, String, String), u16> {
         let token = extract_api_key(headers).ok_or(403u16)?;
         let snapshot = self.snapshot().await.ok_or(503u16)?;
         let caller = snapshot.caller(&token).ok_or(403u16)?;
         let selected_id = selected_key_id.unwrap_or_default();
-        let entries = crate::routing::catalog::entries(&snapshot, caller, Some(selected_id))?;
+        let entries = if internal && !selected_id.is_empty() {
+            if !crate::routing::catalog::can_inspect_all(&snapshot, caller) {
+                return Err(403);
+            }
+            if !snapshot.routing.knows_key(selected_id)
+                && !snapshot
+                    .api_key_order
+                    .iter()
+                    .any(|token| crate::routing::catalog::key_id(token) == selected_id)
+            {
+                return Err(404);
+            }
+            crate::routing::catalog::internal_entries(&snapshot, selected_id)
+        } else {
+            crate::routing::catalog::entries(&snapshot, caller, Some(selected_id))?
+        };
         let cooldowns = self.scheduling.channel_cooldowns.lock().await.clone();
         let now = tokio::time::Instant::now();
         let controls = self.channel_controls.read().await.routing_rules();
@@ -239,8 +266,8 @@ impl GatewayRuntime {
             }
             let upstream = provider.models.get(&model)?;
             let route_cooling = cooldowns.get(&(provider.name.to_string(), upstream.clone())).is_some_and(|until| *until > now);
-            let scope = if snapshot.routing.explicit(selected_id, &model) { "" } else { selected_id };
-            let (eligible, reason) = if snapshot.routing.disabled(selected_id, &model, &provider.name) || controls.disabled(scope,&model,&provider.name) {
+            let scope = if !internal && snapshot.routing.explicit(selected_id, &model) { "" } else { selected_id };
+            let (eligible, reason) = if (!internal && snapshot.routing.disabled(selected_id, &model, &provider.name)) || controls.disabled(scope,&model,&provider.name) {
                 (false,"temporarily_disabled")
             } else if provider.api_keys.is_empty() && provider.client_email.is_none() {
                 (false, "no_provider_key")
@@ -258,9 +285,10 @@ impl GatewayRuntime {
             Some(row)
         }).collect();
         rows.sort_by_key(|row| {
-            if snapshot
-                .routing
-                .explicit(selected_id, row["model"].as_str().unwrap_or_default())
+            if !internal
+                && snapshot
+                    .routing
+                    .explicit(selected_id, row["model"].as_str().unwrap_or_default())
             {
                 return usize::MAX;
             }
@@ -308,6 +336,14 @@ impl GatewayRuntime {
     }
 
     pub(crate) async fn api_key_catalog(&self, headers: &HeaderMap) -> Result<Value, u16> {
+        self.api_key_catalog_scoped(headers, false).await
+    }
+
+    pub(crate) async fn api_key_catalog_scoped(
+        &self,
+        headers: &HeaderMap,
+        internal: bool,
+    ) -> Result<Value, u16> {
         let token = extract_api_key(headers).ok_or(403u16)?;
         let snapshot = self.snapshot().await.ok_or(503u16)?;
         let caller = snapshot.caller(&token).ok_or(403u16)?;
@@ -315,7 +351,7 @@ impl GatewayRuntime {
             return Err(403);
         }
         Ok(
-            json!({"data":crate::routing::catalog::keys(&snapshot, caller),"snapshot_revision":snapshot.revision.as_ref(),"can_inspect_all":true}),
+            json!({"data":crate::routing::catalog::visible_keys(&snapshot, caller, internal),"snapshot_revision":snapshot.revision.as_ref(),"can_inspect_all":true}),
         )
     }
 
