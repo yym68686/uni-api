@@ -48,6 +48,9 @@ struct Key {
     // An explicit null removes authorization even for a legacy wildcard rule.
     #[serde(default)]
     models: BTreeMap<String, Option<String>>,
+    // Pausing a model must not remove its binding or materialize a legacy route.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    disabled_models: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -81,6 +84,10 @@ enum Action {
     CreateKey {
         name: String,
     },
+    RenameKey {
+        id: String,
+        name: String,
+    },
     CreateChannel {
         id: String,
         model: String,
@@ -88,6 +95,11 @@ enum Action {
     },
     KeyStatus {
         id: String,
+        enabled: bool,
+    },
+    ModelStatus {
+        id: String,
+        model: String,
         enabled: bool,
     },
     DeleteKey {
@@ -164,7 +176,11 @@ impl Routing {
     }
 
     fn assignment(&self, key_id: &str, model: &str) -> Option<Option<&Group>> {
-        let selected = self.keys.get(key_id)?.models.get(model)?;
+        let key = self.keys.get(key_id)?;
+        if key.disabled_models.contains(model) {
+            return Some(None);
+        }
+        let selected = key.models.get(model)?;
         Some(selected.as_ref().and_then(|id| self.groups.get(id)))
     }
 
@@ -176,7 +192,7 @@ impl Routing {
         self.keys
             .get(key_id)
             .into_iter()
-            .flat_map(|key| key.models.keys())
+            .flat_map(|key| key.models.keys().chain(&key.disabled_models))
     }
 
     pub(crate) fn providers(
@@ -210,7 +226,9 @@ impl Routing {
         let Some(key) = self.keys.get(&id) else {
             return;
         };
-        entries.retain(|(_, model)| !key.models.contains_key(model));
+        entries.retain(|(_, model)| {
+            !key.models.contains_key(model) && !key.disabled_models.contains(model)
+        });
         entries.extend(self.group_entries(snapshot, &id));
     }
 
@@ -222,6 +240,7 @@ impl Routing {
         self.keys.get(id).into_iter().flat_map(move |key| {
             key.models
                 .iter()
+                .filter(|(model, _)| !key.disabled_models.contains(*model))
                 .filter_map(|(model, id)| self.groups.get(id.as_ref()?).map(|group| (model, group)))
                 .flat_map(move |(model, group)| {
                     group.channels.iter().filter_map(move |name| {
@@ -245,11 +264,11 @@ impl Routing {
         if self.keys.is_empty() {
             return None;
         }
-        self.keys
-            .get(&crate::routing::catalog::key_id(token))?
-            .models
-            .get(model)?
-            .as_deref()
+        let key = self.keys.get(&crate::routing::catalog::key_id(token))?;
+        if key.disabled_models.contains(model) {
+            return None;
+        }
+        key.models.get(model)?.as_deref()
     }
 
     pub(crate) fn revision(&self) -> Option<&str> {
@@ -326,6 +345,13 @@ impl Routing {
                     return Err(bad("API key references an unavailable model group"));
                 }
             }
+            if key
+                .disabled_models
+                .iter()
+                .any(|model| !valid_label(model, 512))
+            {
+                return Err(bad("Invalid disabled model"));
+            }
         }
         if self
             .legacy_names
@@ -373,9 +399,10 @@ fn defaults(
     id: &str,
 ) -> BTreeMap<String, Group> {
     let mut routes = BTreeMap::<String, Group>::new();
+    let profile = snapshot.routing.keys.get(id);
     for (provider, model) in crate::routing::catalog::legacy_entries(snapshot, key) {
         if !crate::control::channels::temporary_allowed(&provider, key)
-            || snapshot.routing.explicit(id, &model)
+            || profile.is_some_and(|key| key.models.contains_key(&model))
         {
             continue;
         }
@@ -444,7 +471,8 @@ fn public(base: &Snapshot, snapshot: &Snapshot, controls: &Controls) -> Value {
             "id":id, "name":profile.map(|key| key.name.as_str()).filter(|name| !name.is_empty()).map(str::to_owned)
                 .unwrap_or_else(|| format!("Key {}", position+1)),
             "prefix":key["prefix"], "enabled":routing.enabled(token), "protected":protected(base, caller),
-            "models":models
+            "models":models, "disabled_models":profile.map(|key| &key.disabled_models)
+                .map_or_else(|| json!([]), |disabled| json!(disabled))
         }));
     }
     let providers: BTreeMap<_, _> = snapshot
@@ -687,6 +715,13 @@ impl GatewayRuntime {
                 }
                 next.keys.entry(id).or_default().disabled = !enabled;
             }
+            Action::RenameKey { id, name } => {
+                find_key(&id)?;
+                if !valid_label(&name, 100) || name.trim().is_empty() {
+                    return Err(bad("Invalid API key name"));
+                }
+                next.keys.entry(id).or_default().name = name;
+            }
             Action::DeleteKey { id } => {
                 if protected(&base, find_key(&id)?) {
                     return Err(bad("The source administrator credential is protected"));
@@ -695,6 +730,34 @@ impl GatewayRuntime {
                 record.deleted = true;
                 record.token.clear();
                 record.models.clear();
+                record.disabled_models.clear();
+            }
+            Action::ModelStatus { id, model, enabled } => {
+                let caller = find_key(&id)?;
+                if !valid_label(&model, 512) {
+                    return Err(bad("Invalid model"));
+                }
+                let assigned = match next.keys.get(&id).and_then(|key| key.models.get(&model)) {
+                    Some(group) => group.is_some(),
+                    None => defaults(&base, &snapshot, &controls, caller, &id).contains_key(&model),
+                };
+                // Allow clearing a pause after an inherited model disappeared, but
+                // never report an unassigned or missing model as newly disabled.
+                if !assigned
+                    && !(enabled
+                        && next
+                            .keys
+                            .get(&id)
+                            .is_some_and(|key| key.disabled_models.contains(&model)))
+                {
+                    return Err(bad("The API key has no route for this model"));
+                }
+                let key = next.keys.entry(id).or_default();
+                if enabled {
+                    key.disabled_models.remove(&model);
+                } else {
+                    key.disabled_models.insert(model);
+                }
             }
             Action::Assign { id, model, group } => {
                 find_key(&id)?;
@@ -726,7 +789,11 @@ impl GatewayRuntime {
                         next.groups.insert(selected.clone(), group);
                     }
                 }
-                next.keys.entry(id).or_default().models.insert(model, group);
+                let key = next.keys.entry(id).or_default();
+                if group.is_none() {
+                    key.disabled_models.remove(&model);
+                }
+                key.models.insert(model, group);
             }
         }
         next.last_operation = input.operation_id;
@@ -786,6 +853,148 @@ mod tests {
         runtime
             .change_route_groups(&headers, serde_json::from_value(change).unwrap())
             .await
+    }
+
+    #[tokio::test]
+    async fn pause_and_rename_preserve_the_binding_and_are_retained() {
+        let gateway = fixture().await;
+        let id = key_id("caller-a");
+        let admin_id = key_id("admin-fixture");
+        let old_group = legacy_group_id(&id, "m");
+        let pause =
+            |enabled| json!({"action":"model_status","id":id,"model":"m","enabled":enabled});
+        let paused = mutate(&gateway, "pause", pause(false)).await.unwrap();
+        let key = |view: &Value, id: &str| {
+            view["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|k| k["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(key(&paused, &id)["models"]["m"], old_group);
+        assert_eq!(key(&paused, &id)["disabled_models"], json!(["m"]));
+        assert_eq!(
+            gateway.models_for_headers(&auth("caller-a")).await.unwrap(),
+            ["n"]
+        );
+        assert_eq!(
+            gateway.models_for_headers(&auth("caller-b")).await.unwrap(),
+            ["m", "n"]
+        );
+        let check_routes = |snapshot: &Snapshot| {
+            crate::routing::planner::matching_providers(
+                snapshot,
+                snapshot.caller("caller-a").unwrap(),
+                "m",
+                0,
+                None,
+                None,
+                "/v1/chat/completions",
+            )
+        };
+        assert!(check_routes(&gateway.snapshot().await.unwrap())
+            .unwrap()
+            .is_empty());
+        let renamed = mutate(
+            &gateway,
+            "rename",
+            json!({"action":"rename_key","id":admin_id,"name":"管理 Key"}),
+        )
+        .await
+        .unwrap();
+        let mut expected = key(&paused, &admin_id);
+        expected["name"] = json!("管理 Key");
+        assert_eq!(key(&renamed, &admin_id), expected);
+        assert_eq!(renamed["groups"], paused["groups"]);
+        let retained = gateway.channel_controls.read().await.retained();
+        let fresh = fixture().await;
+        let base = fresh.base_snapshot().await.unwrap();
+        let revision = fresh.channel_controls.read().await.revision(&base);
+        fresh
+            .restore_controls_authorized(crate::control::channels::RestoreMutation {
+                revision,
+                snapshot: retained,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            fresh.models_for_headers(&auth("caller-a")).await.unwrap(),
+            ["n"]
+        );
+        assert_eq!(
+            key(
+                &fresh.route_groups(&auth("admin-fixture")).await.unwrap(),
+                &admin_id
+            ),
+            expected
+        );
+        let restored = mutate(&fresh, "resume", pause(true)).await.unwrap();
+        assert_eq!(key(&restored, &id)["disabled_models"], json!([]));
+        assert_eq!(key(&restored, &id)["models"]["m"], old_group);
+        let snapshot = fresh.snapshot().await.unwrap();
+        assert!(!snapshot.routing.explicit(&id, "m"));
+        assert_eq!(
+            check_routes(&snapshot)
+                .unwrap()
+                .iter()
+                .map(|p| p.name.as_ref())
+                .collect::<Vec<_>>(),
+            ["second", "first"]
+        );
+    }
+
+    #[tokio::test]
+    async fn moving_a_paused_model_does_not_enable_it() {
+        let gateway = fixture().await;
+        let id = key_id("caller-a");
+        let group = mutate(
+            &gateway,
+            "group",
+            json!({"action":"save_group","name":"备用","model":"m","channels":["first"]}),
+        )
+        .await
+        .unwrap();
+        let selected = group["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["name"] == "备用")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap();
+        mutate(
+            &gateway,
+            "off",
+            json!({"action":"model_status","id":id,"model":"m","enabled":false}),
+        )
+        .await
+        .unwrap();
+        mutate(
+            &gateway,
+            "move",
+            json!({"action":"assign","id":id,"model":"m","group":selected}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            gateway.models_for_headers(&auth("caller-a")).await.unwrap(),
+            ["n"]
+        );
+        mutate(
+            &gateway,
+            "on",
+            json!({"action":"model_status","id":id,"model":"m","enabled":true}),
+        )
+        .await
+        .unwrap();
+        let snapshot = gateway.snapshot().await.unwrap();
+        assert_eq!(snapshot.routing.group_id("caller-a", "m"), Some(selected));
+        assert_eq!(
+            gateway.models_for_headers(&auth("caller-a")).await.unwrap(),
+            ["m", "n"]
+        );
     }
 
     #[tokio::test]
