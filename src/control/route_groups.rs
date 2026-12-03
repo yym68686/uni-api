@@ -471,6 +471,7 @@ fn public(base: &Snapshot, snapshot: &Snapshot, controls: &Controls) -> Value {
             "id":id, "name":profile.map(|key| key.name.as_str()).filter(|name| !name.is_empty()).map(str::to_owned)
                 .unwrap_or_else(|| format!("Key {}", position+1)),
             "prefix":key["prefix"], "enabled":routing.enabled(token), "protected":protected(base, caller),
+            "managed":routing.is_managed_key(token),
             "models":models, "disabled_models":profile.map(|key| &key.disabled_models)
                 .map_or_else(|| json!([]), |disabled| json!(disabled))
         }));
@@ -1166,6 +1167,14 @@ mod tests {
         let token = created["created"]["secret"].as_str().unwrap();
         let id = created["created"]["id"].as_str().unwrap();
         let headers = auth(token);
+        let directory = gateway.route_groups(&admin).await.unwrap();
+        let keys = directory["keys"].as_array().unwrap();
+        assert!(keys
+            .iter()
+            .any(|key| key["id"] == id && key["managed"] == true));
+        assert!(keys
+            .iter()
+            .any(|key| key["id"] == key_id("admin-fixture") && key["managed"] == false));
         assert!(gateway
             .models_for_headers(&headers)
             .await
