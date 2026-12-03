@@ -27,6 +27,7 @@ For personal use, one/new-api is too complex with many commercial features that 
   2. All APIs support channel-level sequential load balancing, enhancing the immersive translation experience. It is not enabled by default and requires configuring `SCHEDULING_ALGORITHM` as `round_robin`.
   3. Support automatic API key-level round-robin load balancing for multiple API Keys in a single channel.
 - Support automatic retry, when an API channel response fails, automatically retry the next API channel.
+  - Before downstream output, an upstream HTTP 413 can use one remaining retry on a different, untried channel. The fallback prefers channels whose `max_request_body_bytes` fits the incoming request, then channels without a known limit. It does not cool down the rejecting channel or retry local size rejections or model context/field-length errors.
 - Support channel cooling: When an API channel response fails, the channel will automatically be excluded and cooled for a period of time, and requests to the channel will be stopped. After the cooling period ends, the model will automatically be restored until it fails again, at which point it will be cooled again.
 - Support fine-grained model timeout settings, allowing different timeout durations for each model.
 - Support fine-grained permission control. Support using wildcards to set specific models available for API key channels.

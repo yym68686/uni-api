@@ -119,6 +119,8 @@ async fn native_route_for_test(provider: Arc<Provider>, max_attempts: usize) -> 
             },
         }),
         unknown_400: Default::default(),
+        payload_413: Default::default(),
+        downstream_started: false,
         store,
         codex_oauth: CodexOAuthManager::new(),
         persistence: Persistence::initialize(true).await.unwrap(),
@@ -188,6 +190,25 @@ async fn compaction_does_not_revisit_channels_beyond_the_trace_ledger_limit() {
     assert_eq!(route.upstream_ledger.len(), 64);
     assert!(route.next_plan().await.unwrap().is_none());
     assert_eq!(route.upstream_attempts, 65);
+}
+
+#[tokio::test]
+async fn upstream_413_cannot_start_failover_after_downstream_response() {
+    let mut route = native_route_for_test(named_provider("first"), 6).await;
+    route.providers = vec![named_provider("first"), named_provider("second")];
+    let first = route.next_plan().await.unwrap().unwrap();
+    route.downstream_started = true;
+    assert!(
+        !route
+            .record_plan_failure(
+                first,
+                &json!({"kind":"http_error", "status_code":413,
+        "upstream_status_code":413, "body":"request too large", "committed":false})
+            )
+            .await
+    );
+    assert_eq!(route.last_status(), 413);
+    assert!(route.next_plan().await.unwrap().is_none());
 }
 
 #[tokio::test]

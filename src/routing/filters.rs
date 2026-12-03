@@ -55,10 +55,11 @@ pub(crate) fn provider_accepts_endpoint(provider: &Provider, endpoint: &str) -> 
 }
 
 pub(crate) fn provider_accepts_body(provider: &Provider, bytes: u64) -> bool {
-    let Some(raw) = provider.preferences.get("max_request_body_bytes") else {
-        return true;
-    };
-    parse_byte_limit(raw).is_none_or(|limit| bytes <= limit)
+    provider_body_limit(provider).is_none_or(|limit| bytes <= limit)
+}
+
+pub(crate) fn provider_body_limit(provider: &Provider) -> Option<u64> {
+    parse_byte_limit(provider.preferences.get("max_request_body_bytes")?)
 }
 
 pub(crate) fn detect_request_type(payload: &Map<String, Value>) -> Option<&'static str> {

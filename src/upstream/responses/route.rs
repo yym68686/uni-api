@@ -63,6 +63,8 @@ pub enum ResponsesPreparation {
 pub struct ResponsesRoute {
     pub(crate) context: Arc<crate::routing::context::RequestContext>,
     pub(crate) unknown_400: crate::routing::unknown_400::Budget,
+    pub(crate) payload_413: crate::routing::payload_413::Retry,
+    pub(crate) downstream_started: bool,
     pub(crate) store: GatewayRuntime,
     pub(crate) codex_oauth: CodexOAuthManager,
     pub(crate) persistence: Persistence,
@@ -168,6 +170,29 @@ impl ResponsesRoute {
         let outcome = &classified;
         self.set_current_plan(&plan);
         let retryable = self.record_failure(outcome).await;
+        if self.payload_413.finished() {
+            return false;
+        }
+        if crate::routing::payload_413::upstream_outcome(outcome) {
+            let detail = outcome["body"]
+                .as_str()
+                .or_else(|| outcome["detail"].as_str())
+                .unwrap_or_default();
+            let allowed = self.auto_retry()
+                && !self.downstream_started
+                && self.upstream_attempts < self.max_attempts
+                && self.upstream_attempts < crate::routing::unknown_400::MAX_UPSTREAM_ATTEMPTS
+                && !self.request_headers.contains_key(TARGET_PROVIDER_HEADER)
+                && !crate::routing::failure::is_model_size_rejection(detail);
+            self.unknown_400.failure(false, false);
+            return self.payload_413.begin(
+                allowed,
+                &self.providers,
+                self.request_body_bytes,
+                &self.unknown_400,
+                &plan.attempt_id,
+            );
+        }
         if crate::routing::unknown_400::upstream_outcome(outcome) {
             if self
                 .last_provider
@@ -298,6 +323,9 @@ impl ResponsesRoute {
     }
 
     pub fn has_attempts_remaining(&self) -> bool {
+        if self.payload_413.active() {
+            return self.payload_413.has_candidate();
+        }
         self.upstream_attempts < crate::routing::unknown_400::MAX_UPSTREAM_ATTEMPTS
             && self.cursor
                 < self
@@ -313,18 +341,25 @@ impl ResponsesRoute {
             crate::routing::context::AdmissionReceipt::Request
         );
         if let Some(plan) = self.pending_history_repair.take() {
-            self.set_current_plan(&plan);
-            return Ok(Some(plan));
+            if !self.payload_413.active() {
+                self.set_current_plan(&plan);
+                return Ok(Some(plan));
+            }
         }
         if !self.unknown_400.can_plan() {
             return Ok(None);
         }
         while self.has_attempts_remaining() {
             let attempt_number = self.routing_attempts;
-            let provider_index = self
-                .context
-                .route
-                .candidate_index(self.cursor, self.providers.len());
+            let provider_index = if self.payload_413.active() {
+                self.payload_413
+                    .next_candidate()
+                    .expect("nonempty candidates")
+            } else {
+                self.context
+                    .route
+                    .candidate_index(self.cursor, self.providers.len())
+            };
             let provider = self.providers[provider_index].clone();
             self.cursor += 1;
             self.routing_attempts = self.routing_attempts.saturating_add(1);
@@ -521,6 +556,8 @@ impl ResponsesRoute {
             let timeout = policy.timeouts;
             self.unknown_400
                 .dispatch(provider.name.as_ref(), &self.request_id, &attempt_id);
+            self.payload_413
+                .dispatch(&provider.name, &self.request_id, &attempt_id);
             self.upstream_attempts = self.upstream_attempts.saturating_add(1);
             let observation = NativeAttemptObservation {
                 provider_index,
@@ -623,11 +660,15 @@ impl ResponsesRoute {
     }
 
     pub async fn record_failure(&mut self, outcome: &Value) -> bool {
-        let original_status = outcome
-            .get("status_code")
-            .and_then(Value::as_u64)
-            .unwrap_or(502)
-            .min(u16::MAX as u64) as u16;
+        let original_status = if crate::routing::payload_413::upstream_outcome(outcome) {
+            413
+        } else {
+            outcome
+                .get("status_code")
+                .and_then(Value::as_u64)
+                .unwrap_or(502)
+                .min(u16::MAX as u64) as u16
+        };
         let detail = outcome
             .get("detail")
             .or_else(|| outcome.get("body"))

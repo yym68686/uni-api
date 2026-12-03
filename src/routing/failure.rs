@@ -1,23 +1,12 @@
 use crate::config::snapshot::Provider;
 use crate::routing::types::ProviderFailurePolicy;
 use serde_json::Value;
-use url::Url;
 
 pub(crate) fn remap_provider_status(status: u16, detail: &str) -> u16 {
-    if status == 400 {
-        return 400;
+    if matches!(status, 400 | 413) {
+        return status;
     }
-    if [
-        "string_above_max_length",
-        "must be less than max_seq_len",
-        "please reduce the length of the messages or completion",
-        "request contains text fields that are too large.",
-        "please reduce the length of either one, or use the",
-        "exceeds the maximum number of tokens allowed",
-    ]
-    .iter()
-    .any(|marker| detail.to_ascii_lowercase().contains(marker))
-    {
+    if model_input_too_large(detail) {
         return 413;
     }
     if detail.contains("'reason': 'API_KEY_INVALID'")
@@ -48,10 +37,35 @@ pub(crate) fn remap_provider_status(status: u16, detail: &str) -> u16 {
     status
 }
 
+fn model_input_too_large(detail: &str) -> bool {
+    let lower = detail.to_ascii_lowercase();
+    [
+        "string_above_max_length",
+        "must be less than max_seq_len",
+        "please reduce the length of the messages or completion",
+        "request contains text fields that are too large.",
+        "please reduce the length of either one, or use the",
+        "exceeds the maximum number of tokens allowed",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+pub(crate) fn is_model_size_rejection(detail: &str) -> bool {
+    model_input_too_large(detail)
+        || [
+            "context_length_exceeded",
+            "maximum context length",
+            "context window exceeded",
+        ]
+        .iter()
+        .any(|marker| detail.to_ascii_lowercase().contains(marker))
+}
+
 pub(crate) fn classify_provider_failure(
     original_status: u16,
     detail: &str,
-    provider: Option<&Provider>,
+    _provider: Option<&Provider>,
     _endpoint: &str,
     auto_retry: bool,
     _upstream_model: Option<&str>,
@@ -69,10 +83,9 @@ pub(crate) fn classify_provider_failure(
     let status = remap_provider_status(original_status, detail);
     let missing_persisted_item = status == 404 && is_missing_persisted_item_error(detail);
     let request_scoped = status == 413 || missing_persisted_item;
-    let azure_request = status == 413 && provider.is_some_and(|p| is_azure_provider(&p.base_url));
     ProviderFailurePolicy {
         status,
-        retryable: auto_retry && (!request_scoped || azure_request),
+        retryable: auto_retry && !request_scoped,
         request_scoped,
         provider_model_unavailable,
         force_quota_cooldown: false,
@@ -164,16 +177,6 @@ pub(crate) fn is_generic_upstream_error(error: &Value) -> bool {
         && (matches("message", "Upstream request failed") || matches("message", "upstream_error"))
         && (error.get("code").is_none_or(Value::is_null) || matches("code", "upstream_error"))
         && error.get("param").is_none_or(Value::is_null)
-}
-
-pub(crate) fn is_azure_provider(base_url: &str) -> bool {
-    let Ok(url) = Url::parse(base_url) else {
-        return false;
-    };
-    url.host_str() == Some("models.inference.ai.azure.com")
-        && url.port().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
 }
 
 pub(crate) fn is_missing_persisted_item_error(detail: &str) -> bool {

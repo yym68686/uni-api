@@ -326,6 +326,8 @@ pub async fn prepare_request(
             crate::routing::unknown_400::configured(&snapshot.preferences),
             !targeted,
         ),
+        payload_413: Default::default(),
+        downstream_started: false,
         store: store.clone(),
         codex_oauth,
         persistence,

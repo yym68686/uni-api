@@ -299,19 +299,26 @@ pub async fn handle(state: AppState, request: Request, resource_wait: Duration) 
         prompt_price,
         completion_price,
         keepalive_updates: None,
+        downstream_started: Default::default(),
     };
     if use_guarded_stream {
         let (tx, rx) = tokio::sync::watch::channel(None);
         execution.keepalive_updates = Some(tx);
+        let downstream_started = execution.downstream_started.clone();
         if execution.path == "/v1/responses" {
             return crate::protocols::chat::stream::with_responses_keepalive(
                 run_attempt_loop(execution),
                 rx,
+                downstream_started,
             )
             .await;
         }
-        return crate::protocols::chat::stream::with_keepalive(run_attempt_loop(execution), rx)
-            .await;
+        return crate::protocols::chat::stream::with_keepalive(
+            run_attempt_loop(execution),
+            rx,
+            downstream_started,
+        )
+        .await;
     }
     if chat_nonstream_hedging_enabled(&execution.path, execution.input.payload.as_ref(), hedging) {
         return run_hedged_attempt_loop(execution, hedging).await;

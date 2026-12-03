@@ -81,7 +81,10 @@ impl Budget {
         }
     }
     pub(crate) fn may_dispatch(&self, channel: &str) -> bool {
-        !self.restricted || (self.pending && !self.visited.contains(channel))
+        !self.restricted || (self.pending && !self.visited(channel))
+    }
+    pub(crate) fn visited(&self, channel: &str) -> bool {
+        self.visited.contains(channel)
     }
     pub(crate) fn dispatch(&mut self, channel: &str, request_id: &str, attempt_id: &str) {
         self.sent = self.sent.saturating_add(1);

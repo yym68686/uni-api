@@ -9,6 +9,10 @@ use std::{collections::HashSet, future::Future, io, time::Duration};
 use bytes::Bytes;
 use futures_util::{stream, StreamExt};
 use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tokio::{
     sync::{mpsc, watch},
     time::Instant,
@@ -43,27 +47,30 @@ fn next_tick(interval: Option<Duration>) -> Option<Instant> {
 pub async fn with_keepalive<F>(
     future: F,
     updates: watch::Receiver<Option<Duration>>,
+    downstream_started: Arc<AtomicBool>,
 ) -> Response<Body>
 where
     F: Future<Output = Response<Body>> + Send + 'static,
 {
-    with_keepalive_inner(future, updates, false).await
+    with_keepalive_inner(future, updates, false, downstream_started).await
 }
 
 pub async fn with_responses_keepalive<F>(
     future: F,
     updates: watch::Receiver<Option<Duration>>,
+    downstream_started: Arc<AtomicBool>,
 ) -> Response<Body>
 where
     F: Future<Output = Response<Body>> + Send + 'static,
 {
-    with_keepalive_inner(future, updates, true).await
+    with_keepalive_inner(future, updates, true, downstream_started).await
 }
 
 async fn with_keepalive_inner<F>(
     future: F,
     mut updates: watch::Receiver<Option<Duration>>,
     responses: bool,
+    downstream_started: Arc<AtomicBool>,
 ) -> Response<Body>
 where
     F: Future<Output = Response<Body>> + Send + 'static,
@@ -84,6 +91,7 @@ where
             () = tick(deadline) => break,
         }
     }
+    downstream_started.store(true, Ordering::Release);
     let (tx, rx) = mpsc::channel(16);
     tokio::spawn(async move {
         if tx.send(Ok(Bytes::from_static(HEARTBEAT))).await.is_err() {
@@ -496,6 +504,7 @@ mod tests {
     #[tokio::test]
     async fn fast_failure_keeps_http_status_but_heartbeat_failure_is_explicit_sse() {
         let (tx, rx) = watch::channel(Some(Duration::from_millis(15)));
+        let started = Arc::default();
         let response = with_keepalive(
             async {
                 crate::transport::http::json_error(
@@ -504,9 +513,11 @@ mod tests {
                 )
             },
             rx,
+            Arc::clone(&started),
         )
         .await;
         assert_eq!(response.status(), 504);
+        assert!(!started.load(Ordering::Acquire));
         let response = with_keepalive(
             async {
                 tokio::time::sleep(Duration::from_millis(65)).await;
@@ -516,9 +527,11 @@ mod tests {
                 )
             },
             tx.subscribe(),
+            Arc::clone(&started),
         )
         .await;
         assert_eq!(response.status(), 200);
+        assert!(started.load(Ordering::Acquire));
         let body = String::from_utf8(to_bytes(response.into_body(), 4096).await.unwrap().to_vec())
             .unwrap();
         assert!(body.matches(": keepalive").count() >= 2, "{body}");
@@ -565,6 +578,7 @@ mod tests {
                 std::future::pending::<Response<Body>>().await
             },
             rx,
+            Arc::default(),
         )
         .await;
         drop(response);
@@ -588,6 +602,7 @@ mod tests {
                 )
             },
             rx,
+            Arc::default(),
         )
         .await;
         // Retain the body without consuming it until the heartbeat queue is full.

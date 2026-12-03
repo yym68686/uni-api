@@ -29,6 +29,7 @@ pub(crate) fn record_log(log: &Value) {
             | "rust_request_spool"
             | "responses_missing_item_repair"
             | "upstream_400_retry"
+            | "upstream_413_failover"
     ) {
         return;
     }

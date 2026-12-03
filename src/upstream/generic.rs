@@ -24,6 +24,7 @@ use crate::providers::video::normalize_lingjing_video_response;
 use crate::providers::video::remember_video_task;
 use crate::providers::video::VideoTaskRoute;
 use crate::routing::failure::classify_provider_failure;
+use crate::routing::payload_413;
 use crate::routing::timeouts::{earliest_timeout, positive_duration, remaining_timeout};
 use crate::routing::types::FailedRoute;
 use crate::runtime::context::AppState;
@@ -80,6 +81,7 @@ pub(crate) struct AttemptLoop {
     pub(crate) prompt_price: f64,
     pub(crate) completion_price: f64,
     pub(crate) keepalive_updates: Option<crate::protocols::chat::stream::KeepaliveUpdates>,
+    pub(crate) downstream_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub(crate) fn chat_nonstream_hedging_enabled(
@@ -125,6 +127,7 @@ pub(crate) struct GenericHedgeFailure {
 pub(crate) async fn next_generic_hedge_plan(
     execution: &AttemptLoop,
     unknown_400: &mut crate::routing::unknown_400::Budget,
+    payload_413: &mut payload_413::Retry,
     cursor: &mut usize,
     last_status: &mut StatusCode,
     last_detail: &mut String,
@@ -133,11 +136,18 @@ pub(crate) async fn next_generic_hedge_plan(
         return None;
     }
     let route = &execution.route;
-    while *cursor < route.scan_limit(execution.max_attempts, route.providers.len()) {
+    while payload_413.has_candidate()
+        || (!payload_413.active()
+            && *cursor < route.scan_limit(execution.max_attempts, route.providers.len()))
+    {
         let attempt_index = *cursor;
         *cursor += 1;
-        let provider =
-            route.providers[route.candidate_index(attempt_index, route.providers.len())].clone();
+        let provider_index = if payload_413.active() {
+            payload_413.next_candidate().expect("nonempty candidates")
+        } else {
+            route.candidate_index(attempt_index, route.providers.len())
+        };
+        let provider = route.providers[provider_index].clone();
         if !execution
             .state
             .runtime
@@ -308,6 +318,7 @@ pub(crate) async fn next_generic_hedge_plan(
         let prepared = &mut ready.attempt;
         let attempt_started = Instant::now();
         unknown_400.dispatch(provider.name.as_ref(), &execution.request_id, &attempt_id);
+        payload_413.dispatch(&provider.name, &execution.request_id, &attempt_id);
         prepared.dispatch = execution.arrival.map(|arrival| {
             arrival.attempt(
                 crate::observability::metrics::MetricKey::new(
@@ -490,6 +501,7 @@ pub(crate) async fn run_hedged_attempt_loop(
     hedging: HedgingConfig,
 ) -> Response<Body> {
     let mut unknown_400 = std::mem::take(&mut execution.unknown_400);
+    let mut payload_413 = payload_413::Retry::default();
     let mut scheduler = HedgeScheduler::new(hedging.max_inflight_attempts);
     let mut pending = HashMap::<usize, GenericHedgeContext>::new();
     let mut cursor = 0usize;
@@ -503,6 +515,7 @@ pub(crate) async fn run_hedged_attempt_loop(
     if let Some(plan) = next_generic_hedge_plan(
         &execution,
         &mut unknown_400,
+        &mut payload_413,
         &mut cursor,
         &mut last_status,
         &mut last_detail,
@@ -522,6 +535,7 @@ pub(crate) async fn run_hedged_attempt_loop(
                     if let Some(plan) = next_generic_hedge_plan(
                         &execution,
                         &mut unknown_400,
+                        &mut payload_413,
                         &mut cursor,
                         &mut last_status,
                         &mut last_detail,
@@ -777,7 +791,26 @@ pub(crate) async fn run_hedged_attempt_loop(
                         format!("{}-r{}", execution.request_id, context.attempt_index + 1),
                     );
                 }
-                let retryable = unknown_400.failure(policy.retryable, failure.unknown_400());
+                let retryable = if payload_413.finished() {
+                    false
+                } else if failure.wire_http_413() {
+                    unknown_400.failure(false, false);
+                    payload_413.begin(
+                        scheduler.is_empty()
+                            && execution.auto_retry
+                            && unknown_400.can_attempt(execution.max_attempts)
+                            && !execution
+                                .headers
+                                .contains_key(crate::routing::planner::TARGET_PROVIDER_HEADER)
+                            && !crate::routing::failure::is_model_size_rejection(&failure.detail),
+                        &execution.route.providers,
+                        execution.context.facts.body_bytes,
+                        &unknown_400,
+                        &format!("{}-r{}", execution.request_id, context.attempt_index + 1),
+                    )
+                } else {
+                    unknown_400.failure(policy.retryable, failure.unknown_400())
+                };
                 if retryable
                     && failure.failure_reason != "stream_collection_after_output"
                     && scheduler.has_capacity()
@@ -785,6 +818,7 @@ pub(crate) async fn run_hedged_attempt_loop(
                     if let Some(plan) = next_generic_hedge_plan(
                         &execution,
                         &mut unknown_400,
+                        &mut payload_413,
                         &mut cursor,
                         &mut last_status,
                         &mut last_detail,
@@ -882,6 +916,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         prompt_price,
         completion_price,
         keepalive_updates,
+        downstream_started,
     } = execution;
     // A diagnostic sibling endpoint is not the channel's serving endpoint.
     // Keep usage/attempt facts, but do not train routing health on its result.
@@ -910,6 +945,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
     let scan_limit = route.scan_limit(max_attempts, providers.len());
     let mut cache_fallback = None;
     let mut dispatched = 0usize;
+    let mut payload_413 = payload_413::Retry::default();
     let routing_trace = RoutingTrace {
         request: &request_id,
         trace: &trace_id,
@@ -922,13 +958,17 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
             .and_then(Value::as_bool)
             .unwrap_or(false),
     };
-    while (cursor < scan_limit || cache_fallback.is_some())
+    while (payload_413.has_candidate()
+        || (!payload_413.active()
+            && (cursor < scan_limit || cache_fallback.is_some())
+            && (!compaction_request || cursor < providers.len())))
         && unknown_400.can_attempt(max_attempts)
-        && (!compaction_request || cursor < providers.len())
     {
         let attempt_index = cursor;
-        let cache_last_resort = cursor >= scan_limit;
-        let provider = if cache_last_resort {
+        let cache_last_resort = !payload_413.active() && cursor >= scan_limit;
+        let provider = if payload_413.active() {
+            providers[payload_413.next_candidate().expect("nonempty candidates")].clone()
+        } else if cache_last_resort {
             cache_fallback.take().unwrap()
         } else {
             providers[route.candidate_index(attempt_index, providers.len())].clone()
@@ -1150,16 +1190,17 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                 continue;
             }
         };
+        if payload_413.active() && downstream_started.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
         let prepared = &mut ready.attempt;
         let attempt_started = Instant::now();
         if compaction_request {
             compaction_visited.insert(provider.name.to_string());
         }
-        unknown_400.dispatch(
-            provider.name.as_ref(),
-            &request_id,
-            &format!("{request_id}-r{}", attempt_index + 1),
-        );
+        let attempt_id = format!("{request_id}-r{}", attempt_index + 1);
+        unknown_400.dispatch(provider.name.as_ref(), &request_id, &attempt_id);
+        payload_413.dispatch(&provider.name, &request_id, &attempt_id);
         dispatched += 1;
         prepared.dispatch = arrival.map(|arrival| {
             arrival.attempt(
@@ -1638,10 +1679,30 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                         format!("{request_id}-r{}", attempt_index + 1),
                     );
                 }
-                let retryable = unknown_400.failure(
-                    policy.retryable || (tier_rejected && auto_retry),
-                    upstream_400 && !tier_rejected,
-                );
+                let retryable = if payload_413.finished() {
+                    false
+                } else if failure.wire_http_413() {
+                    unknown_400.failure(false, false);
+                    payload_413.begin(
+                        auto_retry
+                            && !interactions
+                            && video_task_route.is_none()
+                            && unknown_400.can_attempt(max_attempts)
+                            && !downstream_started.load(std::sync::atomic::Ordering::Acquire)
+                            && !headers
+                                .contains_key(crate::routing::planner::TARGET_PROVIDER_HEADER)
+                            && !crate::routing::failure::is_model_size_rejection(&failure.detail),
+                        providers,
+                        context.facts.body_bytes,
+                        &unknown_400,
+                        &format!("{request_id}-r{}", attempt_index + 1),
+                    )
+                } else {
+                    unknown_400.failure(
+                        policy.retryable || (tier_rejected && auto_retry),
+                        upstream_400 && !tier_rejected,
+                    )
+                };
                 if interactions
                     || !retryable
                     || failure.failure_reason == "stream_collection_after_output"
@@ -1786,6 +1847,9 @@ impl AttemptFailure {
                 self.failure_reason.as_str(),
                 "upstream_http_400" | "upstream_400_sse"
             )
+    }
+    fn wire_http_413(&self) -> bool {
+        self.failure_reason == "upstream_http_413"
     }
     fn observed_status(&self) -> u16 {
         if self.failure_reason == "upstream_400_sse" {

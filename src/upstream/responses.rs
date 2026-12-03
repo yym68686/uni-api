@@ -222,6 +222,7 @@ impl Coordinator {
                 retry_after_public_start_python(state, session_id, outcome).await
             }
             Self::Native { route } => {
+                route.downstream_started = true;
                 let mut retryable = route.record_plan_failure(plan.clone(), &outcome).await;
                 loop {
                     if !retryable {
@@ -320,6 +321,11 @@ async fn preflight_native_hedged(
                 failure: (plan, outcome),
             } => {
                 let retryable = route.record_plan_failure(plan, &outcome).await;
+                // An existing hedge already serves as the alternative. Don't
+                // upload another body just because one hedge rejected the size.
+                if !scheduler.is_empty() {
+                    route.payload_413.preserve_inflight();
+                }
                 if retryable && scheduler.has_capacity() {
                     if let Some(next) = route.next_plan().await? {
                         spawn_hedge_attempt(&mut scheduler, state.clone(), next);
