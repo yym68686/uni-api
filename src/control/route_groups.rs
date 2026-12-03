@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub(crate) const PATH: &str = "/v1/route-groups";
+pub(crate) const KEY_SECRET_PATH: &str = "/v1/route-groups/key-secret";
 type Failure = (StatusCode, String);
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -584,12 +585,35 @@ impl Routing {
 
 fn public(base: &Snapshot, snapshot: &Snapshot, controls: &Controls) -> Value {
     let routing = &snapshot.routing;
-    let mut groups: Vec<_> = routing.groups.iter().map(|(id, group)| json!({
-        "id":id, "name":group.name, "model":group.model, "channels":group.channels, "disabled":group.disabled
-    })).collect();
+    let directory = crate::routing::catalog::key_directory(snapshot);
+    let key_ids: BTreeSet<_> = directory
+        .iter()
+        .filter_map(|key| key["key_id"].as_str())
+        .chain(routing.keys.keys().map(String::as_str))
+        .collect();
+    let mut groups: Vec<_> = routing.groups.iter().map(|(id, group)| {
+        let mut value = json!({
+            "id":id, "name":group.name, "model":group.model, "channels":group.channels, "disabled":group.disabled
+        });
+        // Freezing a group stops it following a Key's live routes. Its ID still
+        // records its origin, which need not be the Key currently using it.
+        let source = if !group.imported_owner.is_empty() {
+            Some(group.imported_owner.as_str())
+        } else if id.starts_with("default-") {
+            key_ids.iter().copied().find(|key| legacy_group_id(key, &group.model) == *id)
+        } else if id.starts_with("imported-") {
+            key_ids.iter().copied().find(|key| imported_group_id(key, &group.model) == *id)
+        } else {
+            None
+        };
+        if let Some(source) = source {
+            value["source_key_id"] = json!(source);
+        }
+        value
+    }).collect();
     let mut keys = Vec::new();
     let mut owned = owned_imports(snapshot, controls);
-    for key in crate::routing::catalog::key_directory(snapshot) {
+    for key in directory {
         let position = key["position"].as_u64().expect("key position") as usize - 1;
         let token = snapshot.api_key_order[position].as_str();
         let Some(caller) = snapshot.api_keys.get(token) else {
@@ -606,7 +630,7 @@ fn public(base: &Snapshot, snapshot: &Snapshot, controls: &Controls) -> Value {
             models.insert(model, Some(group_id.clone()));
             groups.push(json!({
                 "id":group_id, "name":group.name, "model":group.model, "channels":group.channels,
-                "disabled":group.disabled, "legacy_key_id":id
+                "disabled":group.disabled, "legacy_key_id":id, "source_key_id":id
             }));
         }
         let imported: BTreeMap<_, _> = owned
@@ -619,7 +643,7 @@ fn public(base: &Snapshot, snapshot: &Snapshot, controls: &Controls) -> Value {
                     model.clone(),
                     json!({
                         "id": imported_group_id(id, &model), "name":group.name, "model":model,
-                        "channels":group.channels, "disabled":group.disabled,
+                        "channels":group.channels, "disabled":group.disabled, "source_key_id":id,
                     }),
                 )
             })
@@ -678,6 +702,29 @@ impl GatewayRuntime {
         let snapshot = controls.overlay(base.clone());
         authorize(&base, &snapshot, headers)?;
         Ok(public(&base, &snapshot, &controls))
+    }
+
+    pub(crate) async fn calling_key_secret(
+        &self,
+        headers: &HeaderMap,
+        key_id: &str,
+    ) -> Result<Value, Failure> {
+        let controls = self.channel_controls.read().await;
+        let base = self.base_snapshot().await.ok_or((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Configuration unavailable".into(),
+        ))?;
+        let snapshot = controls.overlay(base.clone());
+        authorize(&base, &snapshot, headers)?;
+        let secret = snapshot
+            .api_key_order
+            .iter()
+            .find(|token| crate::routing::catalog::key_id(token) == key_id)
+            .filter(|token| {
+                snapshot.api_keys.contains_key(token.as_str()) && !snapshot.routing.deleted(key_id)
+            })
+            .ok_or((StatusCode::NOT_FOUND, "API key not found".into()))?;
+        Ok(json!({"id": key_id, "secret": secret}))
     }
 
     pub(crate) async fn change_route_groups(
@@ -1093,6 +1140,7 @@ mod tests {
         let group = offered["imported_models"]["new-model"]["id"]
             .as_str()
             .unwrap();
+        assert_eq!(offered["imported_models"]["new-model"]["source_key_id"], id);
         assert!(offered["models"].as_object().unwrap().is_empty());
         assert!(read(&view, &legacy)["imported_models"]["new-model"].is_null());
         assert_eq!(
@@ -1123,6 +1171,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(read(&enabled, id)["models"]["new-model"], group);
+        assert!(enabled["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| { entry["id"] == group && entry["source_key_id"] == id }));
         assert_eq!(
             gateway.models_for_headers(&auth(secret)).await.unwrap(),
             ["new-model"]
@@ -1392,6 +1445,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_admin_can_read_one_current_calling_key_secret() {
+        let gateway = fixture().await;
+        let admin = auth("admin-fixture");
+        let caller = key_id("caller-a");
+        assert_eq!(
+            gateway.calling_key_secret(&admin, &caller).await.unwrap(),
+            json!({"id":caller,"secret":"caller-a"})
+        );
+        assert_eq!(
+            gateway
+                .calling_key_secret(&auth("caller-a"), &caller)
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            gateway
+                .calling_key_secret(&admin, "nonexistent")
+                .await
+                .unwrap_err()
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let directory = gateway.route_groups(&admin).await.unwrap();
+        assert!(!directory.to_string().contains("caller-a"));
+        assert!(!directory.to_string().contains("admin-fixture"));
+    }
+
+    #[tokio::test]
     async fn projects_exact_legacy_order_then_shares_and_restores() {
         let gateway = fixture().await;
         let admin = auth("admin-fixture");
@@ -1405,6 +1488,7 @@ mod tests {
             .find(|group| group["id"] == default)
             .unwrap();
         assert_eq!(before["name"], "mdefault");
+        assert_eq!(before["source_key_id"], id);
         assert_eq!(before["channels"], json!(["second", "first"]));
         assert!(!view.to_string().contains("upstream-two"));
         assert_eq!(
@@ -1412,13 +1496,21 @@ mod tests {
             StatusCode::FORBIDDEN
         );
         mutate(&gateway, "save", json!({"action":"save_group","id":default,"model":"m","name":"mdefault","channels":["second","first"],"disabled":["first"]})).await.unwrap();
-        mutate(
+        let shared = mutate(
             &gateway,
             "share",
             json!({"action":"assign","id":key_id("caller-b"),"model":"m","group":default}),
         )
         .await
         .unwrap();
+        let materialized = shared["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| group["id"] == default)
+            .unwrap();
+        assert_eq!(materialized["source_key_id"], id);
+        assert!(materialized["legacy_key_id"].is_null());
         let live = gateway.snapshot().await.unwrap();
         for token in ["caller-a", "caller-b"] {
             let key = live.caller(token).unwrap();

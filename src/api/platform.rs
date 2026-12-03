@@ -18,8 +18,21 @@ pub async fn handle(
 ) -> Option<Response<Body>> {
     let path = request_path.trim_end_matches('/');
     let path = if path.is_empty() { "/" } else { path };
-    if *method == Method::GET && path == crate::control::route_groups::PATH {
-        let mut response = match state.runtime.route_groups(headers).await {
+    if *method == Method::GET
+        && matches!(
+            path,
+            crate::control::route_groups::PATH | crate::control::route_groups::KEY_SECRET_PATH
+        )
+    {
+        let result = if path == crate::control::route_groups::KEY_SECRET_PATH {
+            state
+                .runtime
+                .calling_key_secret(headers, &query_value(uri, "key_id").unwrap_or_default())
+                .await
+        } else {
+            state.runtime.route_groups(headers).await
+        };
+        let mut response = match result {
             Ok(value) => json_response(StatusCode::OK, value),
             Err((status, message)) => json_error(status, &message),
         };
