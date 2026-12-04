@@ -510,6 +510,27 @@ async fn serve_native_nonstream(
                         body = serde_json::to_vec(payload).unwrap_or(body);
                     }
                 }
+                // SSE collection and compaction have their own validators.
+                // Native JSON must also pass a semantic output check before
+                // recording success, caching, or returning an upstream 2xx.
+                if !plan.compaction && collected.is_none() {
+                    if let Some((reason, detail)) =
+                        crate::protocols::responses::events::nonstream_output_failure(
+                            payload.as_ref(),
+                        )
+                    {
+                        let outcome = json!({"kind":"protocol_error", "status_code":502,
+                            "upstream_status_code":status.as_u16(), "detail":detail,
+                            "failure_reason":reason, "committed":false, "retry_allowed":true,
+                            "upstream_stream":false, "downstream_stream":false});
+                        if route.record_plan_failure(plan, &outcome).await {
+                            continue;
+                        }
+                        route.emit_final_response(502, "failed_before_commit");
+                        release_owner(&mut idempotency_owner).await;
+                        return upstream_error::response(StatusCode::BAD_GATEWAY);
+                    }
+                }
                 let first_output_ms = payload
                     .as_ref()
                     .filter(|p| {

@@ -37,7 +37,8 @@ class Mock(BaseHTTPRequestHandler):
                 mime = 'text/event-stream'
             else:
                 body = json.dumps({'id': 'resp_fixture', 'object': 'response', 'model': 'm',
-                                   'status': 'completed', 'output': []})
+                                   'status': 'completed', 'output': [{'type': 'message', 'role': 'assistant',
+                                       'content': [{'type': 'output_text', 'text': 'healthy'}]}]})
                 mime = 'application/json'
             self.send_response(200)
             self.send_header('Content-Type', mime)

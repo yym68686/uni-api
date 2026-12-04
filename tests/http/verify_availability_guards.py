@@ -29,7 +29,8 @@ class Upstream(BaseHTTPRequestHandler):
         elif self.path.startswith("/native/"):
             status, content_type = 200, "application/json"
             raw = json.dumps({"id": "resp_fixture", "object": "response", "status": "completed",
-                              "model": "fixture", "output": [], "usage": {"input_tokens": 1, "output_tokens": 1}}).encode()
+                              "model": "fixture", "output": [{"type": "message", "content": [{"type": "output_text", "text": "OK"}]}],
+                              "usage": {"input_tokens": 1, "output_tokens": 1}}).encode()
         else:
             status, content_type = 200, "application/json"
             raw = json.dumps({"id": "chat_fixture", "object": "chat.completion", "model": "fixture",

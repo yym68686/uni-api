@@ -321,6 +321,123 @@ fn output_value(value: &Value) -> bool {
     }
 }
 
+/// Validate a native JSON response before any bytes or idempotency result
+/// are committed. Unlike the SSE timing predicate, a final tool call must
+/// be usable, not merely have a name or a call ID. Usage is not evidence of
+/// output (some providers report zero even for real results).
+pub(crate) fn nonstream_output_failure(
+    payload: Option<&Value>,
+) -> Option<(&'static str, &'static str)> {
+    let Some(payload) = payload.filter(|value| value.is_object()) else {
+        return Some((
+            "invalid_responses_body",
+            "Responses upstream returned invalid JSON response object",
+        ));
+    };
+    // Preserve explicit asynchronous and non-completed results. Incomplete
+    // responses, in particular, may intentionally have no deliverable output.
+    if matches!(
+        payload["status"].as_str(),
+        Some("queued" | "in_progress" | "incomplete" | "cancelled")
+    ) {
+        return None;
+    }
+    if payload
+        .get("output")
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(final_item_has_output))
+    {
+        return None;
+    }
+    Some((
+        "empty_output",
+        "Responses upstream returned no substantive output",
+    ))
+}
+
+fn final_item_has_output(item: &Value) -> bool {
+    let kind = item["type"].as_str();
+    // Structured terminal tool errors (including moderation) are not empty.
+    if matches!(
+        kind,
+        Some("image_generation_call" | "mcp_call" | "mcp_list_tools")
+    ) && item.get("error").is_some_and(output_value)
+    {
+        return true;
+    }
+    if matches!(
+        item["status"].as_str(),
+        Some(
+            "queued"
+                | "in_progress"
+                | "incomplete"
+                | "failed"
+                | "cancelled"
+                | "searching"
+                | "generating"
+                | "interpreting"
+                | "calling"
+        )
+    ) {
+        return false;
+    }
+    let text = |field: &str| {
+        item[field]
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    match kind {
+        Some("function_call") => text("name") && text("call_id") && text("arguments"),
+        Some("custom_tool_call") => {
+            // A custom (free-form) tool can intentionally take an empty string.
+            text("name") && text("call_id") && item["input"].is_string()
+        }
+        Some("reasoning") => {
+            // Real summaries and opaque continuation state are legitimate
+            // non-text outputs; empty reasoning shells are not.
+            text("encrypted_content")
+                || item["summary"]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(part_has_text))
+        }
+        Some("message") => item_has_output(item),
+        Some("image_generation_call") => text("result"),
+        Some("mcp_list_tools") => text("server_label") && item["tools"].is_array(),
+        _ => {
+            // Keep non-text built-ins and provider extensions compatible,
+            // while excluding a bare name/call ID with no result or action.
+            let Some(object) = item.as_object() else {
+                return false;
+            };
+            object.iter().any(|(key, value)| {
+                matches!(
+                    key.as_str(),
+                    "arguments"
+                        | "input"
+                        | "output"
+                        | "result"
+                        | "results"
+                        | "action"
+                        | "operation"
+                        | "code"
+                        | "outputs"
+                        | "queries"
+                        | "query"
+                        | "audio"
+                        | "transcript"
+                        | "image_url"
+                        | "tools"
+                        | "approval_request_id"
+                        | "encrypted_content"
+                ) && output_value(value)
+            }) || item
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|parts| parts.iter().any(part_has_text))
+        }
+    }
+}
+
 pub(crate) fn extract_usage(payload: &Value) -> Option<&Value> {
     payload
         .get("response")

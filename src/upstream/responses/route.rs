@@ -1299,7 +1299,9 @@ pub(crate) fn metric_failure_reason(kind: &str, outcome: &Value) -> Option<Strin
     if let Some(
         reason @ ("compaction_invalid_output"
         | "compaction_stream_failed"
-        | "compaction_unsupported"),
+        | "compaction_unsupported"
+        | "empty_output"
+        | "invalid_responses_body"),
     ) = outcome["failure_reason"].as_str()
     {
         return Some(reason.to_owned());
