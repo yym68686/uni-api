@@ -454,6 +454,9 @@ def verify(binary):
                     'namespace': 'agent', 'output': 'companion event',
                     'internal_chat_message_metadata_passthrough': {'turn_id': 'fixture'},
                 }
+                desktop_output = dict(companion_output, id='fco_desktop_fixture',
+                                      namespace='codex_app', name='create_thread',
+                                      output='desktop thread notification')
                 paired_history = [
                     {'role': 'user', 'content': 'Look up a result'},
                     {'type': 'function_call', 'name': 'lookup', 'call_id': 'call_fixture',
@@ -467,7 +470,7 @@ def verify(binary):
                 ] + paired_history[-1:]
                 for model in ['gemini', 'openrouter', 'responses']:
                     wires = []
-                    for history in [paired_history, with_sideband]:
+                    for history in [paired_history, with_sideband, paired_history + [desktop_output]]:
                         upstream.hits.clear()
                         status, _, raw = call('/v1/responses', {
                             'model': model, 'input': history, 'stream': True,
@@ -476,14 +479,31 @@ def verify(binary):
                         assert len(upstream.hits) == 1, upstream.hits
                         wires.append(upstream.hits[0][1])
                     assert 'paired result' in json.dumps(wires[1]), (model, wires[1])
+                    assert 'paired result' in json.dumps(wires[2]), (model, wires[2])
                     if model == 'responses':
                         assert 'companion event' in json.dumps(wires[1]), wires[1]
+                        assert 'desktop thread notification' in json.dumps(wires[2]), wires[2]
                     else:
-                        assert wires[0] == wires[1], (model, wires)
+                        assert wires[0] == wires[1] == wires[2], (model, wires)
+                for streaming in [False, True]:
+                    # The desktop can append its notification before any model tool call.
+                    upstream.hits.clear()
+                    status, _, raw = call('/v1/responses', {
+                        'model': 'gemini', 'input': [paired_history[0], desktop_output], 'stream': streaming,
+                    }, 'bearer')
+                    assert status == 200, (status, raw)
+                    assert len(upstream.hits) == 1, upstream.hits
+                    assert upstream.hits[0][1]['contents'] == [
+                        {'role': 'user', 'parts': [{'text': 'Look up a result'}]},
+                    ], upstream.hits
                 for bad_result in [
                     {'type': 'function_call_output', 'output': 'ordinary malformed result'},
                     dict(companion_output, call_id='unmatched_fixture'),
                     dict(companion_output, namespace='ordinary'),
+                    dict(desktop_output, call_id='unmatched_fixture'),
+                    dict(desktop_output, call_id=None),
+                    dict(desktop_output, name='unrecognized_tool'),
+                    dict(desktop_output, internal_chat_message_metadata_passthrough=None),
                 ]:
                     upstream.hits.clear()
                     status, _, raw = call('/v1/responses', {

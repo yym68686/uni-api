@@ -248,9 +248,16 @@ pub(crate) fn responses_allow_gemini_continuation(input: &Value) -> bool {
     let Some(items) = input.get("input").and_then(Value::as_array) else {
         return false;
     };
-    if !items
+    // These notifications are deliberately omitted by Responses-to-Chat and
+    // do not change the last model turn or the validity of its tool history.
+    let mut items = items
         .iter()
-        .all(|item| match item.get("type").and_then(Value::as_str) {
+        .filter(|item| !crate::protocols::conversion::is_codex_companion_notification(item));
+    let Some(last) = items.next_back() else {
+        return false;
+    };
+    if !items.chain(std::iter::once(last)).all(|item| {
+        match item.get("type").and_then(Value::as_str) {
             Some("message") | None => item.get("role").and_then(Value::as_str).is_some(),
             Some("function_call") => {
                 ["call_id", "name"].iter().all(|key| {
@@ -270,13 +277,10 @@ pub(crate) fn responses_allow_gemini_continuation(input: &Value) -> bool {
                     && item.get("output").is_some_and(|v| !v.is_null())
             }
             _ => false,
-        })
-    {
+        }
+    }) {
         return false;
     }
-    let Some(last) = items.last() else {
-        return false;
-    };
     if last.get("role").and_then(Value::as_str) != Some("assistant")
         || !last.as_object().is_some_and(|o| {
             o.keys().all(|key| {
@@ -1444,6 +1448,31 @@ mod gemini_model_turn_tests {
             turns[4],
             json!({"role":"user","parts":[{"text":"Continue."}]})
         );
+    }
+
+    #[test]
+    fn companion_notifications_do_not_change_responses_continuation() {
+        let assistant = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"ready"}]});
+        for (namespace, name) in [
+            ("codex_app", "create_thread"),
+            ("agent", "codex_apps_open_page"),
+        ] {
+            let mut notification = json!({
+                "type":"function_call_output", "namespace":namespace, "name":name,
+                "output":"desktop notification",
+                "internal_chat_message_metadata_passthrough":{"turn_id":"fixture"}
+            });
+            assert!(responses_allow_gemini_continuation(&json!({
+                "input":[assistant.clone(), notification.clone()]
+            })));
+            assert!(!responses_allow_gemini_continuation(&json!({
+                "input":[notification.clone()]
+            })));
+            notification["call_id"] = Value::Null;
+            assert!(!responses_allow_gemini_continuation(&json!({
+                "input":[notification, assistant.clone()]
+            })));
+        }
     }
 
     #[test]
