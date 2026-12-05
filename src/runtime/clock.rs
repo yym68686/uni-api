@@ -7,6 +7,13 @@ pub(crate) fn unix_millis() -> u128 {
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) fn unix_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
 pub(crate) fn unix_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

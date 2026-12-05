@@ -1,7 +1,7 @@
 use crate::config::snapshot::Provider;
 use crate::protocols::content::content_text;
 use crate::protocols::provider_stream;
-use crate::runtime::clock::unix_seconds;
+use crate::runtime::clock::{unix_nanos, unix_seconds};
 use axum::body::Body;
 use axum::http::{HeaderValue, Response};
 use serde_json::{json, Map, Value};
@@ -57,6 +57,7 @@ fn responses_to_chat_request_inner(
         Some(Value::String(text)) => messages.push(json!({"role":"user","content":text})),
         Some(Value::Array(items)) => {
             let mut previous_call = false;
+            let mut merging_interleaved_commentary = false;
             for item in items {
                 let item_type = item.get("type").and_then(Value::as_str);
                 if is_codex_companion_notification(item) {
@@ -78,7 +79,7 @@ fn responses_to_chat_request_inner(
                                 if let Some(value) = item.get(key) { call[key] = value.clone(); }
                             }
                         }
-                        if gemini && previous_call {
+                        if previous_call && (gemini || merging_interleaved_commentary) {
                             messages.last_mut().unwrap()["tool_calls"].as_array_mut().unwrap().push(call);
                         } else {
                             messages.push(json!({"role":"assistant","content":null,"tool_calls":[call]}));
@@ -91,14 +92,29 @@ fn responses_to_chat_request_inner(
                     })),
                     Some("message") | None if item.get("role").is_some() => {
                         let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
+                        let content = responses_input_to_chat_content(item.get("content"));
+                        if previous_call && role == "assistant" {
+                            // The translated wire can have text between calls in
+                            // a parallel batch. Chat/Gemini need the call batch
+                            // adjacent to its results, so replay the text with it.
+                            // This includes whitespace-only chunks (no phase)
+                            // and a provider-supplied phase, if present.
+                            let assistant = messages.last_mut().expect("preceding tool call");
+                            append_chat_content(&mut assistant["content"], content);
+                            merging_interleaved_commentary = true;
+                            continue;
+                        }
                         messages.push(json!({
                             "role":role,
-                            "content":responses_input_to_chat_content(item.get("content")),
+                            "content":content,
                         }));
                     }
                     _ => {}
                 }
                 previous_call = item_type == Some("function_call");
+                if !previous_call {
+                    merging_interleaved_commentary = false;
+                }
             }
         }
         Some(value) if !value.is_null() => {
@@ -198,6 +214,23 @@ fn responses_to_chat_request_inner(
         output.insert("tool_choice".into(), choice);
     }
     Ok(Value::Object(output))
+}
+
+fn append_chat_content(target: &mut Value, incoming: Value) {
+    if target.is_null() {
+        *target = incoming;
+    } else if let (Some(current), Some(next)) = (target.as_str(), incoming.as_str()) {
+        *target = json!(format!("{current}{next}"));
+    } else {
+        let to_parts = |value: Value| match value {
+            Value::Array(parts) => parts,
+            Value::String(text) => vec![json!({"type":"text","text":text})],
+            _ => Vec::new(),
+        };
+        let mut parts = to_parts(target.take());
+        parts.extend(to_parts(incoming));
+        *target = Value::Array(parts);
+    }
 }
 
 pub(crate) fn responses_input_to_chat_content(content: Option<&Value>) -> Value {
@@ -764,11 +797,36 @@ pub(crate) fn cloudflare_to_chat(value: &Value, model: &str) -> Value {
     })
 }
 
-pub(crate) fn chat_to_responses_response(value: &Value, model: &str) -> Value {
-    let message = value
-        .pointer("/choices/0/message")
-        .cloned()
-        .unwrap_or_else(|| json!({"role":"assistant","content":""}));
+// Only classify text the upstream actually sent. A completed request that
+// hands off to tools is not the end of an agent turn.
+pub(crate) fn assistant_phase<'a>(
+    text: &str,
+    supplied: Option<&'a str>,
+    continues: bool,
+    clean_finish: bool,
+) -> Option<&'a str> {
+    supplied.filter(|phase| !phase.is_empty()).or_else(|| {
+        if text.trim().is_empty() {
+            None
+        } else if continues {
+            Some("commentary")
+        } else {
+            clean_finish.then_some("final_answer")
+        }
+    })
+}
+
+pub(crate) fn chat_to_responses_response(
+    value: &Value,
+    model: &str,
+    tool_text_offsets: &[usize],
+) -> Value {
+    let choice = &value["choices"][0];
+    let message = &choice["message"];
+    let finish = choice["finish_reason"].as_str();
+    let unique = unix_nanos();
+    let incomplete = matches!(finish, Some("length" | "content_filter"));
+    let handing_off = matches!(finish, Some("tool_calls" | "function_call"));
     let mut output = Vec::new();
     let text = message
         .get("content")
@@ -780,34 +838,55 @@ pub(crate) fn chat_to_responses_response(value: &Value, model: &str) -> Value {
         .filter(|value| !value.is_empty())
     {
         output.push(json!({
-            "id":format!("rs_{}", unix_seconds()),
+            "id":format!("rs_{unique:x}"),
             "type":"reasoning",
             "summary":[{"type":"summary_text","text":reasoning}],
         }));
     }
-    if !text.is_empty() || message.get("tool_calls").is_none() {
-        output.push(json!({
-            "id":format!("msg_{}", unix_seconds()),
+    let push_message = |output: &mut Vec<Value>, text: &str, continues| {
+        let mut item = json!({
+            "id":format!("msg_{unique:x}_{}", output.len()),
             "type":"message",
             "status":"completed",
             "role":"assistant",
             "content":[{"type":"output_text","text":text,"annotations":[]}],
-        }));
-    }
-    for tool in message
+        });
+        if let Some(phase) = assistant_phase(
+            text,
+            message["phase"].as_str(),
+            continues,
+            finish.is_some() && !incomplete,
+        ) {
+            item["phase"] = json!(phase);
+        }
+        output.push(item);
+    };
+    let mut text_start = 0;
+    for (index, tool) in message
         .get("tool_calls")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .enumerate()
     {
+        // Gemini returns ordered parts. A Chat response only has one content
+        // field, which conventionally precedes its tool calls.
+        let text_end = tool_text_offsets.get(index).copied().unwrap_or(text.len());
+        if text_end > text_start {
+            push_message(&mut output, &text[text_start..text_end], true);
+            text_start = text_end;
+        }
         output.push(json!({
-            "id":tool.get("id").cloned().unwrap_or_else(|| Value::String(format!("fc_{}", unix_seconds()))),
+            "id":tool.get("id").cloned().unwrap_or_else(|| Value::String(format!("fc_{unique:x}_{index}"))),
             "type":"function_call",
             "status":"completed",
-            "call_id":tool.get("id").cloned().unwrap_or_else(|| Value::String(format!("call_{}", unix_seconds()))),
+            "call_id":tool.get("id").cloned().unwrap_or_else(|| Value::String(format!("call_{unique:x}_{index}"))),
             "name":tool.pointer("/function/name").cloned().unwrap_or(Value::Null),
             "arguments":tool.pointer("/function/arguments").cloned().unwrap_or_else(|| Value::String("{}".into())),
         }));
+    }
+    if text_start < text.len() || (text.is_empty() && message.get("tool_calls").is_none()) {
+        push_message(&mut output, &text[text_start..], handing_off);
     }
     let chat_usage = value.get("usage").cloned().unwrap_or_else(|| json!({}));
     let input_tokens = chat_usage
@@ -819,7 +898,7 @@ pub(crate) fn chat_to_responses_response(value: &Value, model: &str) -> Value {
         .and_then(Value::as_i64)
         .unwrap_or(0);
     let mut response = json!({
-        "id":format!("resp_{}", unix_seconds()),
+        "id":format!("resp_{unique:x}"),
         "object":"response",
         "created_at":unix_seconds(),
         "status":"completed",
@@ -839,10 +918,7 @@ pub(crate) fn chat_to_responses_response(value: &Value, model: &str) -> Value {
     if let Some(receipt) = chat_usage.get("oaix_settlement_receipt") {
         response["usage"]["oaix_settlement_receipt"] = receipt.clone();
     }
-    if let Some(reason @ ("length" | "content_filter")) = value
-        .pointer("/choices/0/finish_reason")
-        .and_then(Value::as_str)
-    {
+    if let Some(reason @ ("length" | "content_filter")) = finish {
         response["status"] = json!("incomplete");
         response["incomplete_details"] = json!({"reason":if reason == "length" { "max_output_tokens" } else { "content_filter" }});
     }
@@ -988,11 +1064,29 @@ pub(crate) fn synthetic_responses_stream(value: Value) -> Response<Body> {
         root.insert("output".into(), Value::Array(Vec::new()));
         root.insert("output_text".into(), Value::String(String::new()));
     }
-    let created = json!({"type":"response.created","response":created_response});
-    let completed = json!({"type":"response.completed","response":value});
-    let wire = format!(
-        "event: response.created\ndata: {created}\n\nevent: response.completed\ndata: {completed}\n\n"
-    );
+    let mut wire = String::new();
+    let mut emit = |kind: &str, mut value: Value| {
+        use std::fmt::Write;
+        value["type"] = json!(kind);
+        let _ = write!(wire, "event: {kind}\ndata: {value}\n\n");
+    };
+    emit("response.created", json!({"response":created_response}));
+    if let Some(output) = value["output"].as_array() {
+        // Codex consumes individual completed items, not just the terminal
+        // array, even when the stream was synthesized from a buffered result.
+        for (index, item) in output.iter().enumerate() {
+            emit(
+                "response.output_item.done",
+                json!({"item":item,"output_index":index}),
+            );
+        }
+    }
+    let terminal = if value["status"] == "incomplete" {
+        "response.incomplete"
+    } else {
+        "response.completed"
+    };
+    emit(terminal, json!({"response":value}));
     let mut response = Response::new(Body::from(wire));
     response.headers_mut().insert(
         "content-type",

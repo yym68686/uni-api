@@ -1237,6 +1237,11 @@ async fn send_downstream(
         .map_err(|_| "downstream disconnected".to_owned())
 }
 
+enum GeminiResponseTail {
+    Delta(&'static str, String),
+    Tool(usize),
+}
+
 struct StreamState {
     source_protocol: Option<Protocol>,
     id: String,
@@ -1245,6 +1250,8 @@ struct StreamState {
     next_tool_index: usize,
     tools: HashMap<String, usize>,
     gemini_tools: crate::providers::gemini_tools::StreamTools,
+    gemini_response_tail: Vec<GeminiResponseTail>,
+    gemini_response_tail_bytes: usize,
     gemini_has_output: bool,
     response_tool_output_indexes: HashMap<u64, usize>,
     response_refusal_emitted: bool,
@@ -1287,6 +1294,8 @@ impl StreamState {
             next_tool_index: 0,
             tools: HashMap::new(),
             gemini_tools: Default::default(),
+            gemini_response_tail: Vec::new(),
+            gemini_response_tail_bytes: 0,
             gemini_has_output: false,
             response_tool_output_indexes: HashMap::new(),
             response_refusal_emitted: false,
@@ -1324,6 +1333,7 @@ impl StreamState {
 
     fn convert(&mut self, protocol: Protocol, value: &Value) -> Vec<Value> {
         self.require_terminal |= protocol == Protocol::Gemini;
+        self.responses.complete_tool_deltas = protocol == Protocol::Gemini;
         if let Some(output) = &mut self.interactions_output {
             let usage = match protocol {
                 Protocol::Responses => value.pointer("/response/usage"),
@@ -1719,11 +1729,18 @@ impl StreamState {
                 } else {
                     "content"
                 };
-                output.push(self.chunk(json!({field:text}), None, None));
+                if let Err(error) = self.gemini_delta(field, text, &mut output) {
+                    return self.gemini_failure(error);
+                }
             }
             if !native && part.get("functionCall").is_some() {
-                if let Err(detail) = self.gemini_tools.push(part) {
-                    return self.gemini_failure(ChatResponseError::invalid(detail));
+                match self.gemini_tools.push(part) {
+                    Ok(Some(index)) if self.output_protocol == OutputProtocol::Responses => {
+                        self.gemini_response_tail
+                            .push(GeminiResponseTail::Tool(index));
+                    }
+                    Ok(_) => {}
+                    Err(detail) => return self.gemini_failure(ChatResponseError::invalid(detail)),
                 }
             }
             if let Some(data) = part
@@ -1743,11 +1760,13 @@ impl StreamState {
                     .pointer("/inlineData/mimeType")
                     .and_then(Value::as_str)
                     .unwrap_or("image/png");
-                output.push(self.chunk(
-                    json!({"content":format!("\n![image](data:{mime};base64,{data})")}),
-                    None,
-                    None,
-                ));
+                if let Err(error) = self.gemini_delta(
+                    "content",
+                    &format!("\n![image](data:{mime};base64,{data})"),
+                    &mut output,
+                ) {
+                    return self.gemini_failure(error);
+                }
             }
         }
         let reason = value
@@ -1769,6 +1788,7 @@ impl StreamState {
                     Err(error) => return self.gemini_failure(error),
                 }
             };
+            let mut tools = Vec::with_capacity(parts.len());
             for part in parts {
                 let call = &part["functionCall"];
                 let Some(name) = call
@@ -1791,9 +1811,23 @@ impl StreamState {
                     Err(detail) => return self.gemini_failure(ChatResponseError::invalid(detail)),
                 };
                 let index = self.tool_index(&call_id);
-                output.push(self.chunk(json!({"tool_calls":[{"index":index,"id":call_id,"type":"function","function":{
+                tools.push(self.chunk(json!({"tool_calls":[{"index":index,"id":call_id,"type":"function","function":{
                     "name":name,
                     "arguments":serde_json::to_string(call.get("args").unwrap_or(&json!({}))).unwrap_or_else(|_| "{}".into())}}]}), None, None));
+            }
+            if self.output_protocol == OutputProtocol::Responses {
+                let mut tools: Vec<_> = tools.into_iter().map(Some).collect();
+                for part in std::mem::take(&mut self.gemini_response_tail) {
+                    output.push(match part {
+                        GeminiResponseTail::Delta(field, text) => {
+                            self.chunk(json!({field:text}), None, None)
+                        }
+                        GeminiResponseTail::Tool(index) => tools[index].take().expect("first tool"),
+                    });
+                }
+                self.gemini_response_tail_bytes = 0;
+            } else {
+                output.extend(tools);
             }
             Some(finish)
         } else {
@@ -1818,6 +1852,32 @@ impl StreamState {
             output.extend(self.finish_chunks_with_usage(finish, native));
         }
         output
+    }
+
+    fn gemini_delta(
+        &mut self,
+        field: &'static str,
+        text: &str,
+        output: &mut Vec<Value>,
+    ) -> Result<(), crate::protocols::gemini::ChatResponseError> {
+        // A native call's ID can depend on late thought-signature frames. Once
+        // one is buffered, keep later parts behind it for the Responses wire.
+        // Text before the first call continues to stream immediately.
+        if self.gemini_response_tail.is_empty() {
+            output.push(self.chunk(json!({field:text}), None, None));
+        } else if !text.is_empty() {
+            self.gemini_response_tail_bytes += text.len();
+            if self.gemini_response_tail_bytes > MAX_STREAM_FRAME_BYTES
+                || self.gemini_response_tail.len() >= 4096
+            {
+                return Err(crate::protocols::gemini::ChatResponseError::invalid(
+                    "Gemini output after a tool call exceeded its bounded buffer",
+                ));
+            }
+            self.gemini_response_tail
+                .push(GeminiResponseTail::Delta(field, text.to_owned()));
+        }
+        Ok(())
     }
 
     fn gemini_failure(&mut self, error: crate::protocols::gemini::ChatResponseError) -> Vec<Value> {
@@ -2259,7 +2319,7 @@ impl StreamState {
             return Err("upstream stream ended before real output or a terminal event".into());
         }
         if self.output_protocol == OutputProtocol::Responses {
-            for chunk in self.responses.finish() {
+            for chunk in self.responses.finish(self.terminal) {
                 send_wire(tx, &chunk, self.output_protocol).await?;
             }
             self.terminal = true;
@@ -2283,13 +2343,18 @@ struct ResponsesOutputState {
     sequence: u64,
     next_output_index: usize,
     message: Option<ResponsesTextItem>,
+    messages: Vec<ResponsesTextItem>,
+    next_message_phase: Option<String>,
     reasoning: Option<ResponsesReasoningItem>,
+    reasonings: Vec<ResponsesReasoningItem>,
+    trailing_reasoning: String,
     tools: HashMap<usize, ResponsesToolItem>,
     prompt_tokens: i64,
     completion_tokens: i64,
     reported_usage: Option<Value>,
     finish_reason: Option<String>,
     settlement_receipt: Option<Value>,
+    complete_tool_deltas: bool,
     completed: bool,
 }
 
@@ -2298,6 +2363,7 @@ struct ResponsesTextItem {
     output_index: usize,
     id: String,
     text: String,
+    phase: Option<String>,
 }
 
 #[derive(Clone)]
@@ -2314,14 +2380,12 @@ struct ResponsesToolItem {
     call_id: String,
     name: String,
     arguments: String,
+    done: bool,
 }
 
 impl ResponsesOutputState {
     fn new(model: &str, created: u64) -> Self {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let unique = crate::runtime::clock::unix_nanos();
         Self {
             id: format!("resp_{unique:x}"),
             model: model.to_owned(),
@@ -2329,13 +2393,18 @@ impl ResponsesOutputState {
             sequence: 0,
             next_output_index: 0,
             message: None,
+            messages: Vec::new(),
+            next_message_phase: None,
             reasoning: None,
+            reasonings: Vec::new(),
+            trailing_reasoning: String::new(),
             tools: HashMap::new(),
             prompt_tokens: 0,
             completion_tokens: 0,
             reported_usage: None,
             finish_reason: None,
             settlement_receipt: None,
+            complete_tool_deltas: false,
             completed: false,
         }
     }
@@ -2385,31 +2454,36 @@ impl ResponsesOutputState {
         let delta = chunk
             .pointer("/choices/0/delta")
             .filter(|value| value.is_object());
+        if let Some(phase) = delta
+            .and_then(|value| value.get("phase"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        {
+            if let Some(message) = &mut self.message {
+                message.phase = Some(phase.to_owned());
+            } else {
+                self.next_message_phase = Some(phase.to_owned());
+            }
+        }
         if let Some(reasoning) = delta
             .and_then(|value| value.get("reasoning_content"))
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
         {
-            output.extend(self.ensure_reasoning_started());
-            let item = self.reasoning.as_mut().expect("reasoning item");
-            item.text.push_str(reasoning);
-            let output_index = item.output_index;
-            let item_id = item.id.clone();
-            output.push(self.event(
-                "response.reasoning_summary_text.delta",
-                json!({
-                    "output_index":output_index,
-                    "item_id":item_id,
-                    "summary_index":0,
-                    "delta":reasoning,
-                }),
-            ));
+            if self.message.is_some() {
+                // Reasoning does not determine the phase of a preceding
+                // message. Keep it behind that message until it can close.
+                self.trailing_reasoning.push_str(reasoning);
+            } else {
+                self.reasoning_delta(reasoning, &mut output);
+            }
         }
         if let Some(text) = delta
             .and_then(|value| value.get("content"))
             .and_then(Value::as_str)
             .filter(|value| !value.is_empty())
         {
+            self.close_reasoning(&mut output);
             output.extend(self.ensure_message_started());
             let item = self.message.as_mut().expect("message item");
             item.text.push_str(text);
@@ -2439,7 +2513,11 @@ impl ResponsesOutputState {
                 .pointer("/function/arguments")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            output.extend(self.ensure_tool_started(index, call_id, name));
+            if !self.tools.contains_key(&index) {
+                self.close_message(true, false, &mut output);
+                self.flush_reasoning(&mut output);
+                output.extend(self.ensure_tool_started(index, call_id, name));
+            }
             let item = self.tools.get_mut(&index).expect("tool item");
             if let Some(call_id) = call_id.filter(|value| !value.is_empty()) {
                 item.call_id = call_id.to_owned();
@@ -2460,6 +2538,12 @@ impl ResponsesOutputState {
                     }),
                 ));
             }
+            // Native Gemini calls reach this encoder only after the terminal
+            // frame has validated the full arguments and late signatures.
+            // Close them in item order before later text is streamed.
+            if self.complete_tool_deltas {
+                self.close_tool(index, &mut output);
+            }
         }
 
         output
@@ -2471,17 +2555,22 @@ impl ResponsesOutputState {
         }
         let output_index = self.take_output_index();
         let id = format!("msg_{}_{output_index}", self.id.trim_start_matches("resp_"));
-        self.message = Some(ResponsesTextItem {
-            output_index,
-            id: id.clone(),
-            text: String::new(),
-        });
-        let item = json!({
+        let phase = self.next_message_phase.take();
+        let mut item = json!({
             "id":id,
             "type":"message",
             "status":"in_progress",
             "role":"assistant",
             "content":[],
+        });
+        if let Some(phase) = &phase {
+            item["phase"] = json!(phase);
+        }
+        self.message = Some(ResponsesTextItem {
+            output_index,
+            id: id.clone(),
+            text: String::new(),
+            phase,
         });
         vec![
             self.event(
@@ -2531,6 +2620,19 @@ impl ResponsesOutputState {
         ]
     }
 
+    fn reasoning_delta(&mut self, text: &str, output: &mut Vec<Value>) {
+        output.extend(self.ensure_reasoning_started());
+        let item = self.reasoning.as_mut().expect("reasoning item");
+        item.text.push_str(text);
+        let payload = json!({
+            "output_index":item.output_index,
+            "item_id":item.id,
+            "summary_index":0,
+            "delta":text,
+        });
+        output.push(self.event("response.reasoning_summary_text.delta", payload));
+    }
+
     fn ensure_tool_started(
         &mut self,
         index: usize,
@@ -2556,6 +2658,7 @@ impl ResponsesOutputState {
                 call_id: call_id.clone(),
                 name: name.clone(),
                 arguments: String::new(),
+                done: false,
             },
         );
         vec![self.event(
@@ -2574,13 +2677,8 @@ impl ResponsesOutputState {
         )]
     }
 
-    fn finish(&mut self) -> Vec<Value> {
-        if self.completed {
-            return Vec::new();
-        }
-        self.completed = true;
-        let mut output = Vec::new();
-        if let Some(reasoning) = self.reasoning.clone() {
+    fn close_reasoning(&mut self, output: &mut Vec<Value>) {
+        if let Some(reasoning) = self.reasoning.take() {
             let output_index = reasoning.output_index;
             let item_id = reasoning.id.clone();
             let text = reasoning.text.clone();
@@ -2601,8 +2699,40 @@ impl ResponsesOutputState {
                 "response.output_item.done",
                 json!({"output_index":output_index,"item":self.reasoning_value(&reasoning)}),
             ));
+            self.reasonings.push(reasoning);
         }
-        if let Some(message) = self.message.clone() {
+    }
+
+    fn flush_reasoning(&mut self, output: &mut Vec<Value>) {
+        let text = std::mem::take(&mut self.trailing_reasoning);
+        if !text.is_empty() {
+            // Keep emitted events under the same per-frame budget as the
+            // incoming SSE. Chunk at UTF-8 boundaries even for escaped text.
+            let mut rest = text.as_str();
+            while !rest.is_empty() {
+                let mut end = rest.len().min(MAX_STREAM_FRAME_BYTES / 8);
+                while !rest.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let (delta, tail) = rest.split_at(end);
+                self.reasoning_delta(delta, output);
+                rest = tail;
+            }
+        }
+        self.close_reasoning(output);
+    }
+
+    fn close_message(&mut self, continues: bool, clean_finish: bool, output: &mut Vec<Value>) {
+        if let Some(mut message) = self.message.take() {
+            if message.phase.is_none() {
+                message.phase = crate::protocols::conversion::assistant_phase(
+                    &message.text,
+                    None,
+                    continues,
+                    clean_finish,
+                )
+                .map(str::to_owned);
+            }
             let output_index = message.output_index;
             let item_id = message.id.clone();
             let text = message.text.clone();
@@ -2629,21 +2759,29 @@ impl ResponsesOutputState {
                 "response.output_item.done",
                 json!({"output_index":output_index,"item":self.message_value(&message)}),
             ));
+            self.messages.push(message);
         }
-        let mut tools = self.tools.values().cloned().collect::<Vec<_>>();
-        tools.sort_by_key(|item| item.output_index);
-        for tool in tools {
-            let output_index = tool.output_index;
-            let item_id = tool.id.clone();
-            let arguments = tool.arguments.clone();
-            output.push(self.event(
-                "response.function_call_arguments.done",
-                json!({"output_index":output_index,"item_id":item_id,"arguments":arguments}),
-            ));
-            output.push(self.event(
-                "response.output_item.done",
-                json!({"output_index":output_index,"item":self.tool_value(&tool)}),
-            ));
+    }
+
+    fn finish(&mut self, terminal_seen: bool) -> Vec<Value> {
+        if self.completed {
+            return Vec::new();
+        }
+        self.completed = true;
+        let mut output = Vec::new();
+        let reason = self.finish_reason.as_deref();
+        let handing_off = matches!(reason, Some("tool_calls" | "function_call"));
+        let clean_finish = terminal_seen && !matches!(reason, Some("length" | "content_filter"));
+        self.close_message(handing_off, clean_finish, &mut output);
+        self.flush_reasoning(&mut output);
+        let mut tools: Vec<_> = self
+            .tools
+            .iter()
+            .map(|(index, item)| (item.output_index, *index))
+            .collect();
+        tools.sort_unstable();
+        for (_, index) in tools {
+            self.close_tool(index, &mut output);
         }
         let response = self.response("completed", self.completed_output(), true);
         let event = if response["status"] == "incomplete" {
@@ -2653,6 +2791,20 @@ impl ResponsesOutputState {
         };
         output.push(self.event(event, json!({"response":response})));
         output
+    }
+
+    fn close_tool(&mut self, index: usize, output: &mut Vec<Value>) {
+        let tool = self.tools.get_mut(&index).expect("tool item");
+        if tool.done {
+            return;
+        }
+        tool.done = true;
+        let output_index = tool.output_index;
+        let arguments =
+            json!({"output_index":output_index,"item_id":tool.id,"arguments":tool.arguments});
+        let item = json!({"output_index":output_index,"item":Self::tool_value(tool)});
+        output.push(self.event("response.function_call_arguments.done", arguments));
+        output.push(self.event("response.output_item.done", item));
     }
 
     fn take_output_index(&mut self) -> usize {
@@ -2678,7 +2830,7 @@ impl ResponsesOutputState {
             "status":status,
             "model":self.model,
             "output":output,
-            "output_text":self.message.as_ref().map(|item| item.text.as_str()).unwrap_or_default(),
+            "output_text":self.messages.iter().chain(self.message.iter()).map(|item| item.text.as_str()).collect::<String>(),
             "usage":include_usage.then(|| json!({
                 "input_tokens":self.prompt_tokens,
                 "output_tokens":self.completion_tokens,
@@ -2716,21 +2868,21 @@ impl ResponsesOutputState {
 
     fn completed_output(&self) -> Vec<Value> {
         let mut output = Vec::new();
-        if let Some(reasoning) = &self.reasoning {
+        for reasoning in self.reasonings.iter().chain(self.reasoning.iter()) {
             output.push((reasoning.output_index, self.reasoning_value(reasoning)));
         }
-        if let Some(message) = &self.message {
+        for message in self.messages.iter().chain(self.message.iter()) {
             output.push((message.output_index, self.message_value(message)));
         }
         for tool in self.tools.values() {
-            output.push((tool.output_index, self.tool_value(tool)));
+            output.push((tool.output_index, Self::tool_value(tool)));
         }
         output.sort_by_key(|(index, _)| *index);
         output.into_iter().map(|(_, value)| value).collect()
     }
 
     fn message_value(&self, item: &ResponsesTextItem) -> Value {
-        json!({
+        let mut value = json!({
             "id":item.id,
             "type":"message",
             "status":"completed",
@@ -2741,7 +2893,11 @@ impl ResponsesOutputState {
                 "annotations":[],
                 "logprobs":[],
             }],
-        })
+        });
+        if let Some(phase) = &item.phase {
+            value["phase"] = json!(phase);
+        }
+        value
     }
 
     fn reasoning_value(&self, item: &ResponsesReasoningItem) -> Value {
@@ -2753,7 +2909,7 @@ impl ResponsesOutputState {
         })
     }
 
-    fn tool_value(&self, item: &ResponsesToolItem) -> Value {
+    fn tool_value(item: &ResponsesToolItem) -> Value {
         json!({
             "id":item.id,
             "type":"function_call",
@@ -3726,7 +3882,7 @@ mod tests {
                 "usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}
             }),
         );
-        let completed = state.responses.finish();
+        let completed = state.responses.finish(state.terminal);
 
         assert_eq!(started[0]["type"], "response.created");
         assert_eq!(first[0]["type"], "response.output_item.added");
@@ -3761,7 +3917,7 @@ mod tests {
                 "choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"x\"}"}}]},"finish_reason":"tool_calls"}]
             }),
         );
-        let completed = state.responses.finish();
+        let completed = state.responses.finish(state.terminal);
 
         assert_eq!(start[0]["type"], "response.output_item.added");
         assert_eq!(start[1]["type"], "response.function_call_arguments.delta");
@@ -3770,6 +3926,53 @@ mod tests {
         assert_eq!(response["output"][0]["call_id"], "call-a");
         assert_eq!(response["output"][0]["name"], "lookup");
         assert_eq!(response["output"][0]["arguments"], "{\"q\":\"x\"}");
+    }
+
+    #[test]
+    fn translated_responses_label_only_supported_phases() {
+        let chunk = |delta, finish| json!({"choices":[{"delta":delta,"finish_reason":finish}]});
+        for (finish, expected) in [
+            (Some("stop"), Some("final_answer")),
+            (Some("tool_calls"), Some("commentary")),
+            (Some("length"), None),
+            (Some("content_filter"), None),
+            (None, None),
+        ] {
+            let mut state = ResponsesOutputState::new("fixture", 0);
+            let live = state.encode_chat_chunk(&chunk(json!({"content":"result"}), None));
+            assert_eq!(live[2]["type"], "response.output_text.delta");
+            let reasoning = state.encode_chat_chunk(&chunk(
+                json!({"reasoning_content":"trailing summary"}),
+                finish,
+            ));
+            assert!(reasoning.is_empty());
+            let done = state.finish(finish.is_some());
+            let terminal = &done.last().unwrap()["response"];
+            assert_eq!(terminal["output"][0]["phase"].as_str(), expected);
+            assert_eq!(terminal["output"][1]["type"], "reasoning");
+            assert_eq!(
+                done.iter()
+                    .find(|e| e["type"] == "response.output_item.done")
+                    .unwrap()["item"],
+                terminal["output"][0]
+            );
+        }
+        let mut state = ResponsesOutputState::new("fixture", 0);
+        let live = state.encode_chat_chunk(&chunk(
+            json!({"content":"provider phase","phase":"commentary"}),
+            Some("stop"),
+        ));
+        assert_eq!(live[0]["item"]["phase"], "commentary");
+        assert_eq!(
+            state.finish(true).last().unwrap()["response"]["output"][0]["phase"],
+            "commentary"
+        );
+        let mut state = ResponsesOutputState::new("fixture", 0);
+        state.encode_chat_chunk(&chunk(json!({"content":"before error"}), None::<&str>));
+        let failed = state.encode_chat_chunk(&json!({"error":{"message":"fixture"}}));
+        assert_eq!(failed[0]["type"], "response.failed");
+        assert!(failed[0]["response"]["output"][0].get("phase").is_none());
+        assert!(state.finish(false).is_empty());
     }
 
     #[test]

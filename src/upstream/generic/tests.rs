@@ -848,6 +848,7 @@ fn responses_compat_compiles_to_gemini_and_restores_responses_shape() {
             "usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}
         }),
         "public-model",
+        &[],
     );
     assert_eq!(response["object"], "response");
     assert_eq!(response["model"], "public-model");

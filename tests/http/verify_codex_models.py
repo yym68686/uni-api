@@ -192,7 +192,9 @@ def verify(binary):
                         assert card["base_instructions"] == known["gpt-5.6-sol"]["base_instructions"]
                         assert card["supported_reasoning_levels"] == known["gpt-5.6-sol"]["supported_reasoning_levels"]
                     else:
-                        assert len(json.dumps(card, separators=(",", ":")).encode()) < (1250 if slug in gemini_efforts else 900)
+                        gemini_progress = slug.rsplit("/", 1)[-1].startswith("gemini-") or slug in gemini_efforts
+                        assert len(json.dumps(card, separators=(",", ":")).encode()) < ((1250 if slug in gemini_efforts else 900) + 300 * gemini_progress)
+                        assert ("user-facing progress update" in card["base_instructions"]) == gemini_progress
                         assert "AGENTS.md" in card["base_instructions"]
                         assert "GPT-5" not in card["base_instructions"]
                         if slug in gemini_efforts:

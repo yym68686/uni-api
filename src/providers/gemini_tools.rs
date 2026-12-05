@@ -259,7 +259,8 @@ pub(crate) struct StreamTools {
 }
 
 impl StreamTools {
-    pub(crate) fn push(&mut self, part: &Value) -> Result<(), String> {
+    // Return the position only for the first occurrence of a call.
+    pub(crate) fn push(&mut self, part: &Value) -> Result<Option<usize>, String> {
         let size = serde_json::to_vec(part).unwrap_or_default().len();
         self.bytes = self.bytes.saturating_add(size);
         if self.bytes > 1024 * 1024 || self.parts.len() >= 1024 {
@@ -272,12 +273,13 @@ impl StreamTools {
         {
             if let Some(index) = self.ids.get(id).copied() {
                 merge(&mut self.parts[index], part)?;
-                return Ok(());
+                return Ok(None);
             }
             self.ids.insert(id.to_owned(), self.parts.len());
         }
+        let index = self.parts.len();
         self.parts.push(part.clone());
-        Ok(())
+        Ok(Some(index))
     }
 
     pub(crate) fn take(&mut self) -> Vec<Value> {

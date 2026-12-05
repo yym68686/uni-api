@@ -28,11 +28,16 @@ class Upstream(BaseHTTPRequestHandler):
             value = {'error': {'message': 'fixture rejection', 'type': 'invalid_request_error',
                                'code': 'specific_fixture_code', 'param': 'contents[1]'}}
             status = 400
-        elif self.server.mode == 'calls':
+        elif self.server.mode in {'calls', 'progress'}:
             value = {'candidates': [{'content': {'parts': [
                 {'functionCall': {'id': f'native-{i}', 'name': 'read', 'args': {'path': f'{i}.md'}},
                  **({'thoughtSignature': SIG + str(i)} if i != 1 else {})}
                 for i in range(3)]}, 'finishReason': 'STOP'}]}
+            if self.server.mode == 'progress':
+                parts = value['candidates'][0]['content']['parts']
+                parts.insert(0, {'text': '先检查。'})
+                parts.insert(2, {'text': 'Checking the next file.'})
+                parts.append({'text': '\n\n'})
             status = 200
         else:
             value = {'candidates': [{'content': {'parts': [{'text': 'fixture complete'}]}, 'finishReason': 'STOP'}]}
@@ -45,6 +50,13 @@ class Upstream(BaseHTTPRequestHandler):
             first = copy.deepcopy(parts[0]); first.pop('thoughtSignature')
             first['functionCall']['args'] = {}
             values = [{'candidates': [{'content': {'parts': [first]}}]}, value]
+        if streaming and self.server.mode == 'progress':
+            parts = value['candidates'][0]['content']['parts']
+            first_call = copy.deepcopy(parts[1]); first_call.pop('thoughtSignature')
+            first_call['functionCall']['args'] = {}
+            values = [{'candidates': [{'content': {'parts': [parts[0], first_call]}}]},
+                      {'candidates': [{'content': {'parts': [parts[2]]}}]},
+                      {'candidates': [{'content': {'parts': [parts[1]] + parts[3:]}, 'finishReason': 'STOP'}]}]
         if streaming and self.server.mode == 'postcommit':
             values = [{'candidates': [{'content': {'parts': [{'text': 'partial text'}]}}]},
                       {'error': {'message': 'fixture rejection', 'type': 'invalid_request_error',
@@ -235,6 +247,39 @@ def verify(binary):
                         assert len(server.hits) == before + 1
                         if collection == 'input': assert b'response.failed' in raw and b'response.completed' not in raw
                         cases += 1
+                # Real text may bracket a tool batch. Emit phase on completed
+                # items, then replay the same items without breaking call/result pairing.
+                for stream in (False, True):
+                    server.mode = 'progress'
+                    endpoint = '/v1/responses'
+                    start = {'role': 'user', 'content': 'read fixtures'}
+                    status, raw = call(endpoint, {'input': [start], 'stream': stream})
+                    assert status == 200, raw
+                    if stream:
+                        events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: {')]
+                        items = events[-1]['response']['output']
+                        assert events[-1]['type'] == 'response.completed'
+                        assert items == [e['item'] for e in events if e['type'] == 'response.output_item.done']
+                        assert next(i for i, e in enumerate(events) if e['type'] == 'response.output_text.delta') < next(
+                            i for i, e in enumerate(events) if e.get('item', {}).get('type') == 'function_call')
+                    else:
+                        items = json.loads(raw)['output']
+                    assert [i['type'] for i in items] == [
+                        'message', 'function_call', 'message', 'function_call', 'function_call', 'message']
+                    assert [(i['content'][0]['text'], i.get('phase')) for i in items if i['type'] == 'message'] == [
+                        ('先检查。', 'commentary'), ('Checking the next file.', 'commentary'), ('\n\n', None)]
+                    calls = [i for i in items if i['type'] == 'function_call']
+                    results = history(endpoint, calls)['input'][-len(calls):]
+                    server.mode = 'text'
+                    status, raw = call(endpoint, {'input': [start, *items, *results]})
+                    assert status == 200 and json.loads(raw)['output'][0]['phase'] == 'final_answer', raw
+                    native = [p for c in server.hits[-1]['contents'] for p in c['parts']]
+                    assert [p['functionCall']['id'] for p in native if 'functionCall' in p] == [
+                        'native-0', 'native-1', 'native-2']
+                    assert [p.get('thoughtSignature') for p in native if 'functionCall' in p] == [
+                        SIG + '0', None, SIG + '2']
+                    assert {'text': 'Checking the next file.'} in native
+                    cases += 1
                 # Legacy IDs remain readable; unsigned IDs must not become fabricated signatures.
                 for cid in ['call_1', 'call_' + base64.urlsafe_b64encode(SIG.encode()).decode().rstrip('=') + '.1']:
                     c = {'id': cid, 'type': 'function', 'function': {'name': 'read', 'arguments': '{}'}}

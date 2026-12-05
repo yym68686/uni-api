@@ -29,12 +29,22 @@ other parallel calls. No global tool-signature cache is required. An unsigned
 history such as `call_1` remains unsigned: the gateway cannot reconstruct a real
 signature that the client never returned, and does not fabricate one.
 
-Streaming text is still forwarded incrementally. FunctionCall Parts are retained
+Streaming text before the first call is still forwarded incrementally. FunctionCall Parts are retained
 until the Gemini terminal frame, bounded to 1 MiB/1024 Parts, so a later signature
 for the same native ID cannot change an already emitted OpenAI ID. Same-ID object
 fragments merge only nonconflicting fields; ambiguous/conflicting fragments fail
 as protocol errors rather than being guessed or duplicated. Truncated upstream
 streams do not emit fabricated completed tool calls.
+
+For translated Responses output, later text stays behind the buffered calls so
+the order of messages and tools is preserved. A real text message before a
+call, or in a response that hands off to tools, is marked `phase: "commentary"`.
+A nonblank final message on successful completion is marked `"final_answer"`.
+Whitespace and reasoning are not progress messages, and failures or incomplete
+responses do not get an inferred final answer. Native Responses are not rephased.
+The Gemini model cards on the Codex catalog separately ask the model to report
+progress before the first call and at subtask boundaries; the gateway does not
+write these updates on behalf of the model.
 
 ## Parallel turns
 
@@ -44,7 +54,9 @@ is matched by call_id and emitted in original call order as one user content
 containing multiple functionResponse Parts, with matching native IDs. Names alone
 are not used for association, so same-name parallel calls and reverse result
 arrival are safe. History is never regrouped across ordinary user messages or
-across completed tool rounds.
+across completed tool rounds. Assistant text between calls or immediately
+before their results is replayed with the pending model tool batch rather than
+breaking the call/result adjacency Gemini requires.
 
 Duplicate IDs within a batch, missing results, duplicate outputs, orphan outputs,
 invalid function arguments and interruption by another message are rejected

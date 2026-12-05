@@ -291,10 +291,12 @@ pub(crate) fn responses_allow_gemini_continuation(input: &Value) -> bool {
                         | "content"
                         | "id"
                         | "status"
+                        | "phase"
                         | "internal_chat_message_metadata_passthrough"
                 )
             })
         })
+        || last["phase"] == "commentary"
     {
         return false;
     }
@@ -1168,6 +1170,14 @@ pub(crate) fn gemini_to_chat(
     value: &Value,
     model: &str,
 ) -> Result<Value, crate::protocols::gemini::ChatResponseError> {
+    gemini_to_chat_with_tool_text_offsets(value, model, &mut Vec::new())
+}
+
+pub(crate) fn gemini_to_chat_with_tool_text_offsets(
+    value: &Value,
+    model: &str,
+    tool_text_offsets: &mut Vec<usize>,
+) -> Result<Value, crate::protocols::gemini::ChatResponseError> {
     use crate::protocols::gemini::{chat_prompt_block, finish_chat_response, ChatResponseError};
 
     if let Some(error) = chat_prompt_block(value) {
@@ -1222,6 +1232,7 @@ pub(crate) fn gemini_to_chat(
             }
         }
         if let Some(call) = part.get("functionCall") {
+            tool_text_offsets.push(text.len());
             let name = call
                 .get("name")
                 .and_then(Value::as_str)

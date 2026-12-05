@@ -2922,18 +2922,25 @@ async fn dispatch_upstream_attempt(
     );
     let native_gemini = prepared.downstream_protocol == DownstreamProtocol::Gemini
         && prepared.adapter == ResponseAdapter::GeminiToChat;
+    let mut tool_text_offsets = Vec::new();
     let normalized = match prepared.adapter {
         ResponseAdapter::Search => normalize_search_response(&prepared.url, &upstream),
         ResponseAdapter::ResponsesToChat => responses_to_chat(&upstream, &prepared.original_model),
         ResponseAdapter::GeminiToChat if native_gemini => upstream,
-        ResponseAdapter::GeminiToChat => gemini_to_chat(&upstream, &prepared.original_model)
+        ResponseAdapter::GeminiToChat => {
+            crate::providers::gemini::gemini_to_chat_with_tool_text_offsets(
+                &upstream,
+                &prepared.original_model,
+                &mut tool_text_offsets,
+            )
             .map_err(|error| AttemptFailure {
                 failure_reason: error.reason.into(),
                 status: StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY),
                 detail: error.detail,
                 upstream_url: prepared.url.clone(),
                 response: None,
-            })?,
+            })?
+        }
         ResponseAdapter::ClaudeToChat => claude_to_chat(&upstream, &prepared.original_model),
         ResponseAdapter::CohereToChat => cohere_to_chat(&upstream, &prepared.original_model),
         ResponseAdapter::CloudflareToChat => {
@@ -3018,7 +3025,7 @@ async fn dispatch_upstream_attempt(
     {
         crate::protocols::gemini::response_from_chat(&normalized, &prepared.request_model)
     } else if prepared.downstream_protocol == DownstreamProtocol::ResponsesCompat {
-        chat_to_responses_response(&normalized, &prepared.request_model)
+        chat_to_responses_response(&normalized, &prepared.request_model, &tool_text_offsets)
     } else {
         normalized
     };
@@ -3049,6 +3056,8 @@ async fn dispatch_upstream_attempt(
         }
     }
     let usage = measured_usage;
+    let synthetic_completed = prepared.downstream_protocol != DownstreamProtocol::ResponsesCompat
+        || normalized["status"] == "completed";
     let mut output = if prepared.downstream_stream {
         if prepared.downstream_protocol == DownstreamProtocol::Gemini {
             let mut response = Response::new(Body::from(format!("data: {normalized}\n\n")));
@@ -3065,7 +3074,7 @@ async fn dispatch_upstream_attempt(
     } else {
         json_response(StatusCode::OK, normalized)
     };
-    if prepared.downstream_stream {
+    if prepared.downstream_stream && synthetic_completed {
         output
             .extensions_mut()
             .insert(crate::observability::outcome::CompletionReceipt::completed());

@@ -386,6 +386,24 @@ fn catalog(models: &BTreeMap<String, Capabilities>) -> Value {
     for card in &mut cards {
         let slug = card["slug"].as_str().expect("model card slug");
         let capabilities = &models[slug];
+        if !uses_codex_instructions(slug)
+            && (slug
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.to_ascii_lowercase().starts_with("gemini-"))
+                || capabilities.gemini_effort.is_some())
+        {
+            let base = card["base_instructions"]
+                .as_str()
+                .expect("Codex model instructions");
+            card["base_instructions"] = json!(format!(
+                "{base}\n\nBefore the first tool call and when starting a new subtask, \
+                 write one brief user-facing progress update as ordinary assistant text, \
+                 then make the tool call in the same response if one is needed. \
+                 Skip updates for repetitive reads. \
+                 Do not put these updates in reasoning or tool arguments."
+            ));
+        }
         // The active base and a retained overlay may have been authored against different revisions.
         if let Some(values) = capabilities
             .context_override
@@ -671,7 +689,15 @@ mod tests {
         ] {
             let value = catalog(&[name.to_owned()]);
             let card = &value["models"][0];
-            assert!(serde_json::to_vec(card).unwrap().len() < 900);
+            let gemini = name.starts_with("gemini-");
+            assert!(serde_json::to_vec(card).unwrap().len() < if gemini { 1200 } else { 900 });
+            assert_eq!(
+                card["base_instructions"]
+                    .as_str()
+                    .unwrap()
+                    .contains("user-facing progress update"),
+                gemini,
+            );
             assert!(card["base_instructions"]
                 .as_str()
                 .unwrap()
