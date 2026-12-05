@@ -858,6 +858,33 @@ fn responses_compat_compiles_to_gemini_and_restores_responses_shape() {
 }
 
 #[test]
+fn translated_responses_usage_omits_empty_details_and_keeps_reported_fields() {
+    use crate::protocols::conversion::translated_responses_usage;
+    assert_eq!(
+        translated_responses_usage(0, 0, None),
+        json!({"input_tokens":0,"output_tokens":0,"total_tokens":0})
+    );
+    assert_eq!(
+        translated_responses_usage(
+            10,
+            4,
+            Some(&json!({
+                "total_tokens":14,
+                "prompt_tokens_details":{"cache_write_tokens":3},
+                "completion_tokens_details":{"audio_tokens":2},
+                "oaix_settlement_receipt":"fixture-receipt",
+            })),
+        ),
+        json!({
+            "input_tokens":10,"output_tokens":4,"total_tokens":14,
+            "input_tokens_details":{"cached_tokens":0,"cache_write_tokens":3},
+            "output_tokens_details":{"reasoning_tokens":0,"audio_tokens":2},
+            "oaix_settlement_receipt":"fixture-receipt",
+        })
+    );
+}
+
+#[test]
 fn search_responses_are_normalized_without_losing_provider_fields() {
     let normalized = normalize_search_response(
         "https://api.tavily.com/search",

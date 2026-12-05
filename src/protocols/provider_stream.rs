@@ -2831,13 +2831,9 @@ impl ResponsesOutputState {
             "model":self.model,
             "output":output,
             "output_text":self.messages.iter().chain(self.message.iter()).map(|item| item.text.as_str()).collect::<String>(),
-            "usage":include_usage.then(|| json!({
-                "input_tokens":self.prompt_tokens,
-                "output_tokens":self.completion_tokens,
-                "total_tokens":self.prompt_tokens.saturating_add(self.completion_tokens),
-                "input_tokens_details":{},
-                "output_tokens_details":{},
-            })),
+            "usage":include_usage.then(|| crate::protocols::conversion::translated_responses_usage(
+                self.prompt_tokens, self.completion_tokens, self.reported_usage.as_ref(),
+            )),
             "error":Value::Null,
             "incomplete_details":Value::Null,
         });
@@ -2845,19 +2841,6 @@ impl ResponsesOutputState {
             if let Some(reason @ ("length" | "content_filter")) = self.finish_reason.as_deref() {
                 response["status"] = json!("incomplete");
                 response["incomplete_details"] = json!({"reason":if reason == "length" { "max_output_tokens" } else { "content_filter" }});
-            }
-            if let Some(usage) = &self.reported_usage {
-                if let Some(total) = usage.get("total_tokens") {
-                    response["usage"]["total_tokens"] = total.clone();
-                }
-                for (source, target) in [
-                    ("prompt_tokens_details", "input_tokens_details"),
-                    ("completion_tokens_details", "output_tokens_details"),
-                ] {
-                    if let Some(details) = usage.get(source).filter(|value| value.is_object()) {
-                        response["usage"][target] = details.clone();
-                    }
-                }
             }
             if let Some(receipt) = &self.settlement_receipt {
                 response["usage"]["oaix_settlement_receipt"] = receipt.clone();

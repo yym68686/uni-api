@@ -257,13 +257,17 @@ def verify(binary):
                     assert status == 200, raw
                     if stream:
                         events = [json.loads(line[6:]) for line in raw.splitlines() if line.startswith(b'data: {')]
-                        items = events[-1]['response']['output']
+                        response = events[-1]['response']
                         assert events[-1]['type'] == 'response.completed'
-                        assert items == [e['item'] for e in events if e['type'] == 'response.output_item.done']
+                        assert response['output'] == [e['item'] for e in events if e['type'] == 'response.output_item.done']
                         assert next(i for i, e in enumerate(events) if e['type'] == 'response.output_text.delta') < next(
                             i for i, e in enumerate(events) if e.get('item', {}).get('type') == 'function_call')
                     else:
-                        items = json.loads(raw)['output']
+                        response = json.loads(raw)
+                    # Codex accepts absent usage details, not an empty object
+                    # missing cached_tokens or reasoning_tokens.
+                    assert response['usage'] == {'input_tokens': 0, 'output_tokens': 0, 'total_tokens': 0}
+                    items = response['output']
                     assert [i['type'] for i in items] == [
                         'message', 'function_call', 'message', 'function_call', 'function_call', 'message']
                     assert [(i['content'][0]['text'], i.get('phase')) for i in items if i['type'] == 'message'] == [

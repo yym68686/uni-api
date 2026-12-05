@@ -816,6 +816,56 @@ pub(crate) fn assistant_phase<'a>(
     })
 }
 
+pub(crate) fn translated_responses_usage(
+    input_tokens: i64,
+    output_tokens: i64,
+    chat_usage: Option<&Value>,
+) -> Value {
+    let total_tokens = chat_usage
+        .and_then(|usage| usage["total_tokens"].as_i64())
+        .unwrap_or_else(|| input_tokens.saturating_add(output_tokens));
+    let mut usage = json!({
+        "input_tokens":input_tokens,
+        "output_tokens":output_tokens,
+        "total_tokens":total_tokens,
+    });
+    if let Some(chat_usage) = chat_usage {
+        for (source, target, required_count) in [
+            (
+                "prompt_tokens_details",
+                "input_tokens_details",
+                "cached_tokens",
+            ),
+            (
+                "completion_tokens_details",
+                "output_tokens_details",
+                "reasoning_tokens",
+            ),
+        ] {
+            if let Some(mut details) = chat_usage[source]
+                .as_object()
+                .filter(|d| !d.is_empty())
+                .cloned()
+            {
+                // Codex accepts absent detail objects, but requires these
+                // counters inside present objects. Keep other reported details.
+                if details
+                    .get(required_count)
+                    .and_then(Value::as_i64)
+                    .is_none()
+                {
+                    details.insert(required_count.into(), json!(0));
+                }
+                usage[target] = Value::Object(details);
+            }
+        }
+        if let Some(receipt) = chat_usage.get("oaix_settlement_receipt") {
+            usage["oaix_settlement_receipt"] = receipt.clone();
+        }
+    }
+    usage
+}
+
 pub(crate) fn chat_to_responses_response(
     value: &Value,
     model: &str,
@@ -888,13 +938,13 @@ pub(crate) fn chat_to_responses_response(
     if text_start < text.len() || (text.is_empty() && message.get("tool_calls").is_none()) {
         push_message(&mut output, &text[text_start..], handing_off);
     }
-    let chat_usage = value.get("usage").cloned().unwrap_or_else(|| json!({}));
+    let chat_usage = value.get("usage");
     let input_tokens = chat_usage
-        .get("prompt_tokens")
+        .and_then(|usage| usage.get("prompt_tokens"))
         .and_then(Value::as_i64)
         .unwrap_or(0);
     let output_tokens = chat_usage
-        .get("completion_tokens")
+        .and_then(|usage| usage.get("completion_tokens"))
         .and_then(Value::as_i64)
         .unwrap_or(0);
     let mut response = json!({
@@ -905,19 +955,10 @@ pub(crate) fn chat_to_responses_response(
         "model":model,
         "output":output,
         "output_text":text,
-        "usage":{
-            "input_tokens":input_tokens,
-            "output_tokens":output_tokens,
-            "total_tokens":chat_usage.get("total_tokens").cloned().unwrap_or(json!(input_tokens + output_tokens)),
-            "input_tokens_details":chat_usage.get("prompt_tokens_details").cloned().unwrap_or_else(|| json!({})),
-            "output_tokens_details":chat_usage.get("completion_tokens_details").cloned().unwrap_or_else(|| json!({})),
-        },
+        "usage":translated_responses_usage(input_tokens, output_tokens, chat_usage),
         "error":Value::Null,
         "incomplete_details":Value::Null,
     });
-    if let Some(receipt) = chat_usage.get("oaix_settlement_receipt") {
-        response["usage"]["oaix_settlement_receipt"] = receipt.clone();
-    }
     if let Some(reason @ ("length" | "content_filter")) = finish {
         response["status"] = json!("incomplete");
         response["incomplete_details"] = json!({"reason":if reason == "length" { "max_output_tokens" } else { "content_filter" }});
