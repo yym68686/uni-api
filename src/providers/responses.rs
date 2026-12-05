@@ -228,10 +228,15 @@ pub(crate) fn build_headers(
             "Originator".into(),
             header_or(incoming, "originator", "codex_cli_rs"),
         );
-        headers.insert(
-            "Session_id".into(),
-            header_or(incoming, "session_id", request_id),
-        );
+        if let Some(session_id) = ["session_id", "session-id"].into_iter().find_map(|name| {
+            incoming
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        }) {
+            headers.insert("Session_id".into(), session_id.to_owned());
+        }
         headers.insert("User-Agent".into(), CODEX_USER_AGENT.into());
         headers.insert(
             "Accept".into(),

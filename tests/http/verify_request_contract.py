@@ -38,6 +38,22 @@ def verify():
                     'prompt_cache_retention': '24h', 'safety_identifier': 'fixture',
                     'max_output_tokens': 10, 'top_p': .5, 'truncation': 'auto'})
                 wires[(mixed, engine)] = codex['hits'][0]
+                if engine == 'codex':
+                    assert 'session_id' not in {name.lower() for name in codex['hits'][0]['headers']}, codex
+                    for client_headers, expected_session in (
+                        ({}, None), ({'Session_id': ''}, None),
+                        ({'Session_id': 'fixture-session'}, 'fixture-session'),
+                        ({'Session-Id': 'fixture-session'}, 'fixture-session'),
+                    ):
+                        row = call('ok', extra={'prompt_cache_key': 'fixture-cache', 'service_tier': 'default'},
+                                   extra_headers=client_headers)
+                        assert row['wire_completed'] and roles(row) == ['first'], row
+                        hit = row['hits'][0]
+                        headers = {name.lower(): value for name, value in hit['headers'].items()}
+                        assert headers.get('session_id') == expected_session, headers
+                        assert headers['x-request-id'] == row['request_id'], headers
+                        assert hit['body']['prompt_cache_key'] == 'fixture-cache', hit
+                        assert hit['body']['service_tier'] == 'default', hit
             completed_facts = [row for row in peer.facts if row.get('kind') in ('request', 'attempt')
                                and row.get('request_id', '').endswith('-7')]
             assert {row['kind'] for row in completed_facts} == {'request', 'attempt'}, completed_facts
