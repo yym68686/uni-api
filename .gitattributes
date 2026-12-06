@@ -1,0 +1,2 @@
+# The vendored instruction prompt is byte-for-byte upstream, including trailing spaces.
+/assets/codex/gpt-6.2-instructions.md text eol=lf whitespace=-blank-at-eol

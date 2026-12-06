@@ -13,6 +13,10 @@ const CONTEXT_FIELDS: [&str; 2] = ["context_window", "auto_compact_token_limit"]
 const GENERIC_CONTEXT_WINDOW: u64 = 272_000;
 const GENERIC_MAX_CONTEXT_WINDOW: u64 = 872_000;
 const DEFAULT_EFFECTIVE_CONTEXT_PERCENT: u64 = 95;
+const GPT_6_2_INSTRUCTIONS: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/codex/gpt-6.2-instructions.md"
+));
 
 fn templates() -> &'static [Value] {
     static MODELS: OnceLock<Vec<Value>> = OnceLock::new();
@@ -186,9 +190,16 @@ fn compact_codex_card(mut card: Value) -> Value {
     card
 }
 
-fn uses_codex_instructions(name: &str) -> bool {
+fn uses_codex_card(name: &str) -> bool {
     let leaf = name.rsplit('/').next().unwrap_or(name).to_ascii_lowercase();
     leaf.starts_with("gpt-") || leaf.starts_with("codex-")
+}
+
+fn uses_gpt_6_2_instructions(name: &str) -> bool {
+    let leaf = name.rsplit('/').next().unwrap_or(name);
+    !uses_codex_card(name)
+        || leaf.eq_ignore_ascii_case("gpt-6.2-astra")
+        || leaf.eq_ignore_ascii_case("gpt-6.2-sol")
 }
 
 fn fallback_template() -> &'static Value {
@@ -222,7 +233,7 @@ impl ContextLimits {
         let template = templates()
             .iter()
             .find(|template| template["slug"].as_str() == Some(slug))
-            .or_else(|| uses_codex_instructions(slug).then(fallback_template));
+            .or_else(|| uses_codex_card(slug).then(fallback_template));
         match template {
             Some(template) => Self::from_card(template),
             None => Self {
@@ -328,9 +339,6 @@ fn generic_card(name: &str, priority: u64) -> Value {
         "support_verbosity": false,
         "truncation_policy": {"mode": "tokens", "limit": 10000},
         "experimental_supported_tools": [],
-        "base_instructions": include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"), "/assets/codex/generic_instructions.md"
-        )).trim_end(),
         // Retain the previous generic catalog's context/modality settings. They
         // are compatibility metadata, not inferred provider-specific limits.
         "context_window": GENERIC_CONTEXT_WINDOW,
@@ -371,7 +379,7 @@ fn catalog(models: &BTreeMap<String, Capabilities>) -> Value {
         + 1;
     for (index, name) in remaining.into_iter().enumerate() {
         let priority = first_priority + index as u64;
-        let card = if uses_codex_instructions(name) {
+        let card = if uses_codex_card(name) {
             let mut card = fallback.clone();
             card["slug"] = json!(name);
             card["display_name"] = json!(name);
@@ -386,23 +394,9 @@ fn catalog(models: &BTreeMap<String, Capabilities>) -> Value {
     for card in &mut cards {
         let slug = card["slug"].as_str().expect("model card slug");
         let capabilities = &models[slug];
-        if !uses_codex_instructions(slug)
-            && (slug
-                .rsplit('/')
-                .next()
-                .is_some_and(|name| name.to_ascii_lowercase().starts_with("gemini-"))
-                || capabilities.gemini_effort.is_some())
-        {
-            let base = card["base_instructions"]
-                .as_str()
-                .expect("Codex model instructions");
-            card["base_instructions"] = json!(format!(
-                "{base}\n\nBefore the first tool call and when starting a new subtask, \
-                 write one brief user-facing progress update as ordinary assistant text, \
-                 then make the tool call in the same response if one is needed. \
-                 Skip updates for repetitive reads. \
-                 Do not put these updates in reasoning or tool arguments."
-            ));
+        if uses_gpt_6_2_instructions(slug) {
+            // Share instructions, not the reference model's routing or capabilities.
+            card["base_instructions"] = json!(GPT_6_2_INSTRUCTIONS);
         }
         // The active base and a retained overlay may have been authored against different revisions.
         if let Some(values) = capabilities
@@ -595,7 +589,7 @@ mod tests {
     }
 
     #[test]
-    fn synthesized_catalog_stays_under_codex_size_limit_and_preserves_astra_context() {
+    fn synthesized_catalog_keeps_astra_context_and_full_instructions() {
         let mut models = templates()
             .iter()
             .filter_map(|model| model["slug"].as_str().map(str::to_owned))
@@ -603,7 +597,6 @@ mod tests {
         models.extend((0..26).map(|index| format!("custom-model-{index}")));
         let value = catalog(&models);
         let body = serde_json::to_vec(&value).unwrap();
-        assert!(body.len() < 1024 * 1024, "catalog is {} bytes", body.len());
         assert!(!String::from_utf8_lossy(&body)
             .to_ascii_lowercase()
             .contains("uni-api"));
@@ -624,7 +617,7 @@ mod tests {
             .find(|model| model["slug"] == "custom-model-0")
             .unwrap();
         assert!(custom.get("model_messages").is_none());
-        assert!(custom["base_instructions"].as_str().is_some());
+        assert_eq!(custom["base_instructions"], GPT_6_2_INSTRUCTIONS);
     }
 
     #[test]
@@ -669,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_models_use_small_cards_but_gpt_names_keep_full_instructions() {
+    fn other_gpt_and_internal_codex_aliases_keep_the_legacy_fallback() {
         for name in ["gpt-6-sol", "vendor/gpt-6.1-sol", "codex-future"] {
             let value = catalog(&[name.to_owned()]);
             let card = &value["models"][0];
@@ -681,31 +674,38 @@ mod tests {
                     .unwrap()["base_instructions"]
             );
         }
+    }
+
+    #[test]
+    fn gpt_6_2_and_other_conversational_models_share_the_full_published_prompt() {
+        assert_eq!(
+            format!("{:x}", Sha256::digest(GPT_6_2_INSTRUCTIONS)),
+            "aa47d2dee261594c4944241b646088730d74d87afa4da8d2da0554540a5e7623"
+        );
+        for name in ["gpt-6.2-astra", "gpt-6.2-sol", "vendor/GPT-6.2-sol"] {
+            let value = catalog(&[name.to_owned()]);
+            let card = &value["models"][0];
+            assert_eq!(card["base_instructions"], GPT_6_2_INSTRUCTIONS);
+            assert_eq!(
+                card["context_window"],
+                fallback_template()["context_window"]
+            );
+            assert_eq!(
+                card["supported_reasoning_levels"],
+                fallback_template()["supported_reasoning_levels"]
+            );
+        }
         for name in [
             "claude-opus-5",
             "gemini-3.8-flash",
+            "grok-4.6",
+            "deepseek-v4-pro",
             "vendor/claude-sonnet",
             "custom-chat",
         ] {
             let value = catalog(&[name.to_owned()]);
             let card = &value["models"][0];
-            let gemini = name.starts_with("gemini-");
-            assert!(serde_json::to_vec(card).unwrap().len() < if gemini { 1200 } else { 900 });
-            assert_eq!(
-                card["base_instructions"]
-                    .as_str()
-                    .unwrap()
-                    .contains("user-facing progress update"),
-                gemini,
-            );
-            assert!(card["base_instructions"]
-                .as_str()
-                .unwrap()
-                .contains("AGENTS.md"));
-            assert!(!card["base_instructions"]
-                .as_str()
-                .unwrap()
-                .contains("GPT-5"));
+            assert_eq!(card["base_instructions"], GPT_6_2_INSTRUCTIONS, "{name}");
             assert_eq!(card["supported_reasoning_levels"], json!([]));
             assert_eq!(card["experimental_supported_tools"], json!([]));
             assert_eq!(card["context_window"], 272000);
@@ -719,23 +719,21 @@ mod tests {
     }
 
     #[test]
-    fn representative_catalog_stays_below_300kb_without_dropping_models() {
+    fn large_catalog_does_not_drop_cards_or_shorten_instructions() {
         let mut models = templates()
             .iter()
             .filter(|m| m["slug"] != "gpt-reserve" && m["slug"] != "gpt-5.3-codex-spark")
             .map(|m| m["slug"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>();
         models.extend(["gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol"].map(str::to_owned));
-        models.extend((0..32).map(|i| format!("third-party-model-{i}")));
+        models.extend((0..32).map(|i| format!("third-party-model-{i:03}")));
         let value = catalog(&models);
         assert_eq!(value["models"].as_array().unwrap().len(), 43);
-        let body = serde_json::to_vec(&value).unwrap();
-        assert!(body.len() < 300_000, "catalog is {} bytes", body.len());
         // More routes must not silently remove cards or alter existing ones.
-        models.extend((32..132).map(|i| format!("third-party-model-{i}")));
+        models.extend((32..132).map(|i| format!("third-party-model-{i:03}")));
         let expanded = catalog(&models);
         assert_eq!(expanded["models"].as_array().unwrap().len(), 143);
-        assert!(serde_json::to_vec(&expanded).unwrap().len() < 400_000);
+        assert!(serde_json::to_vec(&expanded).unwrap().len() > 1024 * 1024);
         for card in value["models"].as_array().unwrap() {
             assert_eq!(
                 expanded["models"]
@@ -743,9 +741,15 @@ mod tests {
                     .unwrap()
                     .iter()
                     .find(|m| m["slug"] == card["slug"])
-                    .unwrap()["base_instructions"],
-                card["base_instructions"]
+                    .unwrap(),
+                card
             );
+        }
+        for card in expanded["models"].as_array().unwrap() {
+            let name = card["slug"].as_str().unwrap();
+            if name.starts_with("third-party-model-") {
+                assert_eq!(card["base_instructions"], GPT_6_2_INSTRUCTIONS, "{name}");
+            }
         }
     }
 

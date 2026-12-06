@@ -49,9 +49,9 @@ def verify(binary):
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     upstream.hits = []
     threading.Thread(target=upstream.serve_forever, daemon=True).start()
-    templates = json.loads(
-        (Path(__file__).resolve().parents[2] / "assets/codex/codex_models_pro_0_153_2.json").read_text()
-    )["models"]
+    assets = Path(__file__).resolve().parents[2] / "assets/codex"
+    templates = json.loads((assets / "codex_models_pro_0_153_2.json").read_text())["models"]
+    gpt_6_2_prompt = (assets / "gpt-6.2-instructions.md").read_text(encoding="utf-8")
     known = {model["slug"]: model for model in templates}
     levels = ["low", "medium", "high"]
     gemini_efforts = {
@@ -62,13 +62,14 @@ def verify(binary):
         "mixed-gemini": ("medium", levels),
     }
     expected = {
-        "gpt-6-astra", "gpt-6-sol", "gpt-5.6-sol", "codex-auto-review",
+        "gpt-6-astra", "gpt-6-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-5.6-sol", "codex-auto-review",
         "claude-opus-5", "gemini-3.8-flash", "grok-4.6", "deepseek-v4-pro", "deepseek-v4-flash", "custom-chat",
     } | gemini_efforts.keys()
     excluded = {
         "gpt-image-2", "gpt-image-2.5", "gemini-embedding-001", "text-embedding-004",
         "gemini-3.1-flash-image", "gemini-2.5-flash-tts", "sora-2", "seedance-2-0",
     }
+    bulk_models = {f"bulk-chat-{i}" for i in range(44)}
     with tempfile.TemporaryDirectory(prefix="uni-codex-models-") as directory:
         root = Path(directory)
         port = free_port()
@@ -92,6 +93,7 @@ def verify(binary):
                          base_url=base + "/unavailable/v1beta", engine="gemini"),
                 provider("fallback", ["gpt-6-sol"]),
                 provider("private", ["private-model"]),
+                provider("bulk", sorted(bulk_models)),
                 provider("blocked", ["blocked-model"], exclude_endpoints=["/v1/responses"]),
                 provider("systemone", ["jev-latest"], engine="typesafe"),
             ],
@@ -107,6 +109,7 @@ def verify(binary):
                 {"api": "nested-fixture", "model": ["restricted-fixture/*"]},
                 {"api": "media-fixture", "model": ["primary/gpt-image-2.5", "primary/gemini-embedding-001"]},
                 {"api": "other-fixture", "model": ["private/*"]},
+                {"api": "bulk-fixture", "model": ["bulk/*"]},
             ],
         }
         config_path = root / "api.json"
@@ -167,7 +170,6 @@ def verify(binary):
                     assert raw == baseline and headers["etag"] == baseline_etag, version
                 cards = {model["slug"]: model for model in json.loads(baseline)["models"]}
                 assert set(cards) == expected, (set(cards), expected)
-                assert len(baseline) < 1024 * 1024, len(baseline)
                 # Even known GPT cards and their aliases must not inherit
                 # advertised speeds from their prompt/metadata templates.
                 assert all(not card.get("service_tiers") and not card.get("additional_speed_tiers")
@@ -189,14 +191,12 @@ def verify(binary):
                     card = cards[slug]
                     assert card["display_name"] == slug
                     if slug.startswith("gpt-"):
-                        assert card["base_instructions"] == known["gpt-5.6-sol"]["base_instructions"]
+                        expected_prompt = (gpt_6_2_prompt if slug in {"gpt-6.2-astra", "gpt-6.2-sol"}
+                                           else known["gpt-5.6-sol"]["base_instructions"])
+                        assert card["base_instructions"] == expected_prompt, slug
                         assert card["supported_reasoning_levels"] == known["gpt-5.6-sol"]["supported_reasoning_levels"]
                     else:
-                        gemini_progress = slug.rsplit("/", 1)[-1].startswith("gemini-") or slug in gemini_efforts
-                        assert len(json.dumps(card, separators=(",", ":")).encode()) < ((1250 if slug in gemini_efforts else 900) + 300 * gemini_progress)
-                        assert ("user-facing progress update" in card["base_instructions"]) == gemini_progress
-                        assert "AGENTS.md" in card["base_instructions"]
-                        assert "GPT-5" not in card["base_instructions"]
+                        assert card["base_instructions"] == gpt_6_2_prompt, slug
                         if slug in gemini_efforts:
                             default, supported = gemini_efforts[slug]
                             assert card["default_reasoning_level"] == default, slug
@@ -218,6 +218,13 @@ def verify(binary):
                 assert b"uni-api" not in codex_body.lower()
                 assert codex_headers["x-uni-api-models-source"] == "key-scoped-catalog"
                 assert int(codex_headers["content-length"]) == len(codex_body)
+                status, bulk_headers, raw = call("/v1/codex/models", "bulk-fixture")
+                assert status == 200 and int(bulk_headers["content-length"]) == len(raw)
+                assert len(raw) > 1024 * 1024
+                bulk_cards = json.loads(raw)["models"]
+                assert {card["slug"] for card in bulk_cards} == bulk_models
+                assert all(card["base_instructions"] == gpt_6_2_prompt for card in bulk_cards)
+                assert call("/v1/codex/models", "bulk-fixture", headers={"If-None-Match": bulk_headers["etag"]})[0] == 304
                 status, _, raw = call("/v1/models?client_version=another",
                                       headers={"If-None-Match": "W/" + baseline_etag})
                 assert status == 304 and not raw
@@ -228,6 +235,7 @@ def verify(binary):
                 assert status == 200
                 [only_card] = json.loads(raw)["models"]
                 assert only_card["slug"] == "mixed-gemini"
+                assert only_card["base_instructions"] == gpt_6_2_prompt
                 assert only_card["default_reasoning_level"] == "high"
                 assert [level["effort"] for level in only_card["supported_reasoning_levels"]] == levels + ["xhigh"]
                 for model in ["gemini-4-carbon", "gemini-4-argon"]:
@@ -238,7 +246,7 @@ def verify(binary):
                 assert slugs("nested-fixture") == {"gpt-6-sol"}
                 assert slugs("media-fixture") == set()
                 assert slugs("other-fixture") == {"private-model"}
-                assert slugs("admin-fixture") == expected | {"private-model"}
+                assert slugs("admin-fixture") == expected | {"private-model"} | bulk_models
                 assert call("/v1/models?client_version=1", "invalid")[0] == 403
                 assert call("/v1/models?client_version=1", "")[0] == 403
                 # A key with fewer grants cannot reuse another key's ETag.

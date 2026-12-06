@@ -42,8 +42,8 @@ call, or in a response that hands off to tools, is marked `phase: "commentary"`.
 A nonblank final message on successful completion is marked `"final_answer"`.
 Whitespace and reasoning are not progress messages, and failures or incomplete
 responses do not get an inferred final answer. Native Responses are not rephased.
-The Gemini model cards on the Codex catalog separately ask the model to report
-progress before the first call and at subtask boundaries; the gateway does not
+Gemini's Codex cards use the shared GPT-6.2 Sol instructions, which ask the
+model to send a progress message before calling tools. The gateway does not
 write these updates on behalf of the model.
 
 ## Parallel turns

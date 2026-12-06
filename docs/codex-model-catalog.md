@@ -22,9 +22,18 @@ For existing GPT/Codex entries, full embedded metadata is retained, including
 hidden helper cards. gpt-6-astra.context_window remains 600000, with its existing
 max_context_window of 872000.
 
-Unrecognized GPT/Codex aliases use the gpt-5.6-sol compatibility card.
-Other conversational names use generic cards with provider-neutral instructions
-and compatibility context settings.
+Unrecognized GPT/Codex aliases use the gpt-5.6-sol compatibility metadata.
+GPT-6.2 Astra and GPT-6.2 Sol use the upstream GPT-6.2 instructions. All other
+conversational model families use the same instructions as Sol, while keeping
+their own compatibility settings and route-derived capabilities. No model card
+or prompt is shortened or removed to fit a catalog byte budget.
+
+The vendored [GPT-6.2 template](../assets/codex/gpt-6.2-instructions.md) is
+copied verbatim from the
+[OpenAI Codex catalog at 6c0cee5](https://github.com/openai/codex/blob/6c0cee502d215e5df2dd9a303cf2e252229c9e12/codex-rs/models-manager/models.json):
+both GPT-6.2 entries publish identical `model_messages.instructions_template`
+text at that revision. The asset is distributed under the
+[upstream Apache 2.0 license](../assets/codex/OPENAI-CODEX-LICENSE).
 
 Gemini 4 Neon and Hydrogen offer low, medium, high and xhigh (default high).
 Gemini 4 Carbon and Argon offer low, medium and high (default medium).
@@ -51,6 +60,6 @@ Then run python3 tests/http/verify_codex_models.py with the built uni-api-front
 binary as its argument.
 
 The HTTP fixture verifies per-key/nested grants, upstream aliases, all version
-values, exact existing metadata, 600k Astra, new names, forbidden modalities,
+values, exact existing metadata, 600k Astra, full prompts above 1 MiB, forbidden modalities,
 scoped channel controls, ETag/auth isolation, unchanged ordinary catalogs and
 absence of upstream calls. It is also part of the required Rust CI workflow.
