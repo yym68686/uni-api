@@ -926,6 +926,24 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         context.admission,
         crate::routing::context::AdmissionReceipt::Request
     );
+    let native_search = crate::protocols::gemini::grounding::requested(&uri);
+    let strict_search = native_search
+        || crate::protocols::gemini::grounding::chat_requested(
+            &path,
+            &request_model,
+            input.payload.as_ref(),
+        );
+    if native_search
+        && !input
+            .payload
+            .as_ref()
+            .is_some_and(crate::protocols::gemini::grounding::search_only)
+    {
+        return crate::transport::http::json_error(
+            StatusCode::BAD_REQUEST,
+            "requireGrounding=true requires Google Search as the only tool",
+        );
+    }
     let snapshot_revision = context.snapshot.revision.to_string();
     let route_group_id = context.snapshot.routing.group_id(&api_key, &request_model);
     let routing_revision = context.snapshot.routing.revision();
@@ -941,6 +959,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         &path,
     ) == Some("compaction");
     let mut compaction_visited = HashSet::new();
+    let mut search_incompatible = HashSet::new();
     let providers = &route.providers;
     let scan_limit = route.scan_limit(max_attempts, providers.len());
     let mut cache_fallback = None;
@@ -1006,6 +1025,19 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
             routing_trace.skipped(attempt_index, &provider, "", "model_not_mapped", None);
             continue;
         };
+        if strict_search
+            && (!crate::providers::gemini::uses_native_api(&provider.engine)
+                || search_incompatible.contains(&provider.name))
+        {
+            routing_trace.skipped(
+                attempt_index,
+                &provider,
+                &original_model,
+                "search_protocol_unsupported",
+                None,
+            );
+            continue;
+        }
         let key_selection = if let Some(route) = video_task_route
             .as_ref()
             .filter(|route| route.provider_name == provider.name.as_ref())
@@ -1554,7 +1586,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     endpoint: path.clone(),
                     stream: downstream_stream,
                 });
-                if !fingerprint_probe {
+                if !strict_search && !fingerprint_probe {
                     state
                         .runtime
                         .reset_route_failure(&provider, &original_model)
@@ -1580,6 +1612,11 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
             }
             Err(mut failure) => {
                 upstream_failed = true;
+                if strict_search
+                    && crate::protocols::gemini::grounding::retryable(&failure.failure_reason)
+                {
+                    search_incompatible.insert(provider.name.clone());
+                }
                 let interactions = crate::protocols::interactions::is_route(&path);
                 let policy =
                     failure.policy(Some(&provider), &path, auto_retry, wire_model.as_deref());
@@ -1627,7 +1664,8 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     endpoint: path.clone(),
                     stream: downstream_stream,
                 });
-                if !fingerprint_probe
+                if !strict_search
+                    && !fingerprint_probe
                     && !failure.failure_reason.starts_with("compaction_")
                     && (!policy.request_scoped || policy.force_quota_cooldown)
                 {
@@ -1852,8 +1890,19 @@ impl AttemptFailure {
         self.failure_reason == "upstream_http_413"
     }
     fn observed_status(&self) -> u16 {
-        if self.failure_reason == "upstream_400_sse" {
+        if matches!(
+            self.failure_reason.as_str(),
+            "upstream_400_sse" | crate::protocols::gemini::grounding::MISSING
+        ) {
             200
+        } else if self
+            .failure_reason
+            .starts_with(crate::protocols::gemini::grounding::UNSUPPORTED)
+        {
+            self.failure_reason
+                .rsplit_once('_')
+                .and_then(|(_, status)| status.parse().ok())
+                .unwrap_or(self.status.as_u16())
         } else {
             // The routing policy may remap the returned status. HTTP failures
             // carry the immutable wire status in this gateway-generated code.
@@ -1881,7 +1930,11 @@ impl AttemptFailure {
         );
         // Try another channel if allowed, but do not cool down an otherwise
         // healthy text route based on failure to fulfill a tool request.
-        if self.failure_reason == crate::protocols::chat::MISSING_TOOL_CALL {
+        if matches!(
+            self.failure_reason.as_str(),
+            crate::protocols::chat::MISSING_TOOL_CALL
+                | crate::protocols::chat::UNDECLARED_TOOL_CALL
+        ) {
             policy.request_scoped = true;
         }
         policy
@@ -2201,6 +2254,21 @@ async fn dispatch_upstream_attempt(
             dispatch.billing.error_body(status.as_u16(), &body);
         }
         let detail = String::from_utf8_lossy(&body).into_owned();
+        if prepared.require_grounding
+            && crate::protocols::gemini::grounding::rejected(status.as_u16(), &detail)
+        {
+            return Err(AttemptFailure {
+                failure_reason: format!(
+                    "{}_{}",
+                    crate::protocols::gemini::grounding::UNSUPPORTED,
+                    status.as_u16(),
+                ),
+                status: StatusCode::BAD_GATEWAY,
+                detail: "Upstream does not support Google Search grounding".into(),
+                upstream_url: prepared.url,
+                response: None,
+            });
+        }
         if compaction
             && crate::protocols::responses::compaction::unsupported(status.as_u16(), &detail)
         {
@@ -2463,6 +2531,7 @@ async fn dispatch_upstream_attempt(
                     positive_duration(timeouts.first_byte)
                         .map(|duration| tokio::time::Instant::from_std(send_started + duration)),
                     required_tool,
+                    prepared.reject_undeclared_gemini_web_search,
                 )
                 .await
                 .map_err(|failure| AttemptFailure {
@@ -2605,6 +2674,7 @@ async fn dispatch_upstream_attempt(
                 positive_duration(timeouts.first_byte)
                     .map(|duration| tokio::time::Instant::from_std(send_started + duration)),
                 required_tool,
+                prepared.reject_undeclared_gemini_web_search,
             )
             .await
             .map_err(|failure| AttemptFailure {
@@ -2850,6 +2920,15 @@ async fn dispatch_upstream_attempt(
             response: None,
         });
     }
+    if prepared.require_grounding && !crate::protocols::gemini::grounding::has_result(&upstream) {
+        return Err(AttemptFailure {
+            failure_reason: crate::protocols::gemini::grounding::MISSING.into(),
+            status: StatusCode::BAD_GATEWAY,
+            detail: "Upstream did not return a search summary with grounding sources".into(),
+            upstream_url: prepared.url,
+            response: None,
+        });
+    }
     if prepared.adapter == ResponseAdapter::ResponsesToChat {
         crate::protocols::responses::usage::normalize_payload(&mut upstream);
     }
@@ -2928,7 +3007,7 @@ async fn dispatch_upstream_attempt(
         ResponseAdapter::ResponsesToChat => responses_to_chat(&upstream, &prepared.original_model),
         ResponseAdapter::GeminiToChat if native_gemini => upstream,
         ResponseAdapter::GeminiToChat => {
-            crate::providers::gemini::gemini_to_chat_with_tool_text_offsets(
+            let mut normalized = crate::providers::gemini::gemini_to_chat_with_tool_text_offsets(
                 &upstream,
                 &prepared.original_model,
                 &mut tool_text_offsets,
@@ -2939,7 +3018,30 @@ async fn dispatch_upstream_attempt(
                 detail: error.detail,
                 upstream_url: prepared.url.clone(),
                 response: None,
-            })?
+            })?;
+            if prepared.require_grounding {
+                let message = &mut normalized["choices"][0]["message"];
+                let text = message["content"].as_str().unwrap_or_default();
+                let annotations = crate::protocols::gemini::grounding::chat_annotations(
+                    &upstream["candidates"][0],
+                    text,
+                );
+                if text.trim().is_empty()
+                    || annotations.is_empty()
+                    || message.get("tool_calls").is_some()
+                {
+                    return Err(AttemptFailure {
+                        failure_reason: crate::protocols::gemini::grounding::MISSING.into(),
+                        status: StatusCode::BAD_GATEWAY,
+                        detail: "Upstream did not return a search summary with grounding sources"
+                            .into(),
+                        upstream_url: prepared.url,
+                        response: None,
+                    });
+                }
+                message["annotations"] = json!(annotations);
+            }
+            normalized
         }
         ResponseAdapter::ClaudeToChat => claude_to_chat(&upstream, &prepared.original_model),
         ResponseAdapter::CohereToChat => cohere_to_chat(&upstream, &prepared.original_model),
@@ -2961,6 +3063,24 @@ async fn dispatch_upstream_attempt(
         ),
         ResponseAdapter::Passthrough => upstream,
     };
+    if prepared.reject_undeclared_gemini_web_search
+        && normalized["choices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|choice| {
+                choice["finish_reason"] == "tool_calls"
+                    && crate::protocols::chat::has_web_search_call(&choice["message"])
+            })
+    {
+        return Err(AttemptFailure {
+            failure_reason: crate::protocols::chat::UNDECLARED_TOOL_CALL.into(),
+            status: StatusCode::BAD_GATEWAY,
+            detail: crate::protocols::chat::UNDECLARED_TOOL_CALL_DETAIL.into(),
+            upstream_url: prepared.url,
+            response: None,
+        });
+    }
     if required_tool.is_some_and(|required| !required.response_satisfies(&normalized)) {
         return Err(AttemptFailure::missing_required_tool(prepared.url));
     }

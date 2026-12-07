@@ -43,6 +43,8 @@ pub(crate) struct PreparedAttempt {
     pub(crate) wire_model: Option<String>,
     pub(crate) downstream_protocol: DownstreamProtocol,
     pub(crate) chat_stream_include_usage: bool,
+    pub(crate) require_grounding: bool,
+    pub(crate) reject_undeclared_gemini_web_search: bool,
     pub(crate) required_chat_tool: Option<crate::protocols::chat::RequiredTool>,
     pub(crate) provider_key: String,
     pub(crate) estimated_video_tokens: Option<i64>,

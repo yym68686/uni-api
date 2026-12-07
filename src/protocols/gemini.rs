@@ -1,4 +1,6 @@
 //! Gemini's public wire contract; provider selection remains in the gateway.
+pub(crate) mod grounding;
+
 use axum::{
     body::{to_bytes, Body},
     extract::Request,

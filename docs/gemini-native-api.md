@@ -73,9 +73,26 @@ when converted to Gemini/Vertex. Function calls, signatures, tool results,
 non-empty or whitespace text and other parameters retain their existing behavior.
 Native Gemini bodies and explicit wire overrides are not cleaned.
 
-All upstream HTTP 400 errors now follow the common configured channel-fallback
-policy documented in [all upstream 400 fallback](unknown-upstream-400-retry.md).
-No Gemini-specific 400 error envelope is translated to 502 or repaired.
+Upstream HTTP 400 errors ordinarily follow the configured channel-fallback
+policy in [all upstream 400 fallback](unknown-upstream-400-retry.md).
+
+## Google Search
+
+Send a non-streaming `generateContent?requireGrounding=true` request with
+`"tools":[{"googleSearch":{}}]` as its only tool. The gateway uses the model's
+configured channel order and retry budget, selecting Gemini and Vertex Gemini
+channels. An explicit rejection of Google Search or a response without a
+summary and an HTTP(S) grounding source advances to the next channel without
+cooling the channel for ordinary chat. Successful native responses preserve the
+upstream grounding metadata, including compatible snake_case fields and direct links.
+
+OpenAI-compatible clients can send `web_search_options: {}` to
+`/v1/chat/completions` with a `gemini-*` model. The gateway enables native
+Google Search and emits `url_citation` annotations in the message or SSE
+delta. This path accepts one candidate and no function tools. It buffers the
+generation before returning an SSE result so it can fail over when sources are
+missing. Search options specific to OpenAI, such as location, have no Gemini
+mapping on this route.
 
 ## Usage
 

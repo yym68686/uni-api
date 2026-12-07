@@ -5,6 +5,9 @@ use serde_json::Value;
 pub(crate) const MISSING_TOOL_CALL: &str = "required_tool_call_missing";
 pub(crate) const MISSING_TOOL_CALL_DETAIL: &str =
     "The upstream did not return the required tool call";
+pub(crate) const UNDECLARED_TOOL_CALL: &str = "undeclared_tool_call";
+pub(crate) const UNDECLARED_TOOL_CALL_DETAIL: &str =
+    "Upstream returned a tool missing from the request declarations";
 
 /// Derived from the client's request, not the rewritten provider payload.
 pub(crate) struct RequiredTool {
@@ -31,6 +34,29 @@ fn tool_names(tools: &Value) -> Vec<(&'static str, String)> {
             _ => None,
         })
         .collect()
+}
+
+pub(crate) fn declares_web_search(request: &Value) -> bool {
+    request["tool_choice"] != "none"
+        && request["function_call"] != "none"
+        && (request["tools"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|tool| tool["type"] == "function" && tool["function"]["name"] == "search_web")
+            || request["functions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|tool| tool["name"] == "search_web"))
+}
+
+pub(crate) fn has_web_search_call(message: &Value) -> bool {
+    message["tool_calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|call| call["function"]["name"] == "search_web")
 }
 
 impl RequiredTool {

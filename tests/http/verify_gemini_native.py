@@ -31,6 +31,7 @@ GEMINI_CHAT_CASES = {
     'nameless-tool': (candidate('STOP', [{'functionCall': {'args': {}}}]), 502, None),
     'tool-stop': ({**candidate('STOP', [TOOL_PART]), 'usageMetadata': USAGE}, 200, 'tool_calls'),
     'tool-with-text': ({**candidate('STOP', [{'text': 'checking'}, TOOL_PART]), 'usageMetadata': USAGE}, 200, 'tool_calls'),
+    'undeclared-search': (candidate('STOP', [{'functionCall': {'name': 'search_web', 'args': {'query': 'fixture'}}}]), 502, None),
     'empty-filtered-candidate': (candidate('SAFETY'), 200, 'content_filter'),
     'empty-truncated-candidate': (candidate('MAX_TOKENS'), 200, 'length'),
     'tool-truncated': (candidate('MAX_TOKENS', [TOOL_PART]), 200, 'length'),
@@ -180,6 +181,12 @@ class Upstream(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         self.server.hits.append((self.path,body,dict(self.headers)))
+        if self.path.startswith('/search-unsupported/'):
+            self.send_response(400)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(b'{"error":{"message":"Unsupported fields: googleSearch"}}')
+            return
         if '/models/platform-limited:' in self.path or '/models/platform-also-limited:' in self.path:
             self.send_response(400)
             self.send_header('Content-Type', 'application/json')
@@ -195,6 +202,10 @@ class Upstream(BaseHTTPRequestHandler):
             value = {'candidates':[{'index':0,'content':{'role':'model','parts':[{'text':'hello','thoughtSignature':'preserved'}]},'finishReason':'STOP'}],'usageMetadata':USAGE,'modelVersion':'native-upstream','extraNativeField':{'untouched':True}}
             events = [value]
             mode = body.get('contents',[{}])[0].get('parts',[{}])[0].get('text')
+            if self.path.startswith('/search-compat/'):
+                value['candidates'][0]['grounding_metadata'] = {
+                    'grounding_chunks': [{'web': {'uri': 'https://example.com/source', 'title': 'Fixture'}}],
+                }
             if mode == 'late-usage':
                 terminal = dict(value); terminal.pop('usageMetadata')
                 events = [terminal, {'usageMetadata': USAGE}]
@@ -269,11 +280,18 @@ def verify(binary):
             providers.append({'provider': 'platform-'+name, 'engine': 'gemini', 'base_url': base+'/v1beta',
                               'api': 'fixture-provider', 'model': [{'platform-'+name: 'platform'}],
                               'preferences': {'cooldown_period': 0}})
+        for name in ['search-text', 'search-unsupported', 'search-compat']:
+            providers.append({'provider': name, 'engine': 'gemini', 'base_url': base+'/'+name+'/v1beta',
+                              'api': 'fixture-provider', 'model': [{'search': 'gemini-search'}],
+                              'preferences': {'cooldown_period': 300}})
+        providers.append({'provider': 'search-chat', 'engine': 'gpt', 'base_url': base+'/v1/chat/completions',
+                          'api': 'fixture-provider', 'model': ['gemini-search']})
         keys = [{'api':'fixture-client','model':['all'],'preferences':{'AUTO_RETRY':False}},
                 {'api':'gemini-failover','model':['chat-gemini-primary/*','chat-gemini-fallback/*']},
                 {'api':'platform-retry','model':['platform-limited/*','platform-fallback/*']},
                 {'api':'platform-no-retry','model':['platform-limited/*','platform-fallback/*'], 'preferences':{'AUTO_RETRY':False}},
-                {'api':'platform-exhausted','model':['platform-limited/*','platform-also-limited/*']}]
+                {'api':'platform-exhausted','model':['platform-limited/*','platform-also-limited/*']},
+                {'api':'gemini-search','model':['search-text/*','search-chat/*','search-unsupported/*','search-compat/*']}]
         (root/'config.json').write_text(json.dumps({'providers':providers,'api_keys':keys,'preferences':{'unknown_upstream_400_retries':1}}))
         env={k:v for k,v in os.environ.items() if not k.startswith(('FACTS_','UNI_API_CONTROL_RESTORE_','OTEL_','FUGUE_OTEL_')) and k!='CONFIG_URL'}
         env.update(PORT=str(port),DISABLE_DATABASE='true',UNI_API_CONFIG_PATH=str(root/'config.json'),RUST_RESPONSES_CONFIG_SNAPSHOT_PATH=str(root/'snapshot.json'),UNI_API_SHARED_MEMORY_RESERVATION_PATH=str(root/'ledger'),RUST_REQUEST_SPOOL_DIRECTORY=str(root/'spool'),RUST_REQUEST_SPOOL_DISK_RESERVE_BPS='0',RUST_REQUEST_SPOOL_INODE_RESERVE_BPS='0',NO_PROXY='127.0.0.1,localhost',PROVIDER_MODEL_CIRCUIT_FAILURE_THRESHOLD='1000')
@@ -298,6 +316,46 @@ def verify(binary):
                     except OSError: pass
                     time.sleep(.05)
                 body={'contents':[{'role':'user','parts':[{'text':'hello'}]}]}
+                search_headers = {'Authorization': 'Bearer gemini-search'}
+                search_path = '/v1beta/models/gemini-search:generateContent'
+                strict = search_path + '?requireGrounding=true'
+                search_body = {**body, 'tools': [{'googleSearch': {}}]}
+                upstream.hits.clear()
+                status, _, raw = call(strict, body, 'none', search_headers)
+                assert status == 400 and not upstream.hits, (status, raw, upstream.hits)
+                status, _, raw = call(strict, search_body, 'none', search_headers)
+                assert status == 200 and b'https://example.com/source' in raw, (status, raw)
+                assert [path.split('/')[1] for path, _, _ in upstream.hits] == [
+                    'search-text', 'search-unsupported', 'search-compat',
+                ], upstream.hits
+                assert all('/models/search:generateContent' in path and 'requireGrounding' not in path
+                           and wire['tools'] == search_body['tools'] for path, wire, _ in upstream.hits)
+                upstream.hits.clear()
+                status, _, raw = call(search_path, body, 'none', search_headers)
+                assert status == 200 and b'grounding_metadata' not in raw, (status, raw)
+                assert [path.split('/')[1] for path, _, _ in upstream.hits] == ['search-text'], upstream.hits
+                for stream in (False, True):
+                    upstream.hits.clear()
+                    payload = {'model': 'gemini-search', 'stream': stream, 'web_search_options': {},
+                               'messages': [{'role': 'user', 'content': 'hello'}]}
+                    status, _, raw = call('/v1/chat/completions', payload, 'none', search_headers)
+                    assert status == 200, (status, raw)
+                    frames = ([json.loads(line[5:]) for line in raw.decode().splitlines()
+                               if line.startswith('data:') and line[5:].strip() != '[DONE]']
+                              if stream else [json.loads(raw)])
+                    choice = next(choice for frame in frames for choice in frame.get('choices', []))
+                    message = choice['delta' if stream else 'message']
+                    assert message['content'] == 'hello' and message['annotations'] == [{
+                        'type': 'url_citation', 'url_citation': {
+                            'url': 'https://example.com/source', 'title': 'Fixture', 'start_index': 0, 'end_index': 5,
+                        },
+                    }], message
+                    assert [path.split('/')[1] for path, _, _ in upstream.hits] == [
+                        'search-text', 'search-unsupported', 'search-compat',
+                    ], upstream.hits
+                    assert all(':generateContent' in path and 'web_search_options' not in wire
+                               and wire['tools'] == search_body['tools'] for path, wire, _ in upstream.hits)
+                print('Gemini search passed: unsupported protocol and tool, text-only failover, compatible links, and ordinary routing')
                 verify_image_data_urls(call, upstream)
                 verify_chat_mp4(call, upstream, base)
                 for stream in (False, True):
@@ -338,6 +396,7 @@ def verify(binary):
                             assert b'data:image/png;base64,iVBORw0KGgo=' in raw, raw
                 for stream in (False, True):
                     for mode, expected, paths in [('empty-stop', 200, ['primary', 'fallback']),
+                                                  ('undeclared-search', 200, ['primary', 'fallback']),
                                                   ('blocked-prompt', 400, ['primary'])]:
                         upstream.hits.clear()
                         payload = {'model': 'gemini-failover', 'messages': [{'role': 'user', 'content': mode}], 'stream': stream}
@@ -345,12 +404,12 @@ def verify(binary):
                                               extra={'Authorization': 'Bearer gemini-failover'})
                         assert status == expected, (mode, stream, status, raw)
                         assert [path.split('/')[1] for path, _, _ in upstream.hits] == paths, upstream.hits
-                        if mode == 'empty-stop':
+                        if mode in ('empty-stop', 'undeclared-search'):
                             assert b'fallback completed' in raw, raw
                     path = '/v1beta/models/gemini:' + ('streamGenerateContent?alt=sse' if stream else 'generateContent')
                     status, _, raw = call(path, {'contents': [{'parts': [{'text': 'blocked-prompt'}]}]})
                     assert status == 200 and b'"blockReason":"SAFETY"' in raw, (stream, status, raw)
-                print(f'Gemini Chat response outcome matrix passed: {2 * (len(GEMINI_CHAT_CASES) + 3)} cases')
+                print(f'Gemini Chat response outcome matrix passed: {2 * (len(GEMINI_CHAT_CASES) + 4)} cases')
                 invalid_native = (
                     'empty-object', 'empty-candidates', 'empty-stop', 'usage-only',
                     'empty-stop-with-usage', 'metadata-only-part', 'nameless-tool',

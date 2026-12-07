@@ -231,6 +231,7 @@ pub async fn preflight(
     translation: Translation,
     deadline: Option<Instant>,
     required_tool: Option<&RequiredTool>,
+    reject_web_search: bool,
 ) -> Result<Translation, PrecommitFailure> {
     let Translation { response, outcome } = translation;
     let (parts, body) = response.into_parts();
@@ -242,7 +243,7 @@ pub async fn preflight(
         while let Some((end, separator)) =
             crate::protocols::provider_stream::next_event_boundary(&buffer)
         {
-            let commit = real_output(&buffer[..end], tool_gate.as_mut())?;
+            let commit = real_output(&buffer[..end], tool_gate.as_mut(), reject_web_search)?;
             retained.extend(buffer.drain(..end + separator));
             if retained.len() > MAX_PRECOMMIT_BYTES {
                 return Err(failure("Chat metadata exceeded 1 MiB before real output"));
@@ -338,6 +339,7 @@ impl<'a> ToolGate<'a> {
 fn real_output(
     event: &[u8],
     tool_gate: Option<&mut ToolGate<'_>>,
+    reject_web_search: bool,
 ) -> Result<bool, PrecommitFailure> {
     let text =
         std::str::from_utf8(event).map_err(|_| failure("Invalid UTF-8 in chat SSE event"))?;
@@ -375,6 +377,19 @@ fn real_output(
             }),
             status_code: status,
             detail: error.to_string(),
+        });
+    }
+    if reject_web_search && {
+        payload["choices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|choice| super::has_web_search_call(&choice["delta"]))
+    } {
+        return Err(PrecommitFailure {
+            failure_reason: Some(super::UNDECLARED_TOOL_CALL),
+            status_code: 502,
+            detail: super::UNDECLARED_TOOL_CALL_DETAIL.into(),
         });
     }
     if let Some(gate) = tool_gate {
@@ -431,7 +446,7 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}",
             "data: {\"choices\":[],\"usage\":{\"total_tokens\":1}}",
         ] {
-            assert!(!real_output(event.as_bytes(), None).unwrap());
+            assert!(!real_output(event.as_bytes(), None, false).unwrap());
         }
         for event in [
             "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}",
@@ -439,13 +454,14 @@ mod tests {
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\"}]}}]}",
             "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}",
         ] {
-            assert!(real_output(event.as_bytes(), None).unwrap());
+            assert!(real_output(event.as_bytes(), None, false).unwrap());
         }
-        assert!(real_output(b"data: [DONE]", None).is_err());
+        assert!(real_output(b"data: [DONE]", None, false).is_err());
         assert_eq!(
             real_output(
                 b"data: {\"error\":{\"message\":\"busy\",\"status_code\":429}}",
-                None
+                None,
+                false,
             )
             .unwrap_err()
             .status_code,
@@ -489,6 +505,7 @@ mod tests {
             },
             Some(Instant::now() + Duration::from_secs(1)),
             None,
+            false,
         )
         .await
         .unwrap();

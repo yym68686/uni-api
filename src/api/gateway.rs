@@ -216,6 +216,22 @@ pub async fn handle(state: AppState, request: Request, resource_wait: Duration) 
         }
     };
     let mut resolved = context.route.clone();
+    let chat_grounding = crate::protocols::gemini::grounding::chat_requested(
+        &path,
+        &request_model,
+        input.payload.as_ref(),
+    );
+    if chat_grounding
+        && !input
+            .payload
+            .as_ref()
+            .is_some_and(crate::protocols::gemini::grounding::validate_chat)
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Gemini web_search_options requires an object, one candidate, and no function tools",
+        );
+    }
     if let Some(route) = video_task_route.as_ref() {
         resolved.retain_providers(|provider| provider.name.as_ref() == route.provider_name);
         if resolved.providers.is_empty() {
@@ -320,7 +336,13 @@ pub async fn handle(state: AppState, request: Request, resource_wait: Duration) 
         )
         .await;
     }
-    if chat_nonstream_hedging_enabled(&execution.path, execution.input.payload.as_ref(), hedging) {
+    if !chat_grounding
+        && chat_nonstream_hedging_enabled(
+            &execution.path,
+            execution.input.payload.as_ref(),
+            hedging,
+        )
+    {
         return run_hedged_attempt_loop(execution, hedging).await;
     }
     run_attempt_loop(execution).await

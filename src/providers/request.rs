@@ -190,6 +190,15 @@ pub(crate) fn build_attempt(
             && super::stream_mode::responses_wire(&engine, &provider.base_url));
     let gemini = crate::protocols::gemini::route(path);
     let native_gemini = gemini.is_some() && uses_native_api(&engine);
+    let chat_grounding = crate::protocols::gemini::grounding::chat_requested(
+        path,
+        request_model,
+        input.payload.as_ref(),
+    );
+    let require_grounding = crate::protocols::gemini::grounding::requested(uri) || chat_grounding;
+    if require_grounding && !uses_native_api(&engine) {
+        return Err("Google Search grounding requires a native Gemini channel".into());
+    }
     let downstream_protocol = if gemini.is_some_and(|(_, a)| a != "countTokens") {
         DownstreamProtocol::Gemini
     } else if generation_path == "/v1/responses" && !native_responses_wire {
@@ -210,7 +219,7 @@ pub(crate) fn build_attempt(
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
             });
-    let provider_stream = downstream_stream;
+    let provider_stream = downstream_stream && !chat_grounding;
     let chat_stream_include_usage = path == "/v1/chat/completions"
         && input
             .payload
@@ -294,6 +303,8 @@ pub(crate) fn build_attempt(
             wire_model: None,
             downstream_protocol,
             chat_stream_include_usage,
+            require_grounding: false,
+            reject_undeclared_gemini_web_search: false,
             required_chat_tool: None,
             provider_key: provider_key.to_owned(),
             estimated_video_tokens: None,
@@ -487,6 +498,9 @@ pub(crate) fn build_attempt(
                     .as_ref()
                     .is_some_and(crate::providers::gemini::responses_allow_gemini_continuation);
             payload = chat_to_gemini(&payload, original_model, allow_continuation)?;
+            if chat_grounding {
+                payload["tools"] = json!([{"googleSearch": {}}]);
+            }
             if let Some(parts) = summary_parts {
                 // The shared adapter built the summary's system instruction
                 // and generation settings. Supply its ordered user content.
@@ -777,6 +791,9 @@ pub(crate) fn build_attempt(
             }
         }
     }
+    if require_grounding && !crate::protocols::gemini::grounding::search_only(&payload) {
+        return Err("Channel configuration overrides the Google Search tool".into());
+    }
     if prompt_compaction {
         // Channel overrides may normally turn on tools or a response schema.
         // A summary is plain text and may never cause a tool invocation.
@@ -996,6 +1013,13 @@ pub(crate) fn build_attempt(
             .map(str::to_owned),
         downstream_protocol,
         chat_stream_include_usage,
+        require_grounding,
+        reject_undeclared_gemini_web_search: path == "/v1/chat/completions"
+            && adapter == ResponseAdapter::GeminiToChat
+            && !input
+                .payload
+                .as_ref()
+                .is_some_and(crate::protocols::chat::declares_web_search),
         required_chat_tool: (path == "/v1/chat/completions")
             .then(|| {
                 input
