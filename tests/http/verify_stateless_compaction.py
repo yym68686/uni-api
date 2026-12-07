@@ -277,8 +277,10 @@ def verify(binary, native):
                     assert [part["inlineData"] for part in parts if "inlineData" in part] == serialized_media
                     assert all(set(part) in ({"text"}, {"inlineData"}) for part in parts)
                     transcript = "".join(part.get("text", "") for part in parts)
-                    assert "call_fixture" in transcript and "inspect screenshot" in transcript
-                    assert "call_computer" in transcript and "Plain tool result" in transcript
+                    assert transcript.count("call_id: tool_1\n") == 2 and "inspect screenshot" in transcript
+                    assert "call_id: tool_2\n" in transcript
+                    assert "call_id: tool_3\noutput: Plain tool result" in transcript
+                    assert not any(raw_id in transcript for raw_id in ("call_fixture", "call_computer", "call_text"))
                     assert "Text beside user image" in parts[0]["text"]
                     assert "Text before screenshot" in parts[2]["text"]
                     assert "Text after screenshot" in parts[8]["text"]
@@ -312,6 +314,33 @@ def verify(binary, native):
 
                 compact("native-alias", tool_history[1:])
                 assert server.hits[-1][1]["input"][1]["output"] == tool_history[2]["output"]
+                assert server.hits[-1][1]["input"][0]["call_id"] == tool_history[1]["call_id"]
+                assert server.hits[-1][1]["input"][1]["call_id"] == tool_history[2]["call_id"]
+
+                # Reproduce the incident shape with synthetic history. Equal
+                # signatures are intentional; each invocation has its own ID.
+                long_history = [message("large tool history")]
+                for index in range(346):
+                    envelope = json.dumps([f"lookup-{index}", "s" * 1024]).encode()
+                    encoded = base64.urlsafe_b64encode(envelope).decode().rstrip("=")
+                    call_id = f"call_g2_{encoded}.{index}"
+                    long_history.extend([
+                        {"type": "function_call", "call_id": call_id, "name": "lookup",
+                         "arguments": json.dumps({"entry": index})},
+                        {"type": "function_call_output", "call_id": call_id,
+                         "output": f"lookup result {index}"},
+                    ])
+                compact(GEMINI[0], long_history, reasoning={"effort": "xhigh"})
+                _, body = server.hits[-1]
+                content, = body["contents"]
+                part, = content["parts"]
+                text = part["text"]
+                assert "call_g2_" not in text and len(text.encode()) < 100_000
+                assert body["generationConfig"]["thinkingConfig"]["thinkingLevel"] == "XHIGH"
+                labels = [line for line in text.splitlines() if line.startswith("call_id: ")]
+                assert labels == [f"call_id: tool_{i}" for i in range(1, 347) for _ in range(2)]
+                results = [line for line in text.splitlines() if line.startswith("output: ")]
+                assert results == [f"output: lookup result {i}" for i in range(346)]
                 for model in ["native-alias", "vendor-native"]:
                     compact(model)
                     assert TRIGGER in server.hits[-1][1]["input"]
