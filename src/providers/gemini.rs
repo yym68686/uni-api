@@ -1467,6 +1467,7 @@ mod gemini_model_turn_tests {
         for (namespace, name) in [
             ("codex_app", "create_thread"),
             ("agent", "codex_apps_open_page"),
+            ("agent", "browser_tabs"),
         ] {
             let mut notification = json!({
                 "type":"function_call_output", "namespace":namespace, "name":name,

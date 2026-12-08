@@ -169,6 +169,29 @@ def verify(binary):
                                 'id': f'native-{i}', 'name': 'read', 'response': {'result': f'result-{i}'}}, wire
                         assert history(endpoint, calls) == original
                         cases += 1
+                        if collection == 'input':
+                            notification = {
+                                'type': 'function_call_output', 'namespace': 'agent', 'name': 'browser_tabs',
+                                'internal_chat_message_metadata_passthrough': {'turn_id': 'fixture'},
+                                'output': 'desktop notification',
+                            }
+                            changed = copy.deepcopy(original)
+                            changed[collection].insert(-1, notification)
+                            status, raw = call(endpoint, {**changed, 'stream': stream})
+                            assert status == 200, (status, raw)
+                            if stream:
+                                assert b'response.completed' in raw, raw
+                            assert server.hits[-1]['contents'] == wire
+                            cases += 1
+                            for fields in ({'call_id': None}, {'call_id': 'orphan'},
+                                           {'namespace': 'other'}, {'name': 'browser_tabs_other'},
+                                           {'internal_chat_message_metadata_passthrough': None}):
+                                changed[collection][-2] = {**notification, **fields}
+                                before = len(server.hits)
+                                status, raw = call(endpoint, {**changed, 'stream': stream})
+                                assert status == 400 and json.loads(raw)['error']['code'] == 'gemini_tool_history', raw
+                                assert len(server.hits) == before
+                                cases += 1
                         # Multiple turns remain separate; reverse results are reordered only inside each batch.
                         multi = copy.deepcopy(original)
                         multi[collection] += [{'role': 'user', 'content': 'next round'}, *copy.deepcopy(original[collection][1:])]

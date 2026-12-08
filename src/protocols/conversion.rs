@@ -31,7 +31,9 @@ pub(crate) fn is_codex_companion_notification(item: &Value) -> bool {
         && item.get("call_id").is_none()
         && item["internal_chat_message_metadata_passthrough"].is_object()
         && match (item["namespace"].as_str(), item["name"].as_str()) {
-            (Some("agent"), Some(name)) => name.starts_with("codex_apps_"),
+            (Some("agent"), Some(name)) => {
+                name == "browser_tabs" || name.starts_with("codex_apps_")
+            }
             (Some("codex_app"), Some("create_thread")) => true,
             _ => false,
         }
