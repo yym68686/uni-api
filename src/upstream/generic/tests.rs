@@ -66,6 +66,7 @@ fn observed_http_survives_routing_status_remapping() {
         ("upstream_http_502", 413, 502),
         ("upstream_400_sse", 400, 200),
         ("protocol_error", 502, 502),
+        (crate::protocols::messages::MODEL_REFUSAL, 200, 200),
     ] {
         let failure = super::AttemptFailure {
             failure_reason: reason.into(),
@@ -73,6 +74,7 @@ fn observed_http_survives_routing_status_remapping() {
             detail: String::new(),
             upstream_url: String::new(),
             response: None,
+            refusal: None,
         };
         assert_eq!(failure.observed_status(), observed);
     }
@@ -1415,4 +1417,26 @@ fn moderation_extracts_the_legacy_last_text_shapes() {
         .as_deref(),
         Some("last")
     );
+}
+
+#[test]
+fn model_refusal_policy_skips_cooldown_and_keeps_200_status() {
+    let failure = super::AttemptFailure {
+        failure_reason: crate::protocols::messages::MODEL_REFUSAL.into(),
+        status: axum::http::StatusCode::OK,
+        detail: "refused".into(),
+        upstream_url: "https://example.invalid/v1/messages".into(),
+        response: None,
+        refusal: None,
+    };
+    let retry_on = failure.policy(None, "/v1/messages", true, Some("claude-opus-4-6"));
+    assert_eq!(retry_on.status, 200);
+    assert!(retry_on.retryable);
+    assert!(retry_on.request_scoped);
+    assert!(!retry_on.force_quota_cooldown);
+
+    let retry_off = failure.policy(None, "/v1/messages", false, Some("claude-opus-4-6"));
+    assert_eq!(retry_off.status, 200);
+    assert!(!retry_off.retryable);
+    assert!(retry_off.request_scoped);
 }

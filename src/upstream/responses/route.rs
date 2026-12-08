@@ -1209,6 +1209,8 @@ impl ResponsesRoute {
             first_output_ms: outcome.get("first_output_ms").and_then(Value::as_f64),
             response_created_ms: outcome.get("response_created_ms").and_then(Value::as_f64),
             first_text_ms: outcome.get("first_text_ms").and_then(Value::as_f64),
+            status: Some(outcome_status(outcome, 502)),
+            fact_usage: crate::observability::usage::FactUsage::from_usage(outcome.get("usage")),
             request_id: self.request_id.clone(),
             attempt_id: self
                 .last_attempt

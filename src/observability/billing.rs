@@ -20,6 +20,7 @@ struct Receipt {
     error_sha256: String,
     error_fields: Value,
     headers_ms: Option<i64>,
+    refusal: Option<Value>,
 }
 
 impl std::fmt::Debug for Receipt {
@@ -95,6 +96,33 @@ impl BillingAttempt {
             }
         }
     }
+    pub(crate) fn refusal(
+        &self,
+        stop_details: Option<&Value>,
+        usage: &crate::observability::usage::FactUsage,
+    ) {
+        if let Ok(mut r) = self.receipt.lock() {
+            let mut detail = serde_json::Map::new();
+            detail.insert(
+                "reason".into(),
+                json!(crate::protocols::messages::MODEL_REFUSAL),
+            );
+            if let Some(summary) = crate::protocols::messages::sanitize_stop_details(stop_details) {
+                detail.insert("stop_details".into(), summary);
+            }
+            detail.insert(
+                "usage".into(),
+                json!({
+                    "input_tokens": usage.input,
+                    "output_tokens": usage.output,
+                    "cache_read_tokens": usage.cache_read,
+                    "cache_write_tokens": usage.cache_write,
+                    "cache_write_1h_tokens": usage.cache_write_1h,
+                }),
+            );
+            r.refusal = Some(Value::Object(detail));
+        }
+    }
     fn event(&self) -> Option<Value> {
         let started = self.started.get()?;
         let r = self.receipt.lock().ok()?;
@@ -112,7 +140,13 @@ impl BillingAttempt {
         event["billing_request_ids"] = json!(r.ids);
         event["status"] = json!(r.status);
         event["upstream_error_sha256"] = json!(r.error_sha256);
-        event["trace_detail"] = json!({"headers_at_ms":r.headers_ms,"error":r.error_fields});
+        let mut detail = serde_json::Map::new();
+        detail.insert("headers_at_ms".into(), json!(r.headers_ms));
+        detail.insert("error".into(), r.error_fields.clone());
+        if let Some(refusal) = &r.refusal {
+            detail.insert("refusal".into(), refusal.clone());
+        }
+        event["trace_detail"] = Value::Object(detail);
         event.as_object_mut()?.remove("dispatch_ms");
         Some(event)
     }
@@ -334,6 +368,41 @@ mod tests {
         assert_eq!(
             billing_base("https://site.test/base/v1beta/models/m:streamGenerateContent?key=hidden"),
             "https://site.test/base"
+        );
+    }
+
+    #[test]
+    fn refusal_receipt_records_category_usage_and_upstream_ids() {
+        let a = attempt();
+        a.start();
+        a.target("https://relay.example/v1/messages", "sk-secret");
+        let mut h = HeaderMap::new();
+        h.insert("x-client-request-id", "refusal-uuid".parse().unwrap());
+        a.headers(&h, 200, "sk-secret");
+        let usage = crate::observability::usage::FactUsage {
+            input: Some(160),
+            output: Some(1),
+            cache_read: Some(100),
+            cache_write: Some(50),
+            cache_write_1h: Some(30),
+        };
+        let details = json!({"type":"refusal","category":"cyber"});
+        a.refusal(Some(&details), &usage);
+        let e = a.event().unwrap();
+        assert_eq!(e["status"], 200);
+        assert_eq!(e["billing_request_ids"], json!(["client:refusal-uuid"]));
+        assert_eq!(e["trace_detail"]["refusal"]["reason"], "model_refusal");
+        assert_eq!(
+            e["trace_detail"]["refusal"]["stop_details"]["category"],
+            "cyber"
+        );
+        assert_eq!(
+            e["trace_detail"]["refusal"]["usage"]["cache_read_tokens"],
+            100
+        );
+        assert_eq!(
+            e["trace_detail"]["refusal"]["usage"]["cache_write_tokens"],
+            50
         );
     }
 }

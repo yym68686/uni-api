@@ -483,7 +483,7 @@ pub fn attempt_event(s: &crate::storage::database::ChannelStat) -> Value {
     } else {
         s.attempt_id.clone()
     };
-    json!({"schema":1,"kind":"attempt","event_id":new_event_id("attempt"),"instance_id":instance_id(),"at_ms":at,"request_id":s.request_id,"attempt_id":attempt_id,"transport_timing":s.transport_timing,"first_output_ms":s.first_output_ms,"response_created_ms":s.response_created_ms,"first_text_ms":s.first_text_ms,"duration_ms":s.duration_ms,"key_id":format!("key-{}",hex_sha(&s.api_key)),"provider":s.provider,"model":s.model,"upstream_model":s.upstream_model,"endpoint":s.endpoint,"stream":s.stream,"outcome":if s.success{"success"}else{"failed"},"terminal_kind":s.terminal_kind,"failure_reason":s.failure_reason,"response_completed":s.response_completed})
+    json!({"schema":1,"kind":"attempt","event_id":new_event_id("attempt"),"instance_id":instance_id(),"at_ms":at,"request_id":s.request_id,"attempt_id":attempt_id,"transport_timing":s.transport_timing,"first_output_ms":s.first_output_ms,"response_created_ms":s.response_created_ms,"first_text_ms":s.first_text_ms,"duration_ms":s.duration_ms,"status":s.status,"input_tokens":s.fact_usage.input,"output_tokens":s.fact_usage.output,"cache_read_tokens":s.fact_usage.cache_read,"cache_write_tokens":s.fact_usage.cache_write,"cache_write_1h_tokens":s.fact_usage.cache_write_1h,"key_id":format!("key-{}",hex_sha(&s.api_key)),"provider":s.provider,"model":s.model,"upstream_model":s.upstream_model,"endpoint":s.endpoint,"stream":s.stream,"outcome":if s.success{"success"}else{"failed"},"terminal_kind":s.terminal_kind,"failure_reason":s.failure_reason,"response_completed":s.response_completed})
 }
 
 pub fn dispatch_event(
@@ -649,6 +649,32 @@ mod tests {
         assert!(event["event_id"].as_str().unwrap().starts_with("attempt-"));
         assert_eq!(event["attempt_id"], "req-1-r2");
         assert_ne!(event["event_id"], attempt_event(&attempt)["event_id"]);
+
+        let refusal_attempt = ChannelStat {
+            request_id: "req-refusal".into(),
+            attempt_id: "req-refusal-r1".into(),
+            provider: "provider-a".into(),
+            model: "claude-opus-4-6".into(),
+            upstream_model: "claude-opus-4-6".into(),
+            status: Some(200),
+            failure_reason: Some("model_refusal".into()),
+            fact_usage: crate::observability::usage::FactUsage {
+                input: Some(160),
+                output: Some(1),
+                cache_read: Some(100),
+                cache_write: Some(50),
+                cache_write_1h: Some(30),
+            },
+            ..ChannelStat::default()
+        };
+        let refusal_event = attempt_event(&refusal_attempt);
+        assert_eq!(refusal_event["status"], 200);
+        assert_eq!(refusal_event["failure_reason"], "model_refusal");
+        assert_eq!(refusal_event["input_tokens"], 160);
+        assert_eq!(refusal_event["output_tokens"], 1);
+        assert_eq!(refusal_event["cache_read_tokens"], 100);
+        assert_eq!(refusal_event["cache_write_tokens"], 50);
+        assert_eq!(refusal_event["cache_write_1h_tokens"], 30);
     }
 
     #[test]

@@ -67,6 +67,8 @@ pub struct ChannelStat {
     pub first_output_ms: Option<f64>,
     pub response_created_ms: Option<f64>,
     pub first_text_ms: Option<f64>,
+    pub status: Option<u16>,
+    pub fact_usage: crate::observability::usage::FactUsage,
     pub request_id: String,
     pub attempt_id: String,
     pub provider: String,

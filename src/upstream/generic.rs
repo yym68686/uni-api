@@ -24,6 +24,7 @@ use crate::providers::video::normalize_lingjing_video_response;
 use crate::providers::video::remember_video_task;
 use crate::providers::video::VideoTaskRoute;
 use crate::routing::failure::classify_provider_failure;
+use crate::routing::model_refusal;
 use crate::routing::payload_413;
 use crate::routing::timeouts::{earliest_timeout, positive_duration, remaining_timeout};
 use crate::routing::types::FailedRoute;
@@ -605,6 +606,8 @@ pub(crate) async fn run_hedged_attempt_loop(
                     first_text_ms: collected_outcome
                         .as_ref()
                         .and_then(|v| v["first_text_ms"].as_f64()),
+                    status: Some(status.as_u16()),
+                    fact_usage: fact_usage.clone(),
                     request_id: execution.request_id.clone(),
                     attempt_id: format!("{}-r{}", execution.request_id, context.attempt_index + 1),
                     provider: context.provider.name.to_string(),
@@ -731,6 +734,8 @@ pub(crate) async fn run_hedged_attempt_loop(
                     first_output_ms: None,
                     response_created_ms: None,
                     first_text_ms: None,
+                    status: Some(failure.observed_status()),
+                    fact_usage: Default::default(),
                     request_id: execution.request_id.clone(),
                     attempt_id: format!("{}-r{}", execution.request_id, context.attempt_index + 1),
                     provider: context.provider.name.to_string(),
@@ -965,6 +970,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
     let mut cache_fallback = None;
     let mut dispatched = 0usize;
     let mut payload_413 = payload_413::Retry::default();
+    let mut refusal_retry = model_refusal::RefusalRetry::default();
     let routing_trace = RoutingTrace {
         request: &request_id,
         trace: &trace_id,
@@ -1021,10 +1027,30 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
             );
             continue;
         }
+        if refusal_retry.active() && unknown_400.visited(provider.name.as_ref()) {
+            routing_trace.skipped(
+                attempt_index,
+                &provider,
+                "",
+                "model_refusal_already_visited",
+                None,
+            );
+            continue;
+        }
         let Some(original_model) = provider.models.get(&request_model).cloned() else {
             routing_trace.skipped(attempt_index, &provider, "", "model_not_mapped", None);
             continue;
         };
+        if !refusal_retry.allows_model(&original_model) {
+            routing_trace.skipped(
+                attempt_index,
+                &provider,
+                &original_model,
+                "model_refusal_different_model",
+                None,
+            );
+            continue;
+        }
         if strict_search
             && (!crate::providers::gemini::uses_native_api(&provider.engine)
                 || search_incompatible.contains(&provider.name))
@@ -1155,6 +1181,20 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                 continue;
             }
         };
+        if refusal_retry.active()
+            && (prepared.adapter != ResponseAdapter::Passthrough
+                || prepared.downstream_protocol != DownstreamProtocol::Native
+                || !prepared.upstream_stream)
+        {
+            routing_trace.skipped(
+                attempt_index,
+                &provider,
+                &original_model,
+                "model_refusal_incompatible_adapter",
+                None,
+            );
+            continue;
+        }
         prepared.provider_rate = provider_rate;
         if let Some(account_id) = codex_account_id {
             if let Ok(value) = HeaderValue::from_str(&account_id) {
@@ -1444,6 +1484,8 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                             first_output_ms: outcome.first_output_ms,
                             response_created_ms: outcome.response_created_ms,
                             first_text_ms: outcome.first_text_ms,
+                            status: Some(outcome.status_code),
+                            fact_usage: outcome.fact_usage.clone(),
                             request_id: outcome_request_id.clone(),
                             attempt_id: format!("{}-r{}", outcome_request_id, attempt_index + 1),
                             provider: outcome_provider.name.to_string(),
@@ -1573,6 +1615,8 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     first_text_ms: collected_outcome
                         .as_ref()
                         .and_then(|v| v["first_text_ms"].as_f64()),
+                    status: Some(status.as_u16()),
+                    fact_usage: request_stat.fact_usage.clone(),
                     request_id: request_id.clone(),
                     attempt_id: format!("{}-r{}", request_id, attempt_index + 1),
                     provider: provider.name.to_string(),
@@ -1644,17 +1688,26 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     });
                     last_upstream_response = failure.response.take();
                 }
+                let refusal_attempt = failure.refusal.take();
+                let refusal_usage = refusal_attempt
+                    .as_ref()
+                    .map(|refusal| refusal.fact_usage.clone())
+                    .unwrap_or_default();
+                let is_model_refusal =
+                    model_refusal::RefusalRetry::is_refusal_reason(&failure.failure_reason);
                 state.persistence.record_channel(ChannelStat {
-                    terminal_kind: None,
+                    terminal_kind: is_model_refusal.then(|| "completed".into()),
                     failure_reason: Some(failure.failure_reason.clone()),
-                    response_completed: None,
+                    response_completed: is_model_refusal.then_some(true),
                     transport_timing: None,
                     duration_ms: Some(attempt_started.elapsed().as_secs_f64() * 1000.0),
                     first_output_ms: None,
                     response_created_ms: None,
                     first_text_ms: None,
+                    status: Some(failure.observed_status()),
+                    fact_usage: refusal_usage,
                     request_id: request_id.clone(),
-                    attempt_id: format!("{}-r{}", request_id, attempt_index + 1),
+                    attempt_id: attempt_id.clone(),
                     provider: provider.name.to_string(),
                     model: request_model.clone(),
                     upstream_model: original_model.clone(),
@@ -1717,7 +1770,51 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                         format!("{request_id}-r{}", attempt_index + 1),
                     );
                 }
-                let retryable = if payload_413.finished() {
+                let retryable = if let Some(captured) = refusal_attempt {
+                    let can_retry = auto_retry
+                        && !interactions
+                        && video_task_route.is_none()
+                        && !downstream_started.load(std::sync::atomic::Ordering::Acquire)
+                        && !headers.contains_key(crate::routing::planner::TARGET_PROVIDER_HEADER)
+                        && unknown_400.can_attempt(max_attempts);
+                    let stop_details = model_refusal::RefusalRetry::stop_details_summary(
+                        captured.stop_details.as_ref(),
+                    );
+                    crate::observability::request_trace::log(json!({
+                        "kind": "log",
+                        "fugue_table": "app_events",
+                        "source": "uni-api-ember",
+                        "event": "messages_model_refusal",
+                        "event_type": "messages_model_refusal",
+                        "severity": "info",
+                        "request_id": request_id,
+                        "trace_id": trace_id,
+                        "attempt_id": attempt_id,
+                        "provider": provider.name.as_ref(),
+                        "model": request_model,
+                        "actual_model": original_model,
+                        "path": path,
+                        "streaming": downstream_stream,
+                        "attempt_status_code": 200,
+                        "failure_reason": crate::protocols::messages::MODEL_REFUSAL,
+                        "stop_details": stop_details,
+                        "input_tokens": captured.fact_usage.input,
+                        "output_tokens": captured.fact_usage.output,
+                        "cache_read_tokens": captured.fact_usage.cache_read,
+                        "cache_write_tokens": captured.fact_usage.cache_write,
+                        "cache_write_1h_tokens": captured.fact_usage.cache_write_1h,
+                        "retrying": can_retry,
+                    }));
+                    let allow = refusal_retry.record_refusal(
+                        captured,
+                        provider.name.to_string(),
+                        original_model.clone(),
+                        attempt_id.clone(),
+                        attempt_started.elapsed().as_millis(),
+                        can_retry,
+                    );
+                    unknown_400.failure(allow, false)
+                } else if payload_413.finished() {
                     false
                 } else if failure.wire_http_413() {
                     unknown_400.failure(false, false);
@@ -1751,6 +1848,68 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         }
     }
 
+    if let Some(saved) = refusal_retry.take_saved() {
+        let fact_usage = saved.captured.fact_usage.clone();
+        let stop_details =
+            model_refusal::RefusalRetry::stop_details_summary(saved.captured.stop_details.as_ref());
+        let provider_name = saved.provider.clone();
+        let upstream_model = saved.upstream_model.clone();
+        let source_attempt_id = saved.attempt_id.clone();
+        let upstream_ms = saved.attempt_ms;
+        let response = saved.into_response();
+        let final_facts = crate::observability::outcome::FinalFacts {
+            terminal: crate::observability::outcome::TerminalKind::Completed,
+            response_completed: Some(true),
+            business_committed: Some(true),
+            upstream_http_status: Some(200),
+            downstream_http_status: Some(response.status().as_u16()),
+            semantic_status: 200,
+        };
+        state.persistence.record_request(RequestStat {
+            request_type: context.facts.log_request_type(),
+            requested_service_tier: context.facts.log_service_tier(),
+            fact_usage,
+            terminal_kind: Some(final_facts.terminal.label().into()),
+            response_completed: Some(true),
+            provider: provider_name,
+            upstream_model,
+            is_flagged: false,
+            failure_reason: Some(crate::protocols::messages::MODEL_REFUSAL.into()),
+            status: response.status().as_u16(),
+            stream: input
+                .payload
+                .as_ref()
+                .and_then(|v| v.get("stream"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            request_id,
+            trace_id,
+            endpoint: path,
+            client_ip,
+            process_time: started.elapsed().as_secs_f64(),
+            model: request_model,
+            api_key,
+            prompt_price,
+            completion_price,
+            timing_spans: json!({
+                "runtime": "rust",
+                "snapshot_revision": snapshot_revision,
+                "route_group_id": route_group_id,
+                "routing_revision": routing_revision,
+                "final_facts": final_facts,
+                "terminal": "model_refusal_fallback",
+                "served_from_saved_refusal": true,
+                "refusal_attempt_id": source_attempt_id,
+                "stop_details": stop_details,
+                "unknown_400_retry_used": unknown_400.used(),
+                "attempt_count": dispatched,
+                "upstream_ms": upstream_ms,
+            })
+            .to_string(),
+            ..RequestStat::default()
+        });
+        return response;
+    }
     let response =
         last_upstream_response.unwrap_or_else(|| public_final_error(last_status, &last_detail));
     let mut final_facts =
@@ -1866,6 +2025,7 @@ pub(crate) struct AttemptFailure {
     pub(crate) detail: String,
     pub(crate) upstream_url: String,
     pub(crate) response: Option<Response<Body>>,
+    pub(crate) refusal: Option<crate::protocols::messages::CapturedRefusal>,
 }
 
 impl AttemptFailure {
@@ -1876,6 +2036,7 @@ impl AttemptFailure {
             detail: crate::protocols::chat::MISSING_TOOL_CALL_DETAIL.into(),
             upstream_url,
             response: None,
+            refusal: None,
         }
     }
 
@@ -1892,7 +2053,9 @@ impl AttemptFailure {
     fn observed_status(&self) -> u16 {
         if matches!(
             self.failure_reason.as_str(),
-            "upstream_400_sse" | crate::protocols::gemini::grounding::MISSING
+            "upstream_400_sse"
+                | crate::protocols::gemini::grounding::MISSING
+                | crate::protocols::messages::MODEL_REFUSAL
         ) {
             200
         } else if self
@@ -1920,6 +2083,15 @@ impl AttemptFailure {
         auto_retry: bool,
         upstream_model: Option<&str>,
     ) -> crate::routing::types::ProviderFailurePolicy {
+        if self.failure_reason == crate::protocols::messages::MODEL_REFUSAL {
+            return crate::routing::types::ProviderFailurePolicy {
+                status: StatusCode::OK.as_u16(),
+                retryable: auto_retry,
+                request_scoped: true,
+                provider_model_unavailable: false,
+                force_quota_cooldown: false,
+            };
+        }
         let mut policy = classify_provider_failure(
             self.status.as_u16(),
             &self.detail,
@@ -1979,6 +2151,7 @@ async fn prepare_upstream_attempt(
             detail: "Invalid upstream URL".into(),
             upstream_url: prepared.url,
             response: None,
+            refusal: None,
         });
     }
     let snapshot = state
@@ -1991,6 +2164,7 @@ async fn prepare_upstream_attempt(
             detail: "Runtime configuration is not ready".into(),
             upstream_url: prepared.url.clone(),
             response: None,
+            refusal: None,
         })?;
     let role = crate::routing::access::extract_api_key(incoming_headers)
         .and_then(|key| snapshot.api_keys.get(&key))
@@ -2045,6 +2219,7 @@ async fn prepare_upstream_attempt(
         detail: error,
         upstream_url: prepared.url.clone(),
         response: None,
+        refusal: None,
     })?;
     // The resolved policy is also returned by the control-plane preview. Never
     // infer a second, hidden total timeout from model_timeout or the endpoint.
@@ -2063,6 +2238,7 @@ async fn prepare_upstream_attempt(
                 detail: error,
                 upstream_url: prepared.url.clone(),
                 response: None,
+                refusal: None,
             })?;
         prepared.headers.insert(
             "authorization",
@@ -2072,6 +2248,7 @@ async fn prepare_upstream_attempt(
                 detail: "Vertex OAuth token is not a valid header value".into(),
                 upstream_url: prepared.url.clone(),
                 response: None,
+                refusal: None,
             })?,
         );
     }
@@ -2103,6 +2280,7 @@ async fn prepare_upstream_attempt(
                     detail: error.message,
                     upstream_url: prepared.url.clone(),
                     response: None,
+                    refusal: None,
                 })?;
             request.body(reqwest::Body::wrap_stream(body.into_data_stream()))
         }
@@ -2121,6 +2299,7 @@ async fn prepare_upstream_attempt(
                     detail,
                     upstream_url: prepared.url.clone(),
                     response: None,
+                    refusal: None,
                 })?,
         ),
         AttemptBody::DashscopeTranscription {
@@ -2146,6 +2325,7 @@ async fn prepare_upstream_attempt(
                 detail,
                 upstream_url: prepared.url.clone(),
                 response: None,
+                refusal: None,
             })?;
             let mut request = client
                 .request(prepared.method.clone(), &prepared.url)
@@ -2163,6 +2343,7 @@ async fn prepare_upstream_attempt(
         detail: upstream_error::transport_reason(&error).into(),
         upstream_url: prepared.url.clone(),
         response: None,
+        refusal: None,
     })?;
     Ok(ReadyUpstreamAttempt {
         attempt: prepared,
@@ -2223,6 +2404,7 @@ async fn dispatch_upstream_attempt(
         detail: "Upstream response headers timed out".into(),
         upstream_url: prepared.url.clone(),
         response: None,
+        refusal: None,
     })?
     .output
     .map_err(|error| AttemptFailure {
@@ -2231,6 +2413,7 @@ async fn dispatch_upstream_attempt(
         detail: upstream_error::transport_reason(&error).into(),
         upstream_url: prepared.url.clone(),
         response: None,
+        refusal: None,
     })?;
     if let Some(dispatch) = &prepared.dispatch {
         dispatch.billing.headers(
@@ -2267,6 +2450,7 @@ async fn dispatch_upstream_attempt(
                 detail: "Upstream does not support Google Search grounding".into(),
                 upstream_url: prepared.url,
                 response: None,
+                refusal: None,
             });
         }
         if compaction
@@ -2278,6 +2462,7 @@ async fn dispatch_upstream_attempt(
                 detail: "compaction_unsupported: upstream does not support this request".into(),
                 upstream_url: prepared.url,
                 response: None,
+                refusal: None,
             });
         }
         let output = upstream_failure_response(status, &headers);
@@ -2287,6 +2472,7 @@ async fn dispatch_upstream_attempt(
             detail: truncate_detail(&detail),
             upstream_url: prepared.url,
             response: Some(output),
+            refusal: None,
         });
     }
     if compaction {
@@ -2310,6 +2496,7 @@ async fn dispatch_upstream_attempt(
                 detail: detail.into(),
                 upstream_url: prepared.url.clone(),
                 response: None,
+                refusal: None,
             })?;
             (payload, Some(outcome))
         } else if prepared.upstream_stream {
@@ -2330,6 +2517,7 @@ async fn dispatch_upstream_attempt(
                 detail: failure.detail,
                 upstream_url: prepared.url.clone(),
                 response: None,
+                refusal: None,
             })?;
             (done.payload, Some(done.outcome))
         } else {
@@ -2345,6 +2533,7 @@ async fn dispatch_upstream_attempt(
                 detail: "compaction_stream_failed: failed reading response".into(),
                 upstream_url: prepared.url.clone(),
                 response: None,
+                refusal: None,
             })?;
             let payload: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
             crate::protocols::responses::compaction::validate_response(
@@ -2358,6 +2547,7 @@ async fn dispatch_upstream_attempt(
                 detail,
                 upstream_url: prepared.url.clone(),
                 response: None,
+                refusal: None,
             })?;
             (payload, None)
         };
@@ -2405,6 +2595,7 @@ async fn dispatch_upstream_attempt(
                 detail: "Interactions upstream did not return an event stream".into(),
                 upstream_url: prepared.url,
                 response: None,
+                refusal: None,
             });
         }
         let mut translation = crate::protocols::interactions::observe_stream(
@@ -2456,6 +2647,7 @@ async fn dispatch_upstream_attempt(
             detail: failure.detail,
             upstream_url: prepared.url.clone(),
             response: None,
+            refusal: None,
         })?;
         collected_outcome = Some(done.outcome);
         Some(done.payload)
@@ -2482,6 +2674,7 @@ async fn dispatch_upstream_attempt(
             detail: failure.detail,
             upstream_url: prepared.url.clone(),
             response: None,
+            refusal: None,
         })?;
         translation
             .response
@@ -2512,8 +2705,9 @@ async fn dispatch_upstream_attempt(
             .is_some_and(|v| v.contains("text/event-stream"))
         {
             let guarded_chat = endpoint == "/v1/chat/completions";
-            // Chat routing is finalized by the stream outcome, not HTTP headers.
-            if !guarded_chat {
+            let guarded_messages = endpoint == "/v1/messages";
+            // Guarded stream routing is finalized after pre-commit inspection, not HTTP headers.
+            if !guarded_chat && !guarded_messages {
                 state
                     .runtime
                     .reset_route_failure(provider, &prepared.original_model)
@@ -2541,7 +2735,48 @@ async fn dispatch_upstream_attempt(
                     detail: failure.detail,
                     upstream_url: prepared.url.clone(),
                     response: None,
+                    refusal: None,
                 })?;
+            } else if guarded_messages {
+                match crate::protocols::messages::preflight(
+                    translation,
+                    positive_duration(timeouts.first_byte)
+                        .map(|duration| tokio::time::Instant::from_std(send_started + duration)),
+                )
+                .await
+                .map_err(|failure| AttemptFailure {
+                    failure_reason: precommit_reason(failure.failure_reason),
+                    status: StatusCode::from_u16(failure.status_code)
+                        .unwrap_or(StatusCode::BAD_GATEWAY),
+                    detail: failure.detail,
+                    upstream_url: prepared.url.clone(),
+                    response: None,
+                    refusal: None,
+                })? {
+                    crate::protocols::messages::PreflightOutcome::Commit(committed) => {
+                        state
+                            .runtime
+                            .reset_route_failure(provider, &prepared.original_model)
+                            .await;
+                        translation = committed;
+                    }
+                    crate::protocols::messages::PreflightOutcome::Refusal(captured) => {
+                        if let Some(dispatch) = &prepared.dispatch {
+                            dispatch
+                                .billing
+                                .refusal(captured.stop_details.as_ref(), &captured.fact_usage);
+                        }
+                        return Err(AttemptFailure {
+                            failure_reason: crate::protocols::messages::MODEL_REFUSAL.into(),
+                            status: StatusCode::OK,
+                            detail: "Upstream model returned stop_reason=refusal before output"
+                                .into(),
+                            upstream_url: prepared.url.clone(),
+                            response: None,
+                            refusal: Some(captured),
+                        });
+                    }
+                }
             }
             translation
                 .response
@@ -2632,6 +2867,7 @@ async fn dispatch_upstream_attempt(
                     detail: failure.detail,
                     upstream_url: prepared.url.clone(),
                     response: None,
+                    refusal: None,
                 })?
             } else {
                 provider_stream::translate(
@@ -2662,6 +2898,7 @@ async fn dispatch_upstream_attempt(
                 detail: failure.detail,
                 upstream_url: prepared.url.clone(),
                 response: None,
+                refusal: None,
             })?;
         }
         if required_tool.is_some()
@@ -2684,6 +2921,7 @@ async fn dispatch_upstream_attempt(
                 detail: failure.detail,
                 upstream_url: prepared.url.clone(),
                 response: None,
+                refusal: None,
             })?;
         }
         if translated_interactions && !prepared.downstream_stream {
@@ -2693,6 +2931,7 @@ async fn dispatch_upstream_attempt(
                 detail,
                 upstream_url: prepared.url.clone(),
                 response: None,
+                refusal: None,
             };
             let result = crate::protocols::interactions::collect_translated(
                 translation.response.into_body(),
@@ -2778,6 +3017,7 @@ async fn dispatch_upstream_attempt(
             detail: format!("Read upstream response failed: {error}"),
             upstream_url: prepared.url.clone(),
             response: None,
+            refusal: None,
         })?;
         let parsed = serde_json::from_slice::<Value>(&body).ok();
         if let Some(required) = required_tool {
@@ -2791,6 +3031,7 @@ async fn dispatch_upstream_attempt(
                     detail: truncate_detail(&error.to_string()),
                     upstream_url: prepared.url,
                     response: None,
+                    refusal: None,
                 });
             }
             if !parsed
@@ -2831,6 +3072,7 @@ async fn dispatch_upstream_attempt(
                     detail: "Interactions upstream did not return a JSON object".into(),
                     upstream_url: prepared.url,
                     response: None,
+                    refusal: None,
                 });
             };
             let usage = crate::protocols::interactions::Usage::read(value.get("usage"));
@@ -2886,6 +3128,7 @@ async fn dispatch_upstream_attempt(
             detail: format!("Read upstream response failed: {error}"),
             upstream_url: prepared.url.clone(),
             response: None,
+            refusal: None,
         })?;
         serde_json::from_slice::<Value>(&bytes)
             .unwrap_or_else(|_| json!({"text":String::from_utf8_lossy(&bytes)}))
@@ -2902,6 +3145,7 @@ async fn dispatch_upstream_attempt(
             detail: format!("Read upstream response failed: {error}"),
             upstream_url: prepared.url.clone(),
             response: None,
+            refusal: None,
         })?;
         serde_json::from_slice::<Value>(&bytes).map_err(|error| AttemptFailure {
             failure_reason: "protocol_error".into(),
@@ -2909,6 +3153,7 @@ async fn dispatch_upstream_attempt(
             detail: format!("Decode upstream response failed: {error}"),
             upstream_url: prepared.url.clone(),
             response: None,
+            refusal: None,
         })?
     };
     if upstream_error::is_error(&upstream) {
@@ -2918,6 +3163,7 @@ async fn dispatch_upstream_attempt(
             detail: truncate_detail(&upstream.to_string()),
             upstream_url: prepared.url,
             response: None,
+            refusal: None,
         });
     }
     if prepared.require_grounding && !crate::protocols::gemini::grounding::has_result(&upstream) {
@@ -2927,6 +3173,7 @@ async fn dispatch_upstream_attempt(
             detail: "Upstream did not return a search summary with grounding sources".into(),
             upstream_url: prepared.url,
             response: None,
+            refusal: None,
         });
     }
     if prepared.adapter == ResponseAdapter::ResponsesToChat {
@@ -2943,6 +3190,7 @@ async fn dispatch_upstream_attempt(
         detail: detail.into(),
         upstream_url: prepared.url.clone(),
         response: None,
+        refusal: None,
     };
     let mut translated_reason = None;
     let summaries: Vec<String> = if compat.is_some_and(|options| options.summaries) {
@@ -2992,6 +3240,7 @@ async fn dispatch_upstream_attempt(
                 .to_owned(),
             upstream_url: prepared.url.clone(),
             response: None,
+            refusal: None,
         });
     }
     let fact_usage = crate::observability::usage::FactUsage::from_usage(
@@ -3018,6 +3267,7 @@ async fn dispatch_upstream_attempt(
                 detail: error.detail,
                 upstream_url: prepared.url.clone(),
                 response: None,
+                refusal: None,
             })?;
             if prepared.require_grounding {
                 let message = &mut normalized["choices"][0]["message"];
@@ -3037,6 +3287,7 @@ async fn dispatch_upstream_attempt(
                             .into(),
                         upstream_url: prepared.url,
                         response: None,
+                        refusal: None,
                     });
                 }
                 message["annotations"] = json!(annotations);
@@ -3079,6 +3330,7 @@ async fn dispatch_upstream_attempt(
             detail: crate::protocols::chat::UNDECLARED_TOOL_CALL_DETAIL.into(),
             upstream_url: prepared.url,
             response: None,
+            refusal: None,
         });
     }
     if required_tool.is_some_and(|required| !required.response_satisfies(&normalized)) {
@@ -3158,6 +3410,7 @@ async fn dispatch_upstream_attempt(
             detail: "Gemini returned no usable response content or tool calls".into(),
             upstream_url: prepared.url,
             response: None,
+            refusal: None,
         });
     }
     if matches!(
