@@ -138,6 +138,7 @@ async fn native_route_for_test(provider: Arc<Provider>, max_attempts: usize) -> 
         request_body_bytes: 64,
         cursor: 0,
         max_attempts,
+        access_programs_rejected: Default::default(),
         hedging: HedgingConfig::default(),
         attempt_contexts: HashMap::new(),
         history_repair_attempted: false,

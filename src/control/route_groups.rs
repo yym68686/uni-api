@@ -19,6 +19,8 @@ pub(crate) struct Routing {
     groups: BTreeMap<String, Group>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     legacy_names: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    access_programs_groups: BTreeSet<String>,
     #[serde(default)]
     keys: BTreeMap<String, Key>,
     #[serde(default)]
@@ -84,6 +86,11 @@ enum Action {
         model: String,
         name: String,
     },
+    SetGroupAccessPrograms {
+        id: String,
+        model: String,
+        enabled: bool,
+    },
     CreateKey {
         name: String,
     },
@@ -136,6 +143,7 @@ impl Routing {
     pub(crate) fn is_empty(&self) -> bool {
         self.groups.is_empty()
             && self.legacy_names.is_empty()
+            && self.access_programs_groups.is_empty()
             && self.keys.is_empty()
             && self.last_operation.is_empty()
     }
@@ -284,6 +292,22 @@ impl Routing {
             return None;
         }
         key.models.get(model)?.as_deref()
+    }
+
+    pub(crate) fn require_access_programs(&self, token: &str, model: &str) -> bool {
+        if self.access_programs_groups.is_empty() {
+            return false;
+        }
+        let key_id = crate::routing::catalog::key_id(token);
+        match self.keys.get(&key_id) {
+            Some(key) if key.disabled_models.contains(model) => false,
+            Some(key) if key.models.contains_key(model) => key.models[model]
+                .as_ref()
+                .is_some_and(|id| self.access_programs_groups.contains(id)),
+            _ => self
+                .access_programs_groups
+                .contains(&legacy_group_id(&key_id, model)),
+        }
     }
 
     pub(crate) fn revision(&self) -> Option<&str> {
@@ -593,7 +617,8 @@ fn public(base: &Snapshot, snapshot: &Snapshot, controls: &Controls) -> Value {
         .collect();
     let mut groups: Vec<_> = routing.groups.iter().map(|(id, group)| {
         let mut value = json!({
-            "id":id, "name":group.name, "model":group.model, "channels":group.channels, "disabled":group.disabled
+            "id":id, "name":group.name, "model":group.model, "channels":group.channels, "disabled":group.disabled,
+            "require_access_programs":routing.access_programs_groups.contains(id)
         });
         // Freezing a group stops it following a Key's live routes. Its ID still
         // records its origin, which need not be the Key currently using it.
@@ -630,7 +655,8 @@ fn public(base: &Snapshot, snapshot: &Snapshot, controls: &Controls) -> Value {
             models.insert(model, Some(group_id.clone()));
             groups.push(json!({
                 "id":group_id, "name":group.name, "model":group.model, "channels":group.channels,
-                "disabled":group.disabled, "legacy_key_id":id, "source_key_id":id
+                "disabled":group.disabled, "legacy_key_id":id, "source_key_id":id,
+                "require_access_programs":routing.access_programs_groups.contains(&group_id)
             }));
         }
         let imported: BTreeMap<_, _> = owned
@@ -847,6 +873,27 @@ impl GatewayRuntime {
                     return Err(bad("Routing group not found"));
                 }
             }
+            Action::SetGroupAccessPrograms { id, model, enabled } => {
+                let exists = if let Some(group) = next.groups.get(&id) {
+                    group.model == model
+                } else {
+                    snapshot.api_keys.values().any(|caller| {
+                        let owner = crate::routing::catalog::key_id(&caller.token);
+                        id == legacy_group_id(&owner, &model)
+                            && !next.keys.get(&owner).is_some_and(|key| key.deleted)
+                            && defaults(&base, &snapshot, &controls, caller, &owner)
+                                .contains_key(&model)
+                    })
+                };
+                if !exists {
+                    return Err(bad("Routing group not found"));
+                }
+                if enabled {
+                    next.access_programs_groups.insert(id);
+                } else {
+                    next.access_programs_groups.remove(&id);
+                }
+            }
             Action::RemoveGroup { id } => {
                 if next.keys.values().any(|key| {
                     key.models
@@ -858,6 +905,7 @@ impl GatewayRuntime {
                 if next.groups.remove(&id).is_none() {
                     return Err(bad("Routing group not found"));
                 }
+                next.access_programs_groups.remove(&id);
             }
             Action::CreateKey { name } => {
                 if !valid_label(&name, 100) {
@@ -1083,6 +1131,44 @@ mod tests {
         runtime
             .change_route_groups(&headers, serde_json::from_value(change).unwrap())
             .await
+    }
+
+    #[tokio::test]
+    async fn access_programs_setting_preserves_the_legacy_route() {
+        let gateway = fixture().await;
+        let owner = key_id("caller-a");
+        let id = legacy_group_id(&owner, "m");
+        let change = |enabled| {
+            json!({
+                "action":"set_group_access_programs","id":id,"model":"m","enabled":enabled,
+            })
+        };
+        let view = mutate(&gateway, "enable-access-programs", change(true))
+            .await
+            .unwrap();
+        let group = view["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == id)
+            .unwrap();
+        assert_eq!(group["channels"], json!(["second", "first"]));
+        assert_eq!(group["legacy_key_id"], owner);
+        assert_eq!(group["require_access_programs"], true);
+        {
+            let controls = gateway.channel_controls.read().await;
+            let restored: Routing =
+                serde_json::from_value(serde_json::to_value(&*controls.routing).unwrap()).unwrap();
+            assert!(!restored.explicit(&owner, "m"));
+            assert!(restored.require_access_programs("caller-a", "m"));
+            assert!(!restored.require_access_programs("caller-b", "m"));
+        }
+        mutate(&gateway, "disable-access-programs", change(false))
+            .await
+            .unwrap();
+        let controls = gateway.channel_controls.read().await;
+        assert!(!controls.routing.require_access_programs("caller-a", "m"));
+        assert!(!controls.routing.explicit(&owner, "m"));
     }
 
     #[tokio::test]

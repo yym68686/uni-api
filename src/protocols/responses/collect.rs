@@ -55,6 +55,15 @@ impl Collector {
             .processor
             .process(frame, &mut self.stats)
             .map_err(|e| self.error(502, "protocol_error", e))?;
+        if event.access_programs_empty {
+            let mut failure = self.error(
+                502,
+                "protocol_error",
+                super::processor::EMPTY_ACCESS_PROGRAMS_DETAIL.into(),
+            );
+            failure.outcome["failure_reason"] = super::processor::EMPTY_ACCESS_PROGRAMS.into();
+            return Err(failure);
+        }
         let Some(terminal) = event.terminal else {
             self.committed |= event.commits;
             return Ok(None);
@@ -118,6 +127,7 @@ pub(crate) async fn collect(
     idle: Option<Duration>,
     normalize_ids: bool,
     compaction: bool,
+    require_access_programs: bool,
 ) -> Result<Collected, CollectionFailure> {
     let mut collector = Collector {
         processor: ResponsesProcessor::new("real_output".into(), normalize_ids),
@@ -128,6 +138,7 @@ pub(crate) async fn collect(
     if compaction {
         collector.processor.require_compaction();
     }
+    collector.processor.require_access_programs = require_access_programs;
     collector.stats.started_at = started;
     if !response
         .headers()

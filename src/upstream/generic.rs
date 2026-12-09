@@ -488,6 +488,7 @@ pub(crate) fn spawn_generic_hedge_attempt(
             plan.ready,
             &endpoint,
             Some(&trigger),
+            false,
         )
         .await
         {
@@ -963,6 +964,14 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         input.payload.as_ref().and_then(Value::as_object),
         &path,
     ) == Some("compaction");
+    let require_access_programs = path == "/v1/responses"
+        && !compaction_request
+        && !headers.contains_key(crate::routing::planner::TARGET_PROVIDER_HEADER)
+        && context
+            .snapshot
+            .routing
+            .require_access_programs(&api_key, &request_model);
+    let mut access_programs_rejected = HashSet::new();
     let mut compaction_visited = HashSet::new();
     let mut search_incompatible = HashSet::new();
     let providers = &route.providers;
@@ -987,7 +996,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         || (!payload_413.active()
             && (cursor < scan_limit || cache_fallback.is_some())
             && (!compaction_request || cursor < providers.len())))
-        && unknown_400.can_attempt(max_attempts)
+        && unknown_400.can_attempt(max_attempts.saturating_add(access_programs_rejected.len()))
     {
         let attempt_index = cursor;
         let cache_last_resort = !payload_413.active() && cursor >= scan_limit;
@@ -999,6 +1008,16 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
             providers[route.candidate_index(attempt_index, providers.len())].clone()
         };
         cursor += 1;
+        if access_programs_rejected.contains(provider.name.as_ref()) {
+            routing_trace.skipped(
+                attempt_index,
+                &provider,
+                "",
+                crate::protocols::responses::processor::EMPTY_ACCESS_PROGRAMS,
+                None,
+            );
+            continue;
+        }
         if !state
             .runtime
             .channel_enabled(&api_key, &request_model, &provider.name)
@@ -1310,7 +1329,16 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
             "started",
             None,
         );
-        match dispatch_upstream_attempt(&state, &provider, ready, &path, None).await {
+        match dispatch_upstream_attempt(
+            &state,
+            &provider,
+            ready,
+            &path,
+            None,
+            require_access_programs,
+        )
+        .await
+        {
             Ok(success) => {
                 let AttemptSuccess {
                     response,
@@ -1656,6 +1684,11 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
             }
             Err(mut failure) => {
                 upstream_failed = true;
+                if failure.failure_reason
+                    == crate::protocols::responses::processor::EMPTY_ACCESS_PROGRAMS
+                {
+                    access_programs_rejected.insert(provider.name.clone());
+                }
                 if strict_search
                     && crate::protocols::gemini::grounding::retryable(&failure.failure_reason)
                 {
@@ -2056,6 +2089,7 @@ impl AttemptFailure {
             "upstream_400_sse"
                 | crate::protocols::gemini::grounding::MISSING
                 | crate::protocols::messages::MODEL_REFUSAL
+                | crate::protocols::responses::processor::EMPTY_ACCESS_PROGRAMS
         ) {
             200
         } else if self
@@ -2083,6 +2117,15 @@ impl AttemptFailure {
         auto_retry: bool,
         upstream_model: Option<&str>,
     ) -> crate::routing::types::ProviderFailurePolicy {
+        if self.failure_reason == crate::protocols::responses::processor::EMPTY_ACCESS_PROGRAMS {
+            return crate::routing::types::ProviderFailurePolicy {
+                status: 502,
+                retryable: true,
+                request_scoped: true,
+                provider_model_unavailable: false,
+                force_quota_cooldown: false,
+            };
+        }
         if self.failure_reason == crate::protocols::messages::MODEL_REFUSAL {
             return crate::routing::types::ProviderFailurePolicy {
                 status: StatusCode::OK.as_u16(),
@@ -2123,7 +2166,7 @@ pub(crate) async fn send_attempt(
     let ready =
         prepare_upstream_attempt(state, provider, prepared, incoming_headers, endpoint, None)
             .await?;
-    dispatch_upstream_attempt(state, provider, ready, endpoint, None).await
+    dispatch_upstream_attempt(state, provider, ready, endpoint, None, false).await
 }
 
 struct ReadyUpstreamAttempt {
@@ -2360,6 +2403,7 @@ async fn dispatch_upstream_attempt(
     ready: ReadyUpstreamAttempt,
     endpoint: &str,
     hedge_trigger: Option<&HedgeTrigger<usize>>,
+    require_access_programs: bool,
 ) -> Result<AttemptSuccess, AttemptFailure> {
     let ReadyUpstreamAttempt {
         attempt: prepared,
@@ -2506,6 +2550,7 @@ async fn dispatch_upstream_attempt(
                 positive_duration(timeouts.idle),
                 false,
                 true,
+                false,
             )
             .await
             .map_err(|failure| AttemptFailure {
@@ -2632,10 +2677,15 @@ async fn dispatch_upstream_attempt(
             positive_duration(timeouts.idle),
             false,
             false,
+            require_access_programs,
         )
         .await
         .map_err(|failure| AttemptFailure {
-            failure_reason: if failure.outcome["retry_allowed"] == false {
+            failure_reason: if failure.outcome["failure_reason"]
+                == crate::protocols::responses::processor::EMPTY_ACCESS_PROGRAMS
+            {
+                crate::protocols::responses::processor::EMPTY_ACCESS_PROGRAMS
+            } else if failure.outcome["retry_allowed"] == false {
                 "stream_collection_after_output"
             } else if crate::routing::unknown_400::upstream_outcome(&failure.outcome) {
                 "upstream_400_sse"
@@ -2666,6 +2716,7 @@ async fn dispatch_upstream_attempt(
             positive_duration(timeouts.first_byte).map(|duration| started + duration),
             positive_duration(timeouts.idle),
             responses_policy.clone(),
+            require_access_programs,
         )
         .await
         .map_err(|failure| AttemptFailure {
@@ -3517,6 +3568,7 @@ async fn collect_prompt_compaction(
             response,
             started,
             positive_duration(idle),
+            false,
             false,
             false,
         )

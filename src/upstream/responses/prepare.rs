@@ -345,6 +345,7 @@ pub async fn prepare_request(
         request_body_bytes: observation.body_bytes,
         cursor: 0,
         max_attempts,
+        access_programs_rejected: Default::default(),
         hedging,
         attempt_contexts: HashMap::new(),
         history_repair_attempted: false,

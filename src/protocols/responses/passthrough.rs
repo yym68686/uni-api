@@ -91,6 +91,13 @@ impl Observer {
                 .processor
                 .process(frame, &mut self.stats)
                 .map_err(|detail| failure("protocol_error", 502, detail))?;
+            if event.access_programs_empty {
+                return Err(failure(
+                    super::processor::EMPTY_ACCESS_PROGRAMS,
+                    502,
+                    super::processor::EMPTY_ACCESS_PROGRAMS_DETAIL,
+                ));
+            }
             if self.policy.normalize_ids {
                 if let Some(wire) = &event.wire {
                     self.wire.extend_from_slice(wire);
@@ -251,6 +258,7 @@ pub(crate) async fn prepare(
     deadline: Option<Instant>,
     idle: Option<Duration>,
     policy: ResponseStreamPolicy,
+    require_access_programs: bool,
 ) -> Result<Translation, PrecommitFailure> {
     if !response
         .headers()
@@ -277,6 +285,7 @@ pub(crate) async fn prepare(
     let mut upstream = Box::pin(upstream_chunks(response, idle));
     let max_precommit_bytes = policy.max_precommit_bytes;
     let mut observer = Observer::new(started, policy);
+    observer.processor.require_access_programs = require_access_programs;
     let mut retained = BytesMut::new();
     let mut size = 0usize;
     loop {

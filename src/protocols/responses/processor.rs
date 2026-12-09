@@ -15,6 +15,10 @@ use bytes::Bytes;
 use memchr::memmem;
 use serde_json::Value;
 
+pub(crate) const EMPTY_ACCESS_PROGRAMS: &str = "empty_access_programs";
+pub(crate) const EMPTY_ACCESS_PROGRAMS_DETAIL: &str =
+    "Responses first SSE data event has no access programs";
+
 #[derive(Debug)]
 pub(crate) struct ProcessedEvent {
     pub(crate) hold: bool,
@@ -24,12 +28,14 @@ pub(crate) struct ProcessedEvent {
     pub(crate) reasoning_progress: bool,
     pub(crate) canonical_keepalive: bool,
     pub(crate) terminal: Option<Terminal>,
+    pub(crate) access_programs_empty: bool,
 }
 
 pub(crate) struct ResponsesProcessor {
     pub(crate) compaction: Option<super::compaction::CompactionValidator>,
     pub(crate) commit_policy: String,
     pub(crate) normalizer: Option<ResponsesItemIdNormalizer>,
+    pub(crate) require_access_programs: bool,
 }
 
 impl ResponsesProcessor {
@@ -42,6 +48,7 @@ impl ResponsesProcessor {
             compaction: None,
             commit_policy,
             normalizer: normalize_ids.then(ResponsesItemIdNormalizer::default),
+            require_access_programs: false,
         }
     }
 
@@ -70,6 +77,7 @@ impl ResponsesProcessor {
                     reasoning_progress: false,
                     canonical_keepalive: false,
                     terminal: None,
+                    access_programs_empty: false,
                 });
             }
             return Ok(ProcessedEvent {
@@ -80,6 +88,7 @@ impl ResponsesProcessor {
                 reasoning_progress: false,
                 canonical_keepalive: true,
                 terminal: None,
+                access_programs_empty: false,
             });
         }
         let Some(data) = parsed.data else {
@@ -91,6 +100,7 @@ impl ResponsesProcessor {
                 reasoning_progress: false,
                 canonical_keepalive: false,
                 terminal: None,
+                access_programs_empty: false,
             });
         };
         if data.trim() == "[DONE]" {
@@ -156,6 +166,16 @@ impl ResponsesProcessor {
             None
         };
         let canonical_keepalive = event_type == "keepalive" && is_canonical_keepalive(&payload);
+        let access_programs_empty = if self.require_access_programs && event_type != "keepalive" {
+            self.require_access_programs = false;
+            !matches!(terminal, Some(Terminal::SemanticFailure { .. }))
+                && payload
+                    .pointer("/response/access_programs")
+                    .and_then(Value::as_object)
+                    .is_none_or(|programs| programs.is_empty())
+        } else {
+            false
+        };
         stats.observe_semantic_output(&event_type, &payload);
         if self.compaction.is_none()
             && matches!(terminal, Some(Terminal::Completed | Terminal::Incomplete))
@@ -183,6 +203,7 @@ impl ResponsesProcessor {
             reasoning_progress,
             canonical_keepalive,
             terminal,
+            access_programs_empty,
         })
     }
 }

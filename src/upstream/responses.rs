@@ -8,6 +8,7 @@ use crate::protocols::responses::processor::inspect_terminal_frame;
 use crate::protocols::responses::processor::selective_rewrite_candidate;
 use crate::protocols::responses::processor::terminal_candidate;
 use crate::protocols::responses::processor::ResponsesProcessor;
+use crate::protocols::responses::processor::{EMPTY_ACCESS_PROGRAMS, EMPTY_ACCESS_PROGRAMS_DETAIL};
 use crate::protocols::sse::max_event_bytes;
 use crate::protocols::sse::SseDecoder;
 use crate::protocols::sse::SseFrame;
@@ -68,6 +69,8 @@ pub(crate) struct Plan {
     pub(crate) body: String,
     #[serde(default)]
     pub(crate) collect_stream: bool,
+    #[serde(default)]
+    pub(crate) require_access_programs: bool,
     #[serde(default)]
     pub(crate) compaction: bool,
     pub(crate) proxy: Option<String>,
@@ -717,6 +720,7 @@ async fn send_native_nonstream_attempt(
             positive_duration(plan.idle_timeout_seconds),
             plan.normalize_custom_tool_call_ids,
             plan.compaction,
+            plan.require_access_programs,
         )
         .await;
         headers.insert("content-type", HeaderValue::from_static("application/json"));
@@ -1028,6 +1032,11 @@ async fn preflight_attempt_with_trigger(
     }
 
     let mode = StreamMode::for_plan(&plan);
+    let require_access_programs = !plan.compaction
+        && plan.require_access_programs
+        && response_headers
+            .get("content-type")
+            .is_some_and(|value| value == "text/event-stream");
     stats.stream_mode = mode.as_str();
     let stream = Box::pin(response.bytes_stream());
     let mut active = ActiveAttempt {
@@ -1052,6 +1061,7 @@ async fn preflight_attempt_with_trigger(
         precommit_keepalive_sent: keepalive_already_sent,
         business_committed: false,
     };
+    active.processor.require_access_programs = require_access_programs;
 
     if plan.compaction {
         active.processor.require_compaction();
@@ -1060,7 +1070,7 @@ async fn preflight_attempt_with_trigger(
         return Ok(PreflightResult::Started(active));
     }
 
-    if active.mode == StreamMode::OpaqueRaw {
+    if active.mode == StreamMode::OpaqueRaw && !require_access_programs {
         active.commit_reason = "upstream_http_200";
         active.business_committed = true;
         return Ok(PreflightResult::Started(active));
@@ -1165,6 +1175,13 @@ fn process_preflight_frames_inner(
     let semantic_guard = precommit_semantic_guard(&active.plan);
     for frame in frames {
         let processed = active.processor.process(frame, &mut active.stats)?;
+        if processed.access_programs_empty {
+            return Ok(Some(PreflightResult::Retry(json!({
+                "kind":"protocol_error", "status_code":502, "upstream_status_code":active.status.as_u16(),
+                "failure_reason":EMPTY_ACCESS_PROGRAMS, "detail":EMPTY_ACCESS_PROGRAMS_DETAIL,
+                "committed":false
+            }))));
+        }
         if let Some(Terminal::SemanticFailure {
             event_type,
             payload,
@@ -1227,7 +1244,7 @@ fn process_preflight_frames_inner(
             active.business_committed = true;
             return Ok(Some(PreflightResult::Started(take_active(active)?)));
         }
-        if early_keepalive || synthetic_keepalive {
+        if (early_keepalive || synthetic_keepalive) && !active.processor.require_access_programs {
             if !started {
                 active.commit_reason = if synthetic_keepalive {
                     "response_created_keepalive"
@@ -2884,6 +2901,7 @@ mod tests {
             headers: HashMap::new(),
             body: "{}".into(),
             collect_stream: false,
+            require_access_programs: false,
             compaction: false,
             proxy: None,
             engine: engine.into(),
@@ -3213,6 +3231,51 @@ mod tests {
             .unwrap();
         let second = processor.process(delta, &mut stats).unwrap().wire.unwrap();
         assert!(String::from_utf8_lossy(&second).contains("ctc_abc"));
+    }
+
+    #[test]
+    fn access_programs_is_checked_before_any_stream_output() {
+        let created = b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"access_programs\":{}}}\n\n";
+        let next = b"event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"access_programs\":{\"cyber\":\"standard\"}}}\n\n";
+        let mut guarded = test_active("codex");
+        guarded.processor.require_access_programs = true;
+        let comments = guarded.decoder.feed(b": heartbeat\n\n").unwrap();
+        assert!(process_preflight_frames(&mut guarded, comments)
+            .unwrap()
+            .is_none());
+        let (head, tail) = created.split_at(created.len() - 1);
+        assert!(guarded.decoder.feed(head).unwrap().is_empty());
+        let frames = guarded.decoder.feed(&[tail, next].concat()).unwrap();
+        let Some(PreflightResult::Retry(outcome)) =
+            process_preflight_frames(&mut guarded, frames).unwrap()
+        else {
+            panic!("later SSE data must not override the first event");
+        };
+        assert_eq!(outcome["failure_reason"], EMPTY_ACCESS_PROGRAMS);
+        assert!(!guarded.business_committed);
+
+        let mut disabled = test_active("codex");
+        let frames = disabled.decoder.feed(created).unwrap();
+        assert!(matches!(
+            process_preflight_frames(&mut disabled, frames).unwrap(),
+            Some(PreflightResult::Started(_))
+        ));
+
+        let mut accepted = test_active("codex");
+        accepted.processor.require_access_programs = true;
+        let nonempty = std::str::from_utf8(created)
+            .unwrap()
+            .replace("{}", r#"{"cyber":"standard"}"#);
+        let frames = accepted
+            .decoder
+            .feed(&[nonempty.as_bytes(), created].concat())
+            .unwrap();
+        let Some(PreflightResult::Started(accepted)) =
+            process_preflight_frames(&mut accepted, frames).unwrap()
+        else {
+            panic!("a valid first SSE event must pass");
+        };
+        assert_eq!(accepted.buffered, [nonempty.into_bytes(), created.to_vec()]);
     }
 
     #[test]

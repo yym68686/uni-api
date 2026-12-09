@@ -22,6 +22,7 @@ use axum::http::{HeaderMap, HeaderValue, Response};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -83,6 +84,7 @@ pub struct ResponsesRoute {
     pub(crate) cursor: usize,
     pub(crate) max_attempts: usize,
     pub(crate) hedging: HedgingConfig,
+    pub(crate) access_programs_rejected: HashSet<String>,
     pub(crate) attempt_contexts: HashMap<String, NativeAttemptObservation>,
     pub(crate) history_repair_attempted: bool,
     pub(crate) pending_history_repair: Option<Plan>,
@@ -116,7 +118,19 @@ impl ResponsesRoute {
     }
 
     pub(crate) fn hedging_enabled(&self) -> bool {
-        self.request_type.as_deref() != Some("compaction") && self.hedging.active()
+        self.request_type.as_deref() != Some("compaction")
+            && !self.require_access_programs()
+            && self.hedging.active()
+    }
+
+    fn require_access_programs(&self) -> bool {
+        self.endpoint == "/v1/responses"
+            && self.request_type.as_deref() != Some("compaction")
+            && !self.request_headers.contains_key(TARGET_PROVIDER_HEADER)
+            && self
+                .snapshot
+                .routing
+                .require_access_programs(&self.api_key.token, &self.request_model)
     }
 
     pub(crate) fn hedge_slots(&self) -> usize {
@@ -169,9 +183,19 @@ impl ResponsesRoute {
         }
         let outcome = &classified;
         self.set_current_plan(&plan);
+        let empty_access_programs = outcome["failure_reason"] == super::EMPTY_ACCESS_PROGRAMS;
+        if empty_access_programs {
+            if let Some(name) = plan.provider_name.as_ref() {
+                self.access_programs_rejected.insert(name.clone());
+            }
+        }
         let retryable = self.record_failure(outcome).await;
         if self.payload_413.finished() {
             return false;
+        }
+        if empty_access_programs {
+            self.unknown_400.failure(false, false);
+            return self.has_attempts_remaining();
         }
         if crate::routing::payload_413::upstream_outcome(outcome) {
             let detail = outcome["body"]
@@ -332,7 +356,11 @@ impl ResponsesRoute {
                     .context
                     .route
                     .scan_limit(self.max_attempts, self.providers.len())
-            && (self.upstream_attempts < self.max_attempts || self.unknown_400.pending())
+            && (self.upstream_attempts
+                < self
+                    .max_attempts
+                    .saturating_add(self.access_programs_rejected.len())
+                || self.unknown_400.pending())
     }
 
     pub async fn next_plan(&mut self) -> Result<Option<Plan>, String> {
@@ -363,6 +391,19 @@ impl ResponsesRoute {
             let provider = self.providers[provider_index].clone();
             self.cursor += 1;
             self.routing_attempts = self.routing_attempts.saturating_add(1);
+            if self
+                .access_programs_rejected
+                .contains(provider.name.as_ref())
+            {
+                self.skip_candidate(
+                    attempt_number,
+                    &provider,
+                    "",
+                    super::EMPTY_ACCESS_PROGRAMS,
+                    None,
+                );
+                continue;
+            }
             if !self
                 .store
                 .channel_enabled(&self.api_key.token, &self.request_model, &provider.name)
@@ -609,6 +650,7 @@ impl ResponsesRoute {
                 headers,
                 body,
                 collect_stream,
+                require_access_programs: self.require_access_programs(),
                 compaction: self.request_type.as_deref() == Some("compaction"),
                 proxy: policy.proxy,
                 engine: engine.clone(),
@@ -719,7 +761,10 @@ impl ResponsesRoute {
         let compaction_failure = outcome["failure_reason"]
             .as_str()
             .is_some_and(|reason| reason.starts_with("compaction_"));
-        if !compaction_failure && (!policy.request_scoped || policy.force_quota_cooldown) {
+        if !compaction_failure
+            && outcome["failure_reason"] != super::EMPTY_ACCESS_PROGRAMS
+            && (!policy.request_scoped || policy.force_quota_cooldown)
+        {
             if let (Some(provider), Some(key), Some(original_model)) = (
                 self.last_provider.as_ref(),
                 self.last_provider_key.as_deref(),
@@ -1303,6 +1348,7 @@ pub(crate) fn metric_failure_reason(kind: &str, outcome: &Value) -> Option<Strin
         | "compaction_stream_failed"
         | "compaction_unsupported"
         | "empty_output"
+        | super::EMPTY_ACCESS_PROGRAMS
         | "invalid_responses_body"),
     ) = outcome["failure_reason"].as_str()
     {

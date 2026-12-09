@@ -317,7 +317,20 @@ pub async fn handle(state: AppState, request: Request, resource_wait: Duration) 
         keepalive_updates: None,
         downstream_started: Default::default(),
     };
-    if use_guarded_stream {
+    let inspect_access_programs = execution.path == "/v1/responses"
+        && !execution
+            .headers
+            .contains_key(crate::routing::planner::TARGET_PROVIDER_HEADER)
+        && crate::routing::filters::request_type_for_endpoint(
+            execution.input.payload.as_ref().and_then(Value::as_object),
+            &execution.path,
+        ) != Some("compaction")
+        && execution
+            .context
+            .snapshot
+            .routing
+            .require_access_programs(&execution.api_key, &execution.request_model);
+    if use_guarded_stream && !inspect_access_programs {
         let (tx, rx) = tokio::sync::watch::channel(None);
         execution.keepalive_updates = Some(tx);
         let downstream_started = execution.downstream_started.clone();
