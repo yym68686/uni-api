@@ -106,6 +106,16 @@ def history(endpoint, calls, reverse=True):
                          *(results[::-1] if reverse else results)]}
 
 
+def underscore_ordinal_history(endpoint, calls):
+    calls_with_underscores = copy.deepcopy(calls)
+    id_field = 'call_id' if endpoint.endswith('responses') else 'id'
+    for call in calls_with_underscores:
+        encoded, ordinal = call[id_field].rsplit('.', 1)
+        assert ordinal.isdigit()
+        call[id_field] = f'{encoded}_{ordinal}'
+    return history(endpoint, calls_with_underscores)
+
+
 def verify(binary):
     server = ThreadingHTTPServer(('127.0.0.1', 0), Upstream)
     server.hits, server.mode = [], 'calls'
@@ -168,6 +178,13 @@ def verify(binary):
                             assert wire[2]['parts'][i]['functionResponse'] == {
                                 'id': f'native-{i}', 'name': 'read', 'response': {'result': f'result-{i}'}}, wire
                         assert history(endpoint, calls) == original
+                        cases += 1
+                        underscored = underscore_ordinal_history(endpoint, calls)
+                        status, raw = call(endpoint, {**underscored, 'stream': stream})
+                        assert status == 200, (status, raw)
+                        if stream and endpoint.endswith('responses'):
+                            assert b'response.completed' in raw, raw
+                        assert server.hits[-1]['contents'] == wire
                         cases += 1
                         if collection == 'input':
                             notification = {

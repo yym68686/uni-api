@@ -9,9 +9,12 @@ Claude adapters, status-code retry matching, or provider/key cooldown policy.
 The adapter preserves a Gemini functionCall's original ID and its own Part's
 thoughtSignature together, including streaming responses where both are present.
 The returned OpenAI call ID is an opaque, versioned `call_g2_….<ordinal>` envelope;
-clients must return it unchanged as the tool result's call ID. A native ID without
-a signature is also enveloped to avoid mistaking native IDs for legacy signature
-encodings. Existing `call_<base64url(signature)>.<ordinal>` IDs remain accepted.
+clients should return it unchanged as the tool result's call ID. A native ID
+without a signature is also enveloped to avoid mistaking native IDs for legacy
+signature encodings. Existing `call_<base64url(signature)>.<ordinal>` IDs remain
+accepted. For compatibility, Gemini tool histories that use `_` before the final
+numeric ordinal are accepted alongside the canonical `.` delimiter. The adapter
+continues to emit canonical dot-delimited IDs.
 
 Tool thought signatures are bounded to 1 MiB and native tool IDs to 64 KiB.
 New envelopes, legacy IDs and explicit signature metadata share the same

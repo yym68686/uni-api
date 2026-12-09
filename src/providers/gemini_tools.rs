@@ -45,6 +45,7 @@ fn identity(id: &str) -> Result<(Option<String>, Option<String>), String> {
     if let Some(encoded) = id.strip_prefix(ID_PREFIX) {
         let (encoded, ordinal) = encoded
             .rsplit_once('.')
+            .or_else(|| encoded.rsplit_once('_'))
             .ok_or("invalid Gemini tool identity")?;
         if encoded.len() > MAX_ENCODED_ENVELOPE_BYTES || ordinal.parse::<usize>().is_err() {
             return Err("invalid Gemini tool identity".into());
@@ -333,6 +334,20 @@ mod tests {
     }
 
     #[test]
+    fn accepts_underscore_delimited_native_tool_ordinals() {
+        // This scalar makes the URL-safe envelope itself contain an underscore.
+        let native = "\u{1003f}";
+        let canonical = call_id(Some(native), None, 1).unwrap();
+        let encoded = canonical.strip_suffix(".1").unwrap();
+        assert!(encoded.contains('_'));
+
+        let returned_id = format!("{encoded}_1");
+        let part = call_part(&tool(&returned_id), "tool_calls[0]").unwrap();
+        assert_eq!(part["functionCall"]["id"], native);
+        assert_eq!(part.get("thoughtSignature"), None);
+    }
+
+    #[test]
     fn accepts_explicit_signature_extensions_and_rejects_conflicts() {
         for (field, value) in [
             ("thoughtSignature", json!("opaque")),
@@ -367,6 +382,7 @@ mod tests {
             "call_g2_W10.1",
             "call_g2_bad",
             "call_g2_WyJhIiwiYiJd.not-an-ordinal",
+            "call_g2_WyJuYXRpdmUiLG51bGxd_not-an-ordinal",
         ] {
             let message = call_part(&tool(id), "messages[1].tool_calls[0]").unwrap_err();
             assert!(!message.contains(id));
