@@ -855,6 +855,58 @@ impl ResponsesRoute {
         self.emit_final_event(status, kind, outcome);
     }
 
+    pub(crate) fn verify_input_tokens(&self, plan: &mut Plan, outcome: &Value) {
+        if self.endpoint != "/v1/responses"
+            || self.request_type.as_deref() == Some("compaction")
+            || plan.compaction
+            || outcome["kind"] != "completed"
+            || self.request_headers.contains_key(TARGET_PROVIDER_HEADER)
+        {
+            return;
+        }
+        let Some(key) = self
+            .snapshot
+            .routing
+            .token_verification_key(&self.api_key.token, &self.request_model)
+        else {
+            return;
+        };
+        let Some(reported) =
+            crate::observability::usage::FactUsage::from_usage(outcome.get("usage"))
+                .input
+                .filter(|n| *n > 0)
+        else {
+            return;
+        };
+        let (Some(writer), Some(attempt)) =
+            (self.persistence.fact_writer(), self.last_attempt.as_ref())
+        else {
+            return;
+        };
+        if attempt.attempt_id != plan.attempt_id {
+            return;
+        }
+        let fact = crate::observability::token_verification::fact(
+            &crate::observability::metrics::MetricKey::new(
+                &attempt.provider,
+                &self.request_model,
+                &attempt.actual_model,
+                &self.endpoint,
+                self.stream,
+            ),
+            &self.api_key.token,
+            &self.request_id,
+            &plan.attempt_id,
+        );
+        crate::observability::token_verification::submit(
+            writer,
+            key,
+            std::mem::take(&mut plan.body).into(),
+            fact,
+            reported,
+        );
+    }
+
     pub fn emit_final_response(&mut self, status: u16, kind: &str) {
         self.emit_final_event(status, kind, &Value::Null);
     }

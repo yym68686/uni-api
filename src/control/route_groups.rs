@@ -21,10 +21,36 @@ pub(crate) struct Routing {
     legacy_names: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     access_programs_groups: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    token_verification_groups: BTreeMap<String, TokenVerification>,
     #[serde(default)]
     keys: BTreeMap<String, Key>,
     #[serde(default)]
     last_operation: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenVerification {
+    enabled: bool,
+    api_key: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TokenVerificationUpdate {
+    enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_key: Option<String>,
+}
+
+fn valid_openai_key(key: &str) -> bool {
+    key.starts_with("sk-")
+        && key.len() > 3
+        && key.len() <= 512
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -90,6 +116,8 @@ enum Action {
         id: String,
         model: String,
         enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token_verification: Option<TokenVerificationUpdate>,
     },
     CreateKey {
         name: String,
@@ -144,6 +172,7 @@ impl Routing {
         self.groups.is_empty()
             && self.legacy_names.is_empty()
             && self.access_programs_groups.is_empty()
+            && self.token_verification_groups.is_empty()
             && self.keys.is_empty()
             && self.last_operation.is_empty()
     }
@@ -310,6 +339,34 @@ impl Routing {
         }
     }
 
+    pub(crate) fn token_verification_key(&self, token: &str, model: &str) -> Option<&str> {
+        if self.token_verification_groups.is_empty() {
+            return None;
+        }
+        let key_id = crate::routing::catalog::key_id(token);
+        let legacy;
+        let id = match self.keys.get(&key_id) {
+            Some(key) if key.disabled || key.deleted || key.disabled_models.contains(model) => {
+                return None;
+            }
+            Some(key) if key.models.contains_key(model) => key.models[model].as_deref()?,
+            _ => {
+                legacy = legacy_group_id(&key_id, model);
+                &legacy
+            }
+        };
+        let settings = self.token_verification_groups.get(id)?;
+        settings.enabled.then_some(settings.api_key.as_str())
+    }
+
+    fn public_token_verification(&self, group: &str) -> Value {
+        let settings = self.token_verification_groups.get(group);
+        json!({
+            "enabled":settings.is_some_and(|s| s.enabled),
+            "key_configured":settings.is_some_and(|s| !s.api_key.is_empty())
+        })
+    }
+
     pub(crate) fn revision(&self) -> Option<&str> {
         (!self.last_operation.is_empty()).then_some(self.last_operation.as_str())
     }
@@ -356,6 +413,13 @@ impl Routing {
     }
 
     pub(crate) fn validate(&self, base: &Snapshot, effective: &Snapshot) -> Result<(), Failure> {
+        for settings in self.token_verification_groups.values() {
+            if (settings.enabled || !settings.api_key.is_empty())
+                && !valid_openai_key(&settings.api_key)
+            {
+                return Err(bad("Invalid OpenAI API key"));
+            }
+        }
         for (id, key) in &self.keys {
             let original = base
                 .api_keys
@@ -618,7 +682,8 @@ fn public(base: &Snapshot, snapshot: &Snapshot, controls: &Controls) -> Value {
     let mut groups: Vec<_> = routing.groups.iter().map(|(id, group)| {
         let mut value = json!({
             "id":id, "name":group.name, "model":group.model, "channels":group.channels, "disabled":group.disabled,
-            "require_access_programs":routing.access_programs_groups.contains(id)
+            "require_access_programs":routing.access_programs_groups.contains(id),
+            "token_verification":routing.public_token_verification(id)
         });
         // Freezing a group stops it following a Key's live routes. Its ID still
         // records its origin, which need not be the Key currently using it.
@@ -656,7 +721,8 @@ fn public(base: &Snapshot, snapshot: &Snapshot, controls: &Controls) -> Value {
             groups.push(json!({
                 "id":group_id, "name":group.name, "model":group.model, "channels":group.channels,
                 "disabled":group.disabled, "legacy_key_id":id, "source_key_id":id,
-                "require_access_programs":routing.access_programs_groups.contains(&group_id)
+                "require_access_programs":routing.access_programs_groups.contains(&group_id),
+                "token_verification":routing.public_token_verification(&group_id)
             }));
         }
         let imported: BTreeMap<_, _> = owned
@@ -873,7 +939,12 @@ impl GatewayRuntime {
                     return Err(bad("Routing group not found"));
                 }
             }
-            Action::SetGroupAccessPrograms { id, model, enabled } => {
+            Action::SetGroupAccessPrograms {
+                id,
+                model,
+                enabled,
+                token_verification,
+            } => {
                 let exists = if let Some(group) = next.groups.get(&id) {
                     group.model == model
                 } else {
@@ -887,6 +958,24 @@ impl GatewayRuntime {
                 };
                 if !exists {
                     return Err(bad("Routing group not found"));
+                }
+                if let Some(update) = token_verification {
+                    let mut settings = next
+                        .token_verification_groups
+                        .remove(&id)
+                        .unwrap_or_default();
+                    settings.enabled = update.enabled;
+                    if let Some(api_key) = update.api_key {
+                        settings.api_key = api_key;
+                    }
+                    if (settings.enabled || !settings.api_key.is_empty())
+                        && !valid_openai_key(&settings.api_key)
+                    {
+                        return Err(bad("Invalid OpenAI API key"));
+                    }
+                    if !settings.api_key.is_empty() {
+                        next.token_verification_groups.insert(id.clone(), settings);
+                    }
                 }
                 if enabled {
                     next.access_programs_groups.insert(id);
@@ -906,6 +995,7 @@ impl GatewayRuntime {
                     return Err(bad("Routing group not found"));
                 }
                 next.access_programs_groups.remove(&id);
+                next.token_verification_groups.remove(&id);
             }
             Action::CreateKey { name } => {
                 if !valid_label(&name, 100) {
@@ -1169,6 +1259,63 @@ mod tests {
         let controls = gateway.channel_controls.read().await;
         assert!(!controls.routing.require_access_programs("caller-a", "m"));
         assert!(!controls.routing.explicit(&owner, "m"));
+    }
+
+    #[tokio::test]
+    async fn token_verification_is_opt_in_scoped_and_redacted() {
+        let gateway = fixture().await;
+        let id = legacy_group_id(&key_id("caller-a"), "m");
+        let key = "sk-fixture-openai";
+        let update = |enabled, api_key: Option<&str>| {
+            let mut action = json!({"action":"set_group_access_programs","id":id,"model":"m","enabled":false,
+                "token_verification":{"enabled":enabled}});
+            if let Some(key) = api_key {
+                action["token_verification"]["api_key"] = json!(key);
+            }
+            action
+        };
+        assert!(mutate(&gateway, "missing-key", update(true, None))
+            .await
+            .is_err());
+        let view = mutate(&gateway, "enable-verification", update(true, Some(key)))
+            .await
+            .unwrap();
+        assert!(!view.to_string().contains(key));
+        assert_eq!(
+            view["groups"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|group| group["id"] == id)
+                .unwrap()["token_verification"],
+            json!({"enabled":true,"key_configured":true})
+        );
+        {
+            let state = gateway.channel_controls.read().await;
+            let restored: Routing =
+                serde_json::from_value(serde_json::to_value(&*state.routing).unwrap()).unwrap();
+            assert_eq!(restored.token_verification_key("caller-a", "m"), Some(key));
+            assert_eq!(restored.token_verification_key("caller-b", "m"), None);
+        }
+        mutate(&gateway, "disable-verification", update(false, None))
+            .await
+            .unwrap();
+        assert!(gateway
+            .channel_controls
+            .read()
+            .await
+            .routing
+            .token_verification_key("caller-a", "m")
+            .is_none());
+        mutate(&gateway, "reenable-verification", update(true, None))
+            .await
+            .unwrap();
+        mutate(&gateway, "clear-verification", update(false, Some("")))
+            .await
+            .unwrap();
+        assert!(mutate(&gateway, "reenable-after-clear", update(true, None))
+            .await
+            .is_err());
     }
 
     #[tokio::test]

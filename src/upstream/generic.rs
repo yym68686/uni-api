@@ -971,6 +971,17 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
             .snapshot
             .routing
             .require_access_programs(&api_key, &request_model);
+    let token_verification_key = (path == "/v1/responses"
+        && !compaction_request
+        && !fingerprint_probe
+        && !headers.contains_key(crate::routing::planner::TARGET_PROVIDER_HEADER))
+    .then(|| {
+        context
+            .snapshot
+            .routing
+            .token_verification_key(&api_key, &request_model)
+    })
+    .flatten();
     let mut access_programs_rejected = HashSet::new();
     let mut compaction_visited = HashSet::new();
     let mut search_incompatible = HashSet::new();
@@ -1314,6 +1325,32 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
             _ => None,
         };
         let wire_model = prepared.wire_model.clone();
+        let token_check = token_verification_key.and_then(|key| {
+            if !crate::providers::stream_mode::responses_wire(&provider.engine, &prepared.url)
+                || prepared.adapter != ResponseAdapter::Passthrough
+                || prepared.downstream_protocol != DownstreamProtocol::Native
+            {
+                return None;
+            }
+            let writer = state.persistence.fact_writer()?;
+            let body = ready.wire_body.clone()?;
+            if body.len() > crate::observability::token_verification::MAX_BODY_BYTES {
+                return None;
+            }
+            Some((
+                writer,
+                key.to_owned(),
+                body,
+                crate::observability::metrics::MetricKey::new(
+                    &provider.name,
+                    &request_model,
+                    &original_model,
+                    &path,
+                    downstream_stream,
+                ),
+                attempt_id.clone(),
+            ))
+        });
         emit_attempt(
             &request_id,
             &trace_id,
@@ -1351,6 +1388,13 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     upstream_url,
                 } = success;
                 let mut response = response;
+                let buffered_completed = response
+                    .extensions_mut()
+                    .remove::<CompletedResponsesJson>()
+                    .is_some()
+                    || collected_outcome
+                        .as_ref()
+                        .is_some_and(|v| v["kind"] == "completed");
                 if let Some(value) = interactions_omitted
                     .as_deref()
                     .and_then(|v| HeaderValue::from_str(v).ok())
@@ -1475,6 +1519,21 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                         );
                         let _ = completion_tx.send(Some(outcome.success));
                         let mut request_stat = request_stat;
+                        if outcome.success && outcome.response_completed == Some(true) {
+                            if let (Some((writer, key, body, metric, attempt)), Some(reported)) =
+                                (token_check, outcome.fact_usage.input)
+                            {
+                                let fact = crate::observability::token_verification::fact(
+                                    &metric,
+                                    &outcome_api_key,
+                                    &outcome_request_id,
+                                    &attempt,
+                                );
+                                crate::observability::token_verification::submit(
+                                    writer, &key, body, fact, reported,
+                                );
+                            }
+                        }
                         request_stat.process_time = started.elapsed().as_secs_f64();
                         request_stat.prompt_tokens = outcome.usage.0;
                         request_stat.completion_tokens = outcome.usage.1;
@@ -1663,6 +1722,21 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                         .runtime
                         .reset_route_failure(&provider, &original_model)
                         .await;
+                }
+                if status.is_success() && buffered_completed {
+                    if let (Some((writer, key, body, metric, attempt)), Some(reported)) =
+                        (token_check, request_stat.fact_usage.input)
+                    {
+                        let fact = crate::observability::token_verification::fact(
+                            &metric,
+                            &api_key,
+                            &request_id,
+                            &attempt,
+                        );
+                        crate::observability::token_verification::submit(
+                            writer, &key, body, fact, reported,
+                        );
+                    }
                 }
                 state.persistence.record_request(request_stat);
                 emit_attempt(
@@ -2171,11 +2245,15 @@ pub(crate) async fn send_attempt(
 
 struct ReadyUpstreamAttempt {
     attempt: PreparedAttempt,
+    wire_body: Option<Bytes>,
     client: reqwest::Client,
     request: reqwest::Request,
     timeouts: crate::routing::timeouts::Timeouts,
     responses_policy: crate::routing::attempt_policy::ResponseStreamPolicy,
 }
+
+#[derive(Clone)]
+struct CompletedResponsesJson;
 
 async fn prepare_upstream_attempt(
     state: &AppState,
@@ -2301,6 +2379,7 @@ async fn prepare_upstream_attempt(
     if let Some(timeout) = request_timeout {
         request = request.timeout(timeout);
     }
+    let mut wire_body = None;
     request = match std::mem::replace(&mut prepared.body, AttemptBody::Empty) {
         // With this reqwest version a streaming body is not replayable even
         // by transport-level retries (e.g. HTTP/2 REFUSED_STREAM).
@@ -2312,7 +2391,13 @@ async fn prepare_upstream_attempt(
                     async move { Ok::<_, std::io::Error>(Bytes::from(body)) },
                 )))
         }
-        AttemptBody::Json(body) => request.body(Bytes::from(body)),
+        AttemptBody::Json(body) => {
+            let body = Bytes::from(body);
+            if endpoint == "/v1/responses" {
+                wire_body = Some(body.clone());
+            }
+            request.body(body)
+        }
         AttemptBody::Replay(storage, observation) => {
             let body = storage
                 .into_body(&observation)
@@ -2390,6 +2475,7 @@ async fn prepare_upstream_attempt(
     })?;
     Ok(ReadyUpstreamAttempt {
         attempt: prepared,
+        wire_body,
         client,
         request,
         timeouts,
@@ -2411,6 +2497,7 @@ async fn dispatch_upstream_attempt(
         request,
         timeouts,
         responses_policy,
+        ..
     } = ready;
     let required_tool = prepared.required_chat_tool.as_ref();
     let native_interactions = matches!(
@@ -3136,6 +3223,10 @@ async fn dispatch_upstream_attempt(
             );
             (parsed.as_ref().map(usage).unwrap_or((0, 0, 0)), facts, None)
         };
+        let completed_responses_json = endpoint == "/v1/responses"
+            && parsed
+                .as_ref()
+                .is_some_and(|p| p["status"] == "completed" && !upstream_error::is_error(p));
         let mut output = if required_tool.is_some() && prepared.downstream_stream {
             let mut stream = synthetic_chat_stream(parsed.expect("validated Chat response"));
             let content_type = stream.headers().get(CONTENT_TYPE).cloned();
@@ -3150,6 +3241,9 @@ async fn dispatch_upstream_attempt(
             response
         };
         *output.status_mut() = status;
+        if completed_responses_json {
+            output.extensions_mut().insert(CompletedResponsesJson);
+        }
         output
             .headers_mut()
             .insert("x-uni-api-runtime", HeaderValue::from_static("rust"));

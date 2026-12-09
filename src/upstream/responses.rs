@@ -452,7 +452,7 @@ async fn serve_native_nonstream(
     mut idempotency_owner: Option<idempotency::Owner>,
 ) -> Response<Body> {
     loop {
-        let plan = match route.next_plan().await {
+        let mut plan = match route.next_plan().await {
             Ok(Some(plan)) => plan,
             Ok(None) => {
                 let status =
@@ -584,6 +584,9 @@ async fn serve_native_nonstream(
                     outcome["usage"] = usage;
                 }
                 route.complete_native(&outcome).await;
+                if payload.as_ref().is_some_and(|p| p["status"] == "completed") {
+                    route.verify_input_tokens(&mut plan, &outcome);
+                }
                 let mut response = Response::new(Body::from(body));
                 *response.status_mut() = status;
                 *response.headers_mut() = headers;
@@ -1998,10 +2001,11 @@ async fn finish_observed_terminal(
     finish_terminal(
         state,
         coordinator,
-        active.plan.attempt_id.clone(),
+        &mut active.plan,
         active.status,
         &mut active.stats,
         terminal,
+        output.downstream_open,
     )
     .await;
     true
@@ -2481,10 +2485,11 @@ async fn process_active_frames(
                 finish_terminal(
                     state,
                     coordinator,
-                    active.plan.attempt_id.clone(),
+                    &mut active.plan,
                     active.status,
                     &mut active.stats,
                     Terminal::Completed,
+                    output.downstream_open,
                 )
                 .await;
                 return ActiveFrameResult::Done(true);
@@ -2561,10 +2566,11 @@ async fn process_active_frames(
             finish_terminal(
                 state,
                 coordinator,
-                active.plan.attempt_id.clone(),
+                &mut active.plan,
                 active.status,
                 &mut active.stats,
                 terminal,
+                output.downstream_open,
             )
             .await;
             return ActiveFrameResult::Done(true);
@@ -2576,10 +2582,11 @@ async fn process_active_frames(
 async fn finish_terminal(
     state: &AppState,
     coordinator: &mut Coordinator,
-    attempt_id: String,
+    plan: &mut Plan,
     upstream_status: StatusCode,
     stats: &mut StreamStats,
     terminal: Terminal,
+    downstream_open: bool,
 ) {
     let (kind, semantic_failure) = match terminal {
         Terminal::Completed => ("completed", None),
@@ -2593,7 +2600,7 @@ async fn finish_terminal(
         }
     };
     let mut outcome = stats.report();
-    outcome["attempt_id"] = Value::String(attempt_id);
+    outcome["attempt_id"] = Value::String(plan.attempt_id.clone());
     outcome["kind"] = Value::String(kind.into());
     outcome["upstream_status_code"] = Value::from(upstream_status.as_u16());
     outcome["committed"] = Value::Bool(true);
@@ -2603,6 +2610,11 @@ async fn finish_terminal(
         outcome["event_type"] = Value::String(event_type);
     }
     let _ = coordinator.complete(state, &outcome).await;
+    if downstream_open {
+        if let Coordinator::Native { route } = coordinator {
+            route.verify_input_tokens(plan, &outcome);
+        }
+    }
 }
 
 async fn complete_disconnect(

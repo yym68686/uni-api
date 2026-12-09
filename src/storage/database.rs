@@ -164,6 +164,10 @@ impl Persistence {
         matches!(self.backend.as_ref(), Backend::Disabled)
     }
 
+    pub(crate) fn fact_writer(&self) -> Option<crate::storage::facts::FactWriter> {
+        self.fact_writer.clone()
+    }
+
     pub fn record_request(&self, stat: RequestStat) {
         if let Some(writer) = &self.fact_writer {
             writer.enqueue(crate::storage::facts::request_event(&stat));
