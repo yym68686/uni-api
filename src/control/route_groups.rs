@@ -412,6 +412,17 @@ impl Routing {
             .any(|group| group.channels.iter().any(|channel| channel == name))
     }
 
+    pub(crate) fn remove_provider(&mut self, name: &str) -> bool {
+        let mut removed = false;
+        for group in self.groups.values_mut() {
+            let length = group.channels.len();
+            group.channels.retain(|channel| channel != name);
+            removed |= group.channels.len() != length;
+            removed |= group.disabled.remove(name);
+        }
+        removed
+    }
+
     pub(crate) fn validate(&self, base: &Snapshot, effective: &Snapshot) -> Result<(), Failure> {
         for settings in self.token_verification_groups.values() {
             if (settings.enabled || !settings.api_key.is_empty())
@@ -1908,5 +1919,111 @@ mod tests {
                 .unwrap()
                 .contains(token)
         );
+    }
+
+    #[tokio::test]
+    async fn deleting_temporary_channel_detaches_it_from_assigned_groups() {
+        let gateway = fixture().await;
+        let admin = auth("admin-fixture");
+        let caller = key_id("caller-a");
+        let mut view = gateway.route_groups(&admin).await.unwrap();
+        let imported = crate::control::channels::ImportMutation {
+            revision: view["revision"].as_str().unwrap().into(),
+            action: String::new(),
+            api_key_id: caller.clone(),
+            provider: "sub2api-delete-me".into(),
+            base_url: "https://example.com/v1/responses".into(),
+            api_key: "fixture-secret".into(),
+            models: vec!["m".into()],
+            position: 1,
+        };
+        gateway
+            .import_temporary_channel(&admin, imported)
+            .await
+            .unwrap();
+        view = mutate(
+            &gateway,
+            "delete-group",
+            json!({
+                "action":"save_group",
+                "name":"shared",
+                "model":"m",
+                "channels":["sub2api-delete-me","second"],
+                "disabled":["sub2api-delete-me"]
+            }),
+        )
+        .await
+        .unwrap();
+        let group = view["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| group["name"] == "shared")
+            .unwrap();
+        let group_id = group["id"].as_str().unwrap().to_owned();
+        view = mutate(
+            &gateway,
+            "assign-delete-group",
+            json!({"action":"assign","id":caller,"model":"m","group":group_id}),
+        )
+        .await
+        .unwrap();
+        assert!(gateway
+            .channel_controls
+            .read()
+            .await
+            .routing
+            .needs_provider("sub2api-delete-me"));
+
+        let revision = gateway.route_groups(&admin).await.unwrap()["revision"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        gateway
+            .import_temporary_channel(
+                &admin,
+                crate::control::channels::ImportMutation {
+                    revision,
+                    action: "delete".into(),
+                    api_key_id: caller.clone(),
+                    provider: "sub2api-delete-me".into(),
+                    base_url: String::new(),
+                    api_key: String::new(),
+                    models: Vec::new(),
+                    position: 0,
+                },
+            )
+            .await
+            .unwrap();
+
+        let after = gateway.route_groups(&admin).await.unwrap();
+        let group = after["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|group| group["id"] == group_id)
+            .unwrap();
+        assert_eq!(group["channels"], json!(["second"]));
+        assert_eq!(group["disabled"], json!([]));
+        assert_eq!(
+            after["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|key| key["id"] == caller)
+                .unwrap()["models"]["m"],
+            json!(group_id)
+        );
+        let snapshot = gateway.snapshot().await.unwrap();
+        assert!(!snapshot.providers_by_name.contains_key("sub2api-delete-me"));
+        assert!(gateway
+            .channel_controls
+            .read()
+            .await
+            .routing
+            .groups
+            .values()
+            .all(|group| !group.channels.contains(&"sub2api-delete-me".to_string())));
+        assert!(!view.to_string().contains("fixture-secret"));
     }
 }

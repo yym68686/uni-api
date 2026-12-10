@@ -720,7 +720,7 @@ impl GatewayRuntime {
             StatusCode::NOT_FOUND,
             "Temporary channel no longer exists".into(),
         ))?;
-        if state.routing.needs_provider(&input.provider) {
+        if input.action != "delete" && state.routing.needs_provider(&input.provider) {
             return Err(bad(
                 "Edit the routing group before editing its channels here",
             ));
@@ -780,6 +780,9 @@ impl GatewayRuntime {
             !rule.order.is_empty() || !rule.disabled.is_empty()
         });
         if input.action == "delete" {
+            let mut routing = (*state.routing).clone();
+            routing.remove_provider(&input.provider);
+            state.routing = Arc::new(routing);
             state.temporary.remove(&input.provider);
             state.settings.remove(&input.provider);
             state.temporary_documents.remove(&input.provider);

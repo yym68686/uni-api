@@ -72,6 +72,11 @@ Only the first configured key or an administrator can call it. The mutation
 atomically installs a process-local provider and model-specific priority rules.
 Each selected model must have enough channels for the requested position.
 
+`action: "delete"` removes the temporary provider and its model-specific
+priority rules. If a route group contains the provider, deletion also removes
+that member and its disabled marker from every group while preserving the group,
+its key assignments, and other members.
+
 An imported provider is restricted to the exact destination API key. Wildcards
 and parent-key expansion do not grant other keys access; administrator-directed
 diagnostics can still inspect/test it. Repeating an import with a fresh revision
