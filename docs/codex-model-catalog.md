@@ -23,7 +23,8 @@ hidden helper cards. gpt-6-astra.context_window remains 600000, with its existin
 max_context_window of 872000.
 
 Unrecognized GPT/Codex aliases use the gpt-5.6-sol compatibility metadata.
-GPT-6.2 Astra and GPT-6.2 Sol use the upstream GPT-6.2 instructions. All other
+GPT-6.2 Astra and GPT-6.2 Sol use the upstream GPT-6.2 instructions. GPT-6.3
+Astra uses its own default and Persistent mode instructions. Non-GPT/Codex
 conversational model families use the same instructions as Sol, while keeping
 their own compatibility settings and route-derived capabilities. No model card
 or prompt is shortened or removed to fit a catalog byte budget.
@@ -34,6 +35,15 @@ copied verbatim from the
 both GPT-6.2 entries publish identical `model_messages.instructions_template`
 text at that revision. The asset is distributed under the
 [upstream Apache 2.0 license](../assets/codex/OPENAI-CODEX-LICENSE).
+
+The [GPT-6.3 Astra messages](../assets/codex/gpt-6.3-astra-messages.json) contain
+three unmodified fields from `model_messages` in the same project's
+[rust-v0.177.4 catalog](https://github.com/openai/codex/blob/50c90d2e9294930c2a5ee77eb106498f1e2a096e/codex-rs/models-manager/models.json),
+under the same license. The catalog serves `instructions_template` once as
+`base_instructions`. It keeps `persistent_instructions` and `persistent_turn_budget`
+under `model_messages` for clients that enable Persistent mode. The client manages
+the mode and its budget; the gateway does not start background work, change
+request timeouts, or append Persistent instructions to ordinary requests.
 
 Gemini 4 Neon and Hydrogen offer low, medium, high and xhigh (default high).
 Gemini 4 Carbon and Argon offer low, medium and high (default medium).

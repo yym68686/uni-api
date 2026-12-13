@@ -195,11 +195,28 @@ fn uses_codex_card(name: &str) -> bool {
     leaf.starts_with("gpt-") || leaf.starts_with("codex-")
 }
 
-fn uses_gpt_6_2_instructions(name: &str) -> bool {
+fn apply_model_instructions(card: &mut Value) {
+    let name = card["slug"].as_str().expect("model card slug");
     let leaf = name.rsplit('/').next().unwrap_or(name);
-    !uses_codex_card(name)
+    if leaf.eq_ignore_ascii_case("gpt-6.3-astra") {
+        static MESSAGES: OnceLock<Value> = OnceLock::new();
+        let messages = MESSAGES.get_or_init(|| {
+            serde_json::from_str(include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/assets/codex/gpt-6.3-astra-messages.json"
+            )))
+            .expect("valid GPT-6.3 Astra messages")
+        });
+        card["base_instructions"] = messages["instructions_template"].clone();
+        for field in ["persistent_instructions", "persistent_turn_budget"] {
+            card["model_messages"][field] = messages[field].clone();
+        }
+    } else if !uses_codex_card(name)
         || leaf.eq_ignore_ascii_case("gpt-6.2-astra")
         || leaf.eq_ignore_ascii_case("gpt-6.2-sol")
+    {
+        card["base_instructions"] = json!(GPT_6_2_INSTRUCTIONS);
+    }
 }
 
 fn fallback_template() -> &'static Value {
@@ -394,10 +411,7 @@ fn catalog(models: &BTreeMap<String, Capabilities>) -> Value {
     for card in &mut cards {
         let slug = card["slug"].as_str().expect("model card slug");
         let capabilities = &models[slug];
-        if uses_gpt_6_2_instructions(slug) {
-            // Share instructions, not the reference model's routing or capabilities.
-            card["base_instructions"] = json!(GPT_6_2_INSTRUCTIONS);
-        }
+        apply_model_instructions(card);
         // The active base and a retained overlay may have been authored against different revisions.
         if let Some(values) = capabilities
             .context_override
@@ -673,6 +687,37 @@ mod tests {
                     .find(|m| m["slug"] == "gpt-5.6-sol")
                     .unwrap()["base_instructions"]
             );
+        }
+    }
+
+    #[test]
+    fn gpt_6_3_astra_keeps_persistent_messages_separate_from_the_default_prompt() {
+        for name in ["gpt-6.3-astra", "vendor/GPT-6.3-Astra"] {
+            let value = catalog(&[name.to_owned()]);
+            let card = &value["models"][0];
+            let messages = &card["model_messages"];
+            assert_eq!(
+                hex::encode(Sha256::digest(card["base_instructions"].as_str().unwrap())),
+                "6e6fec53f844610a8e2283eb363f6796ac96ae04a6ac9cdbaab04edc1b968655"
+            );
+            assert_eq!(
+                hex::encode(Sha256::digest(
+                    messages["persistent_instructions"].as_str().unwrap()
+                )),
+                "f13237bcc5af66c6bd936b34c06238ff5e984139a71b9fc16f19a104a93af829"
+            );
+            let budget = &messages["persistent_turn_budget"];
+            assert_eq!(budget["budget_seconds"], 86_400);
+            assert_eq!(budget["refresh_interval_seconds"], 43_200);
+            assert!(messages.get("instructions_template").is_none());
+            assert_eq!(
+                card["context_window"],
+                fallback_template()["context_window"]
+            );
+        }
+        for name in ["gpt-6.2-astra", "gpt-6.3-sol", "gpt-6.3-astra-custom"] {
+            let value = catalog(&[name.to_owned()]);
+            assert!(value["models"][0].get("model_messages").is_none());
         }
     }
 

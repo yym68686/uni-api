@@ -52,6 +52,8 @@ def verify(binary):
     assets = Path(__file__).resolve().parents[2] / "assets/codex"
     templates = json.loads((assets / "codex_models_pro_0_153_2.json").read_text())["models"]
     gpt_6_2_prompt = (assets / "gpt-6.2-instructions.md").read_text(encoding="utf-8")
+    astra_messages = json.loads((assets / "gpt-6.3-astra-messages.json").read_text(encoding="utf-8"))
+    astra_prompt = astra_messages.pop("instructions_template")
     known = {model["slug"]: model for model in templates}
     levels = ["low", "medium", "high"]
     gemini_efforts = {
@@ -62,7 +64,8 @@ def verify(binary):
         "mixed-gemini": ("medium", levels),
     }
     expected = {
-        "gpt-6-astra", "gpt-6-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-5.6-sol", "codex-auto-review",
+        "gpt-6-astra", "gpt-6-sol", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra",
+        "gpt-5.6-sol", "codex-auto-review",
         "claude-opus-5", "gemini-3.8-flash", "grok-4.6", "deepseek-v4-pro", "deepseek-v4-flash", "custom-chat",
     } | gemini_efforts.keys()
     excluded = {
@@ -191,8 +194,11 @@ def verify(binary):
                     card = cards[slug]
                     assert card["display_name"] == slug
                     if slug.startswith("gpt-"):
-                        expected_prompt = (gpt_6_2_prompt if slug in {"gpt-6.2-astra", "gpt-6.2-sol"}
-                                           else known["gpt-5.6-sol"]["base_instructions"])
+                        expected_prompt = {
+                            "gpt-6.2-astra": gpt_6_2_prompt,
+                            "gpt-6.2-sol": gpt_6_2_prompt,
+                            "gpt-6.3-astra": astra_prompt,
+                        }.get(slug, known["gpt-5.6-sol"]["base_instructions"])
                         assert card["base_instructions"] == expected_prompt, slug
                         assert card["supported_reasoning_levels"] == known["gpt-5.6-sol"]["supported_reasoning_levels"]
                     else:
@@ -211,7 +217,10 @@ def verify(binary):
                         assert "service_tiers" not in card
                         assert "use_responses_lite" not in card
                         assert "tool_mode" not in card
-                    assert "model_messages" not in card
+                    if slug == "gpt-6.3-astra":
+                        assert card["model_messages"] == astra_messages
+                    else:
+                        assert "model_messages" not in card
                 status, codex_headers, codex_body = call("/v1/codex/models")
                 assert status == 200
                 assert codex_body == baseline
