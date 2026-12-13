@@ -12,6 +12,7 @@ pub(crate) struct RequestFacts {
     pub request_type: Option<&'static str>,
     pub reasoning_effort: Option<String>,
     pub stream: bool,
+    pub media: crate::protocols::responses::media::Media,
     pub service_tier: Option<crate::routing::service_tier::Tier>,
     pub requested_service_tier: Option<&'static str>,
 }
@@ -44,6 +45,13 @@ impl RequestFacts {
                     .map(str::to_owned)
             } else {
                 object.and_then(crate::routing::filters::request_reasoning_effort)
+            },
+            media: if endpoint.trim_end_matches('/') == "/v1/responses" {
+                payload
+                    .map(crate::protocols::responses::media::Media::classify)
+                    .unwrap_or_default()
+            } else {
+                Default::default()
             },
             service_tier: crate::routing::service_tier::Tier::requested(endpoint, payload),
             requested_service_tier: requested_log_tier(endpoint, payload),

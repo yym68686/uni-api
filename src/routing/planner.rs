@@ -145,6 +145,21 @@ impl GatewayRuntime {
                 },
             });
         }
+        if facts.media != crate::protocols::responses::media::Media::None
+            && facts.request_type != Some("compaction")
+        {
+            providers.retain(|provider| facts.media.accepts(provider, &facts.model));
+            if providers.is_empty() {
+                return Err(reject(
+                    StatusCode::BAD_REQUEST,
+                    if facts.media == crate::protocols::responses::media::Media::Stored {
+                        "No stateful Responses route for media. Send full input history without previous_response_id or conversation, with store=false and reasoning.encrypted_content in include."
+                    } else {
+                        "No compatible route for this media. Video, audio references and tool audio require native Responses. Chat accepts inline WAV or MP3 in user messages."
+                    },
+                ));
+            }
+        }
         if matches!(
             facts.endpoint.as_str(),
             "/v1/responses" | "/v1/chat/completions"

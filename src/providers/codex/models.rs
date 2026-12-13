@@ -207,6 +207,12 @@ fn apply_model_instructions(card: &mut Value) {
             )))
             .expect("valid GPT-6.3 Astra messages")
         });
+        card["supported_reasoning_levels"]
+            .as_array_mut()
+            .expect("Codex efforts")
+            .push(json!({
+                "effort": "persistent", "description": "Keep working on long-running tasks"
+            }));
         card["base_instructions"] = messages["instructions_template"].clone();
         for field in ["persistent_instructions", "persistent_turn_budget"] {
             card["model_messages"][field] = messages[field].clone();
@@ -371,6 +377,7 @@ fn generic_card(name: &str, priority: u64) -> Value {
 #[derive(Default)]
 pub(crate) struct Capabilities {
     pub(crate) tiers: BTreeSet<Tier>,
+    pub(crate) astra_audio: bool,
     pub(crate) gemini_effort: Option<crate::providers::gemini_effort::Preset>,
     pub(crate) context_override: Option<Value>,
 }
@@ -412,6 +419,9 @@ fn catalog(models: &BTreeMap<String, Capabilities>) -> Value {
         let slug = card["slug"].as_str().expect("model card slug");
         let capabilities = &models[slug];
         apply_model_instructions(card);
+        if capabilities.astra_audio {
+            card["input_modalities"] = json!(["text", "image", "audio"]);
+        }
         // The active base and a retained overlay may have been authored against different revisions.
         if let Some(values) = capabilities
             .context_override

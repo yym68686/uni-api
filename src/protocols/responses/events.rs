@@ -264,7 +264,52 @@ pub(crate) fn part_has_text(part: &Value) -> bool {
     })
 }
 
+// A completed client read is the action a caller must fulfill next. Avoid
+// committing partial SSE items or retrying a valid tool-only JSON response.
+fn video_call_has_output(item: &Value) -> bool {
+    let text = |key: &str| {
+        item[key]
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
+    };
+    if !text("id") || !text("call_id") {
+        return false;
+    }
+    let read = item["type"] == "video_read_call";
+    let source = match item["execution"].as_str() {
+        Some("client") => text("video_id"),
+        Some("server") => text("file_id"),
+        None if read && item["execution"].is_null() => text("video_id") || text("file_id"),
+        _ => false,
+    };
+    if !source {
+        return false;
+    }
+    if !read {
+        return item["status"].is_null() || item["status"] == "completed";
+    }
+    // Whole-file reads may omit interval and sampling options.
+    let start = item["start_seconds"].as_f64().unwrap_or(0.0);
+    item["status"] == "completed"
+        && (item["start_seconds"].is_null() || item["start_seconds"].is_number() && start >= 0.0)
+        && (item["end_seconds"].is_null()
+            || item["end_seconds"].as_f64().is_some_and(|end| end > start))
+        && (item["modalities"].is_null()
+            || item["modalities"].as_array().is_some_and(|parts| {
+                !parts.is_empty()
+                    && parts
+                        .iter()
+                        .all(|part| matches!(part.as_str(), Some("frames" | "audio")))
+            }))
+}
+
 pub(crate) fn item_has_output(item: &Value) -> bool {
+    if matches!(
+        item["type"].as_str(),
+        Some("video_read_call" | "video_metadata_call")
+    ) {
+        return video_call_has_output(item);
+    }
     if item
         .get("content")
         .and_then(Value::as_array)
@@ -400,7 +445,7 @@ fn final_item_has_output(item: &Value) -> bool {
                     .as_array()
                     .is_some_and(|parts| parts.iter().any(part_has_text))
         }
-        Some("message") => item_has_output(item),
+        Some("message" | "video_metadata_call" | "video_read_call") => item_has_output(item),
         Some("image_generation_call") => text("result"),
         Some("mcp_list_tools") => text("server_label") && item["tools"].is_array(),
         _ => {
@@ -458,6 +503,16 @@ pub(crate) fn encode_event(event_type: &str, payload: &Value) -> Result<Bytes, S
 mod tests {
     use super::has_real_output;
     use serde_json::json;
+
+    #[test]
+    fn video_stream_commits_only_an_actionable_call() {
+        let mut event = json!({"item": {"type":"video_read_call", "status":"in_progress", "id":"vrc_1", "call_id":"call_1", "video_id":"demo", "execution":"client"}});
+        assert!(!has_real_output("response.output_item.added", &event));
+        event["item"]["status"] = json!("completed");
+        assert!(has_real_output("response.output_item.done", &event));
+        event["item"]["modalities"] = json!([]);
+        assert!(!has_real_output("response.output_item.done", &event));
+    }
 
     #[test]
     fn only_tiny_zero_audio_is_a_placeholder() {

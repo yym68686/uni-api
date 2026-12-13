@@ -66,6 +66,15 @@ impl GatewayRuntime {
                         .cloned(),
                     ..Default::default()
                 });
+            // Only advertise Astra audio when this caller can reach an actual
+            // Astra Responses route. Media filtering runs before scheduling.
+            use crate::protocols::responses::media::{astra, native};
+            capabilities.astra_audio |= astra(&model)
+                && native(&provider)
+                && provider
+                    .models
+                    .get(&model)
+                    .is_some_and(|target| astra(target));
             let tiers = &mut capabilities.tiers;
             // The global switch selects a routing policy; it does not change
             // what the configured channels have been verified to support.

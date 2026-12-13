@@ -2303,6 +2303,7 @@ async fn prepare_upstream_attempt(
         request_type: prepared.request_type,
         reasoning_effort: None,
         stream: prepared.downstream_stream,
+        media: Default::default(),
     };
     let policy_stream = if prepared.upstream_stream
         && !prepared.downstream_stream

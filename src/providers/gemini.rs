@@ -834,6 +834,11 @@ pub(crate) fn compaction_media_part(part: &Value) -> Option<Value> {
             let normalized;
             let part = if part.get("input_audio").is_some() {
                 part
+            } else if let Some((data, format)) =
+                crate::protocols::responses::media::chat_audio(part)
+            {
+                normalized = json!({"input_audio":{"data":data, "format":format}});
+                &normalized
             } else {
                 normalized =
                     json!({"input_audio":{"data":part.get("data")?, "format":part["format"]}});

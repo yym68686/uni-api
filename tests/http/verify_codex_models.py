@@ -200,7 +200,11 @@ def verify(binary):
                             "gpt-6.3-astra": astra_prompt,
                         }.get(slug, known["gpt-5.6-sol"]["base_instructions"])
                         assert card["base_instructions"] == expected_prompt, slug
-                        assert card["supported_reasoning_levels"] == known["gpt-5.6-sol"]["supported_reasoning_levels"]
+                        expected_levels = known["gpt-5.6-sol"]["supported_reasoning_levels"]
+                        if slug == "gpt-6.3-astra":
+                            assert card["input_modalities"] == ["text", "image", "audio"]
+                            expected_levels = expected_levels + [{"effort": "persistent", "description": "Keep working on long-running tasks"}]
+                        assert card["supported_reasoning_levels"] == expected_levels
                     else:
                         assert card["base_instructions"] == gpt_6_2_prompt, slug
                         if slug in gemini_efforts:

@@ -19,7 +19,14 @@ def message(text):
 
 
 CALL = {"type": "function_call", "call_id": "call_fixture", "name": "lookup"}
+META = {"type": "video_metadata_call", "execution": "client", "id": "vmc_1", "call_id": "call_meta", "video_id": "demo"}
+READ = {**META, "type": "video_read_call", "id": "vrc_1", "call_id": "call_read", "status": "completed",
+        "start_seconds": 0, "end_seconds": 0.5, "modalities": ["frames", "audio"], "frames": {"fps": 2}, "compression": 0.05}
 RETRY = {
+    "video-missing-source": [{**META, "video_id": " "}],
+    "video-shell": [{**READ, "call_id": ""}],
+    "video-invalid-range": [{**READ, "start_seconds": 1}],
+    "video-pending": [{**READ, "status": "in_progress"}],
     "empty-array": [],
     "missing-output": None,
     "whitespace": [message(" \t\n")],
@@ -31,6 +38,9 @@ RETRY = {
     "invalid-json": b"<html>private-upstream-body</html>",
 }
 ACCEPT = {
+    "video-metadata": [META],
+    "video-read": [READ],
+    "video-file": [{**READ, "execution": "server", "video_id": None, "file_id": "file-123"}],
     "real-zero-usage": [message("real output with zero usage")],
     "function-call": [{**CALL, "arguments": "{}"}],
     "custom-call": [{"type": "custom_tool_call", "call_id": "call_custom", "name": "echo", "input": ""}],

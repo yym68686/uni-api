@@ -47,6 +47,10 @@ fn responses_to_chat_request_inner(
     let root = input
         .as_object()
         .ok_or_else(|| "responses request body must be an object".to_owned())?;
+    use crate::protocols::responses::media::Media;
+    if matches!(Media::classify(input), Media::Native | Media::Stored) {
+        return Err("This media requires a native Responses route".into());
+    }
     let mut messages = Vec::new();
     if let Some(instructions) = root
         .get("instructions")
@@ -256,14 +260,8 @@ pub(crate) fn responses_input_to_chat_content(content: Option<&Value>) -> Value 
                     "type":"image_url",
                     "image_url":{"url":part.get("image_url").cloned().unwrap_or(Value::Null)},
                 })),
-                Some("input_audio") => Some(json!({
-                    "type":"input_audio",
-                    "input_audio":part.get("input_audio").cloned().unwrap_or_else(|| {
-                        json!({
-                            "data":part.get("data").cloned().unwrap_or(Value::Null),
-                            "format":part.get("format").cloned().unwrap_or(Value::Null),
-                        })
-                    }),
+                Some("input_audio") => crate::protocols::responses::media::chat_audio(part).map(|(data, format)| json!({
+                    "type":"input_audio", "input_audio": {"data": data, "format": format}
                 })),
                 _ => None,
             })

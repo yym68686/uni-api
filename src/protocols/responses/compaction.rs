@@ -74,7 +74,13 @@ fn message(text: String) -> Value {
 fn is_attachment(part: &Value) -> bool {
     matches!(
         part["type"].as_str(),
-        Some("input_image" | "input_file" | "input_audio" | "computer_screenshot")
+        Some(
+            "input_image"
+                | "input_file"
+                | "input_audio"
+                | "input_video_reference"
+                | "computer_screenshot"
+        )
     )
 }
 
@@ -216,7 +222,13 @@ pub(crate) fn summary_request(
                         } else if let Some(value) = item.get(field) {
                             transcript.text.push_str(field);
                             transcript.text.push_str(": ");
-                            if is_tool_output && field == "output" {
+                            if kind == "video_read_call_output"
+                                && field == "output"
+                                && value.is_object()
+                            {
+                                // Never serialize frame/audio data URLs into a text prompt.
+                                transcript.text.push_str(ATTACHMENT_PLACEHOLDER);
+                            } else if is_tool_output && field == "output" {
                                 transcript.tool_output(value, media_part);
                             } else {
                                 transcript.value(value);

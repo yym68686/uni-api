@@ -290,6 +290,16 @@ def verify(binary, native):
                     assert "maxOutputTokens" not in body["generationConfig"]
                     assert "tools" not in body and "toolConfig" not in body
 
+                compact("arbitrary-chat", [{"role": "user", "content": "summarize"},
+                    {"type": "video_read_call_output", "call_id": "clip", "output": {
+                        "audio": {"audio_url": "data:audio/wav;base64,PRIVATE_CLIP"},
+                        "frames": [{"image_url": "data:image/jpeg;base64,PRIVATE_FRAME"}]}}])
+                assert "PRIVATE_" not in json.dumps(server.hits[-1][1])
+                compact(GEMINI[0], [{"role": "user", "content": [
+                    {"type": "input_text", "text": "summarize"},
+                    {"type": "input_audio", "audio_url": "data:audio/wav;base64," + audio_data}]}])
+                assert {"inlineData": {"mimeType": "audio/wav", "data": audio_data}} in server.hits[-1][1]["contents"][0]["parts"]
+
                 compact("arbitrary-chat", tool_history[1:])
                 _, body = server.hits[-1]
                 transcript = body["messages"][-1]["content"][0]["text"]
