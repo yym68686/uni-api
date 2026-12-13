@@ -182,7 +182,7 @@ pub(crate) async fn next_generic_hedge_plan(
             execution
                 .state
                 .runtime
-                .select_provider_key(&provider, &original_model)
+                .select_provider_key(&provider, &original_model, &execution.path)
                 .await
         };
         let (provider_key_raw, provider_rate) = match key_selection {
@@ -755,6 +755,7 @@ pub(crate) async fn run_hedged_attempt_loop(
                         .state
                         .runtime
                         .cool_failed_route(FailedRoute {
+                            endpoint: &execution.path,
                             provider: &context.provider,
                             key: &context.provider_key,
                             original_model: &context.original_model,
@@ -1102,7 +1103,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         } else {
             state
                 .runtime
-                .select_provider_key(&provider, &original_model)
+                .select_provider_key(&provider, &original_model, &path)
                 .await
         };
         let (provider_key_raw, provider_rate) = match key_selection {
@@ -1612,6 +1613,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                                 outcome_state
                                     .runtime
                                     .cool_failed_route(FailedRoute {
+                                        endpoint: &outcome_path,
                                         provider: &outcome_provider,
                                         key: &outcome_provider_key,
                                         original_model: &outcome_original_model,
@@ -1832,6 +1834,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     state
                         .runtime
                         .cool_failed_route(FailedRoute {
+                            endpoint: &path,
                             provider: &provider,
                             key: &provider_key_raw,
                             original_model: &original_model,

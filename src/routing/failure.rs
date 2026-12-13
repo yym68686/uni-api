@@ -187,3 +187,65 @@ pub(crate) fn is_missing_persisted_item_error(detail: &str) -> bool {
         && lower.contains("items are not persisted when")
         && lower.contains("store")
 }
+
+/// New API can report an unsupported search endpoint as an HTTP 500 with
+/// `invalid_request`. Neither that status nor that code alone is conclusive.
+pub(crate) fn unsupported_alpha_search(status: u16, detail: &str) -> bool {
+    if !matches!(status, 404 | 405 | 500 | 501 | 502) {
+        return false;
+    }
+    let parsed = serde_json::from_str::<Value>(detail).ok();
+    let message = if let Some(payload) = parsed.as_ref() {
+        let error = payload.get("error").unwrap_or(payload);
+        let code = error
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        match code {
+            "unsupported_endpoint" | "endpoint_not_supported" => return true,
+            "" | "invalid_request" | "invalid_request_error" | "upstream_error" => (),
+            _ => return false,
+        }
+        error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    } else {
+        detail
+    };
+    let message = message.trim();
+    let message = message
+        .split_once(" (request id: ")
+        .filter(|(_, suffix)| suffix.ends_with(')'))
+        .map_or(message, |(text, _)| text);
+    message.eq_ignore_ascii_case("channel does not support /v1/alpha/search")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_requires_an_explicit_endpoint_error() {
+        let message = "channel does not support /v1/alpha/search";
+        assert!(unsupported_alpha_search(500, message));
+        assert!(unsupported_alpha_search(
+            405,
+            r#"{"error":{"code":"unsupported_endpoint"}}"#
+        ));
+        for status in [400, 401, 402, 403, 413, 429, 504] {
+            assert!(!unsupported_alpha_search(status, message));
+        }
+        for text in [
+            "channel does not support /v1/alpha/search/other",
+            "channel does not support /v1/responses",
+            "channel does not support this model",
+            "invalid input: channel does not support /v1/alpha/search",
+            r#"{"error":{"code":"invalid_request","message":"invalid search query"}}"#,
+            r#"{"error":{"code":"model_not_found","message":"channel does not support /v1/alpha/search"}}"#,
+            r#"{"error":{"code":"insufficient_quota","message":"channel does not support /v1/alpha/search"}}"#,
+        ] {
+            assert!(!unsupported_alpha_search(500, text), "{text}");
+        }
+    }
+}

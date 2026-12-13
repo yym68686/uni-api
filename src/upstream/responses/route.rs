@@ -443,7 +443,7 @@ impl ResponsesRoute {
             };
             let (provider_key_raw, provider_rate) = match self
                 .store
-                .select_provider_key(&provider, &original_model)
+                .select_provider_key(&provider, &original_model, &self.endpoint)
                 .await
             {
                 ProviderKeySelection::Selected(key, rate) => (key, rate),
@@ -772,6 +772,7 @@ impl ResponsesRoute {
             ) {
                 self.store
                     .cool_failed_route(FailedRoute {
+                        endpoint: &self.endpoint,
                         provider,
                         key,
                         original_model,

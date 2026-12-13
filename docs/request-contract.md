@@ -20,6 +20,11 @@ execution retains protocol conversion and other endpoint transports.
   prevents a later dispatch; it does not cancel an already dispatched request.
   A missing-item protocol repair retains its original key and wire plan, while
   checking these live gates and charging the provider-key rate for its new send.
+* When an upstream explicitly rejects `/v1/alpha/search` as unsupported, the
+  existing `cooldown_period` applies only to search on that provider and upstream
+  model. The skip reason is `provider_endpoint_cooldown`. The rejection leaves
+  provider keys, the model circuit and ordinary conversation routes available.
+  Shared cooldowns still block search. HTTP 400 retains its request-scoped policy.
 * `ResolvedAttemptPolicy` resolves proxy, HTTP version, timeouts, keepalive and
   Responses commit/normalization limits from the fixed snapshot. Codex OAuth
   refresh uses the same proxy selection. `providers::responses` constructs the

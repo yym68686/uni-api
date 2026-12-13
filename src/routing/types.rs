@@ -8,6 +8,7 @@ pub(crate) struct FailedRoute<'a> {
     pub(crate) provider: &'a Provider,
     pub(crate) key: &'a str,
     pub(crate) original_model: &'a str,
+    pub(crate) endpoint: &'a str,
     pub(crate) has_alternative: bool,
     pub(crate) status: u16,
     pub(crate) detail: &'a str,

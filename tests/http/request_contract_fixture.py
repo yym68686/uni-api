@@ -50,6 +50,14 @@ class Peer(BaseHTTPRequestHandler):
                                  'header_names': sorted(self.headers.keys())})
         hook = getattr(self.server, 'on_request', None)
         if hook: hook(role, case)
+        if role == 'first' and self.path.endswith('/v1/alpha/search') and hasattr(self.server, 'search_error'):
+            raw = json.dumps(self.server.search_error).encode()
+            self.send_response(500)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if case == 'missing-item' and role == 'first':
             raw = json.dumps({'error': {'code': None, 'type': 'invalid_request_error', 'param': 'input',
                 'message': "Item with id 'rs_fixture' not found. Items are not persisted when `store` is set to false. Try again with `store` set to true, or remove this item from your input."}}).encode()

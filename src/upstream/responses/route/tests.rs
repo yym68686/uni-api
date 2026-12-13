@@ -1840,7 +1840,7 @@ async fn local_cooldown_skip_does_not_overwrite_last_upstream_failure() {
 
 #[tokio::test]
 async fn committed_stream_failures_cool_only_the_failed_route_without_retrying() {
-    use crate::runtime::scheduling::ProviderKeySelection;
+    use crate::runtime::scheduling::{CooldownScope, ProviderKeySelection};
 
     for (kind, should_cool) in [
         ("protocol_error", true),
@@ -1880,10 +1880,13 @@ async fn committed_stream_failures_cool_only_the_failed_route_without_retrying()
         );
         let selected = route
             .store
-            .select_provider_key(&upstream, "gpt-upstream")
+            .select_provider_key(&upstream, "gpt-upstream", &route.endpoint)
             .await;
         assert_eq!(
-            matches!(selected, ProviderKeySelection::ChannelCooling),
+            matches!(
+                selected,
+                ProviderKeySelection::Cooling(CooldownScope::Channel)
+            ),
             should_cool,
             "{kind}"
         );
@@ -1891,7 +1894,7 @@ async fn committed_stream_failures_cool_only_the_failed_route_without_retrying()
             matches!(
                 route
                     .store
-                    .select_provider_key(&upstream, "another-model")
+                    .select_provider_key(&upstream, "another-model", &route.endpoint)
                     .await,
                 ProviderKeySelection::Selected(..)
             ),

@@ -265,13 +265,18 @@ impl GatewayRuntime {
                 return None;
             }
             let upstream = provider.models.get(&model)?;
-            let route_cooling = cooldowns.get(&(provider.name.to_string(), upstream.clone())).is_some_and(|until| *until > now);
+            let route_cooling = cooldowns.get(&(provider.name.to_string(), upstream.clone())).and_then(|cooldown| cooldown.blocked(endpoint, now));
             let scope = if !internal && snapshot.routing.explicit(selected_id, &model) { "" } else { selected_id };
             let (eligible, reason) = if (!internal && snapshot.routing.disabled(selected_id, &model, &provider.name)) || controls.disabled(scope,&model,&provider.name) {
                 (false,"temporarily_disabled")
             } else if provider.api_keys.is_empty() && provider.client_email.is_none() {
                 (false, "no_provider_key")
-            } else if route_cooling { (false, "channel_cooldown") } else { (true, "eligible") };
+            } else if let Some(scope) = route_cooling {
+                (false, match scope {
+                    crate::runtime::scheduling::CooldownScope::Channel => "channel_cooldown",
+                    crate::runtime::scheduling::CooldownScope::Endpoint => "endpoint_cooldown",
+                })
+            } else { (true, "eligible") };
             let mut row = json!({"provider":provider.name.as_ref(),"model":model,"upstream_model":upstream,"engine":provider.engine.as_ref(),"engine_mode":provider.engine_mode.as_ref(),"endpoint":endpoint,"stream":stream,"eligible":eligible,"reason":reason});
             if crate::protocols::interactions::is_route(endpoint) {
                 row["interactions_mode"] = json!(if crate::providers::interactions::native(&provider, &model) {"native"} else {"translated"});

@@ -542,7 +542,7 @@ pub(crate) async fn run_moderation_preflight(
         };
         let (provider_key, provider_rate) = match state
             .runtime
-            .select_provider_key(provider, &original_model)
+            .select_provider_key(provider, &original_model, uri.path())
             .await
         {
             ProviderKeySelection::Selected(key, rate) => (key, rate),
