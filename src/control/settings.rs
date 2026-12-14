@@ -430,6 +430,11 @@ fn supported_paths() -> Vec<(&'static str, &'static str, &'static str)> {
             "请求改写",
             "json",
         ),
+        (
+            "preferences/tool_schema_compatibility",
+            "请求改写",
+            "string",
+        ),
         ("preferences/upstream_stream_mode", "网络与适配", "json"),
         ("preferences/compaction_mode", "网络与适配", "json"),
         ("preferences/explicit_cache_guard", "请求规则", "boolean"),
@@ -561,6 +566,7 @@ pub(crate) fn compile(raw: &Value, previous: &Arc<Provider>) -> Result<Arc<Provi
                 return Err(field_error(&format!("/preferences/{key}")));
             }
         }
+        crate::providers::tool_schema::validate(p.get(crate::providers::tool_schema::KEY))?;
         if let Some(mode) = p.get("upstream_stream_mode") {
             crate::providers::stream_mode::validate(mode)?;
         }
@@ -1079,6 +1085,7 @@ impl GatewayRuntime {
         let mut candidate = state.clone();
         candidate.sequence += 1;
         let mut previews = Vec::new();
+        let mut channel_samples = Vec::new();
         let mut seen = BTreeSet::new();
         for original_change in &input.changes {
             if original_change.provider == crate::control::global_settings::SCOPE {
@@ -1108,24 +1115,7 @@ impl GatewayRuntime {
                 } else {
                     candidate.settings.insert(c.provider.clone(), next);
                 }
-                let effective = candidate.overlay(base.clone());
-                let provider = input
-                    .sample
-                    .get("provider")
-                    .and_then(Value::as_str)
-                    .and_then(|name| effective.providers_by_name.get(name))
-                    .or_else(|| effective.providers.first());
-                let sample=provider.map(|p| {
-                    let model=input.sample.get("model").and_then(Value::as_str).filter(|m|!m.is_empty()).unwrap_or_else(||p.models.keys().next().map(String::as_str).unwrap_or(""));
-                    let upstream=p.models.get(model).map(String::as_str).unwrap_or(model);
-                    let endpoint=input.sample.get("endpoint").and_then(Value::as_str).unwrap_or("/v1/responses");
-                    let stream=input.sample.get("stream").and_then(Value::as_bool).unwrap_or(true);
-                    let timeouts=crate::routing::timeouts::resolve_timeouts(&effective,p,model,upstream,&p.engine,stream,input.sample.get("request_type").and_then(Value::as_str),"",endpoint,"POST");
-                    json!({"scope":"global","provider":p.name.as_ref(),"model":model,"endpoint":endpoint,"stream":stream,"timeouts":timeouts,"hedging":crate::control::global_settings::resolved_hedging(&effective.preferences),"unknown_upstream_400_retries":crate::routing::unknown_400::configured(&effective.preferences)})
-                }).unwrap_or(json!({"scope":"global"}));
-                previews.push(
-                    json!({"provider":c.provider,"before":before,"after":after,"sample":sample}),
-                );
+                previews.push(json!({"provider":c.provider,"before":before,"after":after}));
                 continue;
             }
 
@@ -1272,6 +1262,15 @@ impl GatewayRuntime {
             } else {
                 candidate.settings.insert(c.provider.clone(), settings);
             }
+            channel_samples.push((previews.len(), compiled));
+            previews.push(json!({"provider":c.provider,"created":!original_change.copy_to_key.is_empty() || !original_change.create_to_key.is_empty(),"before":redact_at(&current,""),"after":redact_at(&merged,"")}));
+        }
+        // overlay() caches by revision and sequence. A batch has one sequence,
+        // so build its snapshot only once all changes are present. Previews and
+        // the serving route must both see this same final snapshot.
+        let effective = candidate.overlay(base.clone());
+        candidate.routing.validate(&base, &effective)?;
+        for (index, compiled) in channel_samples {
             let request_model = input
                 .sample
                 .get("model")
@@ -1294,9 +1293,9 @@ impl GatewayRuntime {
                 .get("endpoint")
                 .and_then(Value::as_str)
                 .unwrap_or("/v1/responses");
-            let effective = crate::protocols::interactions::is_route(endpoint)
+            let protocol = crate::protocols::interactions::is_route(endpoint)
                 .then(|| crate::config::model_protocol::effective(compiled.clone(), request_model));
-            let compiled = effective.as_deref().unwrap_or(&compiled);
+            let compiled = protocol.as_deref().unwrap_or(&compiled);
             let stream = input
                 .sample
                 .get("stream")
@@ -1315,9 +1314,8 @@ impl GatewayRuntime {
                         request_type,
                         facts.requested_service_tier,
                     );
-            let preview_snapshot = candidate.overlay(base.clone());
             let timeout = crate::routing::timeouts::resolve_timeouts(
-                &preview_snapshot,
+                &effective,
                 compiled,
                 request_model,
                 upstream,
@@ -1336,6 +1334,7 @@ impl GatewayRuntime {
             }
             let prepared = crate::providers::request::preview_channel_request(
                 compiled,
+                &effective.preferences,
                 request_model,
                 upstream,
                 endpoint,
@@ -1358,13 +1357,26 @@ impl GatewayRuntime {
             }
             // Payload may contain configured secrets. Only the field names leave
             // the gateway preview; unredacted headers/body never enter logs.
-            previews.push(json!({"provider":c.provider,"created":!original_change.copy_to_key.is_empty() || !original_change.create_to_key.is_empty(),"before":redact_at(&current,""),"after":redact_at(&merged,""),"sample":{"model":request_model,"upstream_model":upstream,"endpoint":endpoint,"timeouts":timeout,"excluded_endpoint":compiled.excluded_endpoints.iter().any(|e|e==endpoint),"excluded_request_type":excluded_type,"engine":compiled.engine.as_ref(),"base_url":compiled.base_url.as_ref(),"wire_request":wire,"excluded_rule":!crate::routing::filters::provider_accepts_request_rules(compiled,endpoint,request_model,input.sample.get("reasoning_effort").and_then(Value::as_str),request_type),"body":redact_at(&json!({"preferences":{"post_body_parameter_overrides":body}}),"")["preferences"]["post_body_parameter_overrides"]}}));
+            previews[index]["sample"] = json!({"model":request_model,"upstream_model":upstream,"endpoint":endpoint,"timeouts":timeout,"excluded_endpoint":compiled.excluded_endpoints.iter().any(|e|e==endpoint),"excluded_request_type":excluded_type,"engine":compiled.engine.as_ref(),"base_url":compiled.base_url.as_ref(),"wire_request":wire,"excluded_rule":!crate::routing::filters::provider_accepts_request_rules(compiled,endpoint,request_model,input.sample.get("reasoning_effort").and_then(Value::as_str),request_type),"body":redact_at(&json!({"preferences":{"post_body_parameter_overrides":body}}),"")["preferences"]["post_body_parameter_overrides"]});
         }
-        let effective = candidate.overlay(base.clone());
-        candidate.routing.validate(&base, &effective)?;
         for p in &mut previews {
             let name = p["provider"].as_str().unwrap().to_owned();
             if name == crate::control::global_settings::SCOPE {
+                let provider = input
+                    .sample
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .and_then(|name| effective.providers_by_name.get(name))
+                    .or_else(|| effective.providers.first());
+                let sample=provider.map(|p| {
+                    let model=input.sample.get("model").and_then(Value::as_str).filter(|m|!m.is_empty()).unwrap_or_else(||p.models.keys().next().map(String::as_str).unwrap_or(""));
+                    let upstream=p.models.get(model).map(String::as_str).unwrap_or(model);
+                    let endpoint=input.sample.get("endpoint").and_then(Value::as_str).unwrap_or("/v1/responses");
+                    let stream=input.sample.get("stream").and_then(Value::as_bool).unwrap_or(true);
+                    let timeouts=crate::routing::timeouts::resolve_timeouts(&effective,p,model,upstream,&p.engine,stream,input.sample.get("request_type").and_then(Value::as_str),"",endpoint,"POST");
+                    json!({"scope":"global","provider":p.name.as_ref(),"model":model,"endpoint":endpoint,"stream":stream,"timeouts":timeouts,"hedging":crate::control::global_settings::resolved_hedging(&effective.preferences),"unknown_upstream_400_retries":crate::routing::unknown_400::configured(&effective.preferences)})
+                }).unwrap_or(json!({"scope":"global"}));
+                p["sample"] = sample;
                 let keys = base
                     .api_key_order
                     .iter()
@@ -1376,11 +1388,6 @@ impl GatewayRuntime {
                 p["previous_keys"] = json!(affected(&state.overlay(base.clone()), &name));
                 p["affected_keys"] = json!(affected(&effective, &name));
             }
-        }
-        if !candidate.routing.is_empty() {
-            candidate
-                .routing
-                .validate(&base, &candidate.overlay(base.clone()))?;
         }
         let mut result = json!({"operation_id":input.operation_id,"status":if apply{"applied"}else{"validated"},"revision":if apply{candidate.revision(&base)}else{state.revision(&base)},"previews":previews,"settings_digest":digest(&candidate.settings)});
         result["intent"] = json!({"settings":candidate.settings,"temporary_definitions":candidate.settings_definitions(&base)});

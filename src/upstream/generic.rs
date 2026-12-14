@@ -248,6 +248,7 @@ pub(crate) async fn next_generic_hedge_plan(
         }
         let mut prepared = match build_attempt(
             &provider,
+            &execution.context.snapshot.preferences,
             &provider_key,
             &execution.request_model,
             &original_model,
@@ -320,6 +321,13 @@ pub(crate) async fn next_generic_hedge_plan(
         let attempt_started = Instant::now();
         unknown_400.dispatch(provider.name.as_ref(), &execution.request_id, &attempt_id);
         payload_413.dispatch(&provider.name, &execution.request_id, &attempt_id);
+        prepared.tool_schema_repairs.record(
+            &execution.request_id,
+            &attempt_id,
+            &provider.name,
+            &execution.request_model,
+            &execution.path,
+        );
         prepared.dispatch = execution.arrival.map(|arrival| {
             arrival.attempt(
                 crate::observability::metrics::MetricKey::new(
@@ -1174,6 +1182,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         }
         let mut prepared = match build_attempt(
             &provider,
+            &context.snapshot.preferences,
             &provider_key,
             &request_model,
             &original_model,
@@ -1304,6 +1313,13 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         let attempt_id = format!("{request_id}-r{}", attempt_index + 1);
         unknown_400.dispatch(provider.name.as_ref(), &request_id, &attempt_id);
         payload_413.dispatch(&provider.name, &request_id, &attempt_id);
+        prepared.tool_schema_repairs.record(
+            &request_id,
+            &attempt_id,
+            &provider.name,
+            &request_model,
+            &path,
+        );
         dispatched += 1;
         prepared.dispatch = arrival.map(|arrival| {
             arrival.attempt(

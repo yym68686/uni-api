@@ -518,6 +518,16 @@ impl ResponsesRoute {
                 );
                 continue;
             }
+            let repairs =
+                if self.wants_compact || self.request_type.as_deref() == Some("compaction") {
+                    Default::default()
+                } else {
+                    crate::providers::tool_schema::repair(
+                        &mut payload,
+                        &provider.preferences,
+                        &self.context.snapshot.preferences,
+                    )
+                };
             let collect_stream = !self.stream
                 && !self.wants_compact
                 && crate::providers::stream_mode::stream_only(
@@ -595,6 +605,13 @@ impl ResponsesRoute {
                 continue;
             }
             let timeout = policy.timeouts;
+            repairs.record(
+                &self.request_id,
+                &attempt_id,
+                &provider.name,
+                &self.request_model,
+                &self.endpoint,
+            );
             self.unknown_400
                 .dispatch(provider.name.as_ref(), &self.request_id, &attempt_id);
             self.payload_413

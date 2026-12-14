@@ -466,6 +466,7 @@ pub(crate) fn prepare(
         HeaderValue::from_str(key).map_err(|_| "Invalid Gemini provider key")?,
     );
     Ok(PreparedAttempt {
+        tool_schema_repairs: Default::default(),
         dispatch: None,
         provider_rate: None,
         method: Method::POST,

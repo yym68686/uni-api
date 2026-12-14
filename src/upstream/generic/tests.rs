@@ -505,6 +505,7 @@ fn gemini_to_responses_sends_normalized_thinking_and_only_real_tool_items() {
         .unwrap();
     let prepared = build_attempt(
         &provider,
+        &Default::default(),
         "key",
         "gemini-4-carbon",
         "google/gemini-4-carbon",
@@ -554,6 +555,7 @@ fn native_gemini_preserves_the_original_thinking_level() {
         .unwrap();
     let prepared = build_attempt(
         &provider,
+        &Default::default(),
         "key",
         "gemini-3-flash",
         "gemini-3-flash",
@@ -673,6 +675,7 @@ fn gemini_4_responses_map_named_levels_on_each_configured_wire() {
         };
         let prepared = build_attempt(
             &provider,
+            &Default::default(),
             "fixture",
             "public-alias",
             model,
@@ -719,6 +722,7 @@ fn gemini_4_responses_map_named_levels_on_each_configured_wire() {
             };
             let result = build_attempt(
                 &provider,
+                &Default::default(),
                 "fixture",
                 "public-alias",
                 model,
@@ -764,6 +768,7 @@ fn responses_to_gemini_only_sends_a_caller_supplied_output_cap() {
         };
         let prepared = build_attempt(
             &provider,
+            &Default::default(),
             "fixture",
             "gemini-4-neon",
             "gemini-4-neon",
@@ -813,6 +818,7 @@ fn responses_compat_compiles_to_gemini_and_restores_responses_shape() {
     let uri: Uri = "/v1/responses".parse().unwrap();
     let prepared = build_attempt(
         &provider,
+        &Default::default(),
         "key",
         "public-model",
         "gemini-2.5-pro",
@@ -1277,6 +1283,7 @@ fn alpha_search_strips_responses_fields_and_skips_provider_overrides() {
     let uri: Uri = ALPHA_SEARCH_ENDPOINT.parse().unwrap();
     let prepared = build_attempt(
         &provider,
+        &Default::default(),
         "key",
         "gpt-public",
         "gpt-upstream",
@@ -1334,6 +1341,7 @@ fn non_alpha_routes_still_apply_provider_overrides() {
     let uri: Uri = "/v1/moderations".parse().unwrap();
     let prepared = build_attempt(
         &provider,
+        &Default::default(),
         "key",
         "gpt-public",
         "gpt-upstream",

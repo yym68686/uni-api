@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from fact_sink import accept_facts
 from verify_dispatch_timing import free_port
 RESPONSE = {'id':'resp_fixture','object':'response','status':'completed','model':'test-model',
@@ -20,6 +21,7 @@ ERROR = {'error': {'type': 'invalid_request_error', 'code': 'invalid_request_err
                    'message': 'Relay backend hiccup', 'status_code': 400}}
 SCOPE = '__uni_console_global_preferences__'
 FIELD = '/preferences/unknown_upstream_400_retries'
+TOOL_MODE = '/preferences/tool_schema_compatibility'
 CHAT = {'id':'chat_fixture','object':'chat.completion','model':'test-model',
         'choices':[{'index':0,'message':{'role':'assistant','content':'OK'},'finish_reason':'stop'}]}
 
@@ -124,17 +126,23 @@ def verify(binary, native=True, semantic=False, hedging=False, collect=False, er
                     {'Authorization':'Bearer '+key,'Content-Type':'application/json','X-Request-ID':f'unknown400-{count}',**(extra or {})})
                 r=c.getresponse(); return r.status,r.read()
             finally: c.close()
-        def limit(value):
+        def configure(changes, valid=True):
             code,raw=call(path='/v1/channel-settings?provider='+SCOPE)
             assert code==200
             view=json.loads(raw)
-            mutation={'revision':view['revision'],'operation_id':f'set-{value}-{count}',
-                'changes':[{'provider':SCOPE,'set':{FIELD:value}}]}
+            mutation={'revision':view['revision'],'operation_id':uuid.uuid4().hex,
+                'changes':changes}
             code,raw=call('POST','/v1/channel-settings/validate',mutation)
+            if not valid:
+                assert code == 400, code
+                return
             assert code==200,(code,raw)
             code,raw=call('PATCH','/v1/channel-settings',mutation)
             assert code==200,(code,raw)
-        def check(want=200,names=('first','second'),key='retry',payload=None,target=False,flip=False,rescues=None):
+        def limit(value):
+            configure([{'provider':SCOPE,'set':{FIELD:value}}])
+        repairs = {}
+        def check(want=200,names=('first','second'),key='retry',payload=None,target=False,flip=False,rescues=None,wire_tools=None):
             nonlocal count
             shared['hits']=[]
             rid=f'unknown400-{count}'
@@ -156,7 +164,10 @@ def verify(binary, native=True, semantic=False, hedging=False, collect=False, er
             # when the 400 rescue budget is zero; committed output stays 200.
             assert code==want,(native,semantic,hedging,collect,count,code,raw[:200])
             assert [n for n,_ in shared['hits']]==list(names),(count,[n for n,_ in shared['hits']],names)
-            if len(names)>1:
+            if wire_tools is not None:
+                assert [json.loads(w)['tools'] for _,w in shared['hits']] == wire_tools
+                repairs[rid] = [name for name,tools in zip(names,wire_tools) if not tools[0]['parameters']['required']]
+            elif len(names)>1:
                 assert all(w==shared['hits'][0][1] for _,w in shared['hits']),'retry changed wire bytes'
             if want==200 and shared['mode'] not in ['postcommit','toolcommit']: assert b'OK' in raw
             if shared['mode']=='toolcommit' and not collect: assert b'c1' in raw
@@ -174,6 +185,23 @@ def verify(binary, native=True, semantic=False, hedging=False, collect=False, er
                 else: raise AssertionError('mock gateway not ready')
                 check(400,('first',)) # missing config defaults to zero
                 limit(1)
+                if selected_error is ERROR and not normalize and not flat and (native or semantic):
+                    # A repaired channel must never mutate the input used by another channel.
+                    fn = {'name':'private_fixture_fn','description':'fixture private schema','strict':False,
+                          'parameters':{'type':'object','additionalProperties':False,'properties':{},'required':['__labels__']}}
+                    original_tools = [dict(fn,type='function')]
+                    fixed_tools = copy.deepcopy(original_tools)
+                    fixed_tools[0]['parameters']['required'] = []
+                    request = dict(body,tools=original_tools if native else [{'type':'function','function':fn}])
+                    check(payload=request,wire_tools=[original_tools,original_tools])
+                    for scope in [SCOPE,'first']:
+                        configure([{'provider':scope,'set':{TOOL_MODE:'safe'}}],valid=False)
+                    configure([{'provider':SCOPE,'set':{TOOL_MODE:'labels_only'}},
+                               {'provider':'second','set':{TOOL_MODE:'off'}}])
+                    check(payload=request,wire_tools=[fixed_tools,original_tools])
+                    configure([{'provider':'second','set':{TOOL_MODE:'labels_only'}},
+                               {'provider':SCOPE,'set':{TOOL_MODE:'off'}}])
+                    check(payload=request,wire_tools=[original_tools,fixed_tools])
                 check(); check() # no provider-wide cooldown
                 check(key='disabled')
                 check(400,('first',) if native else (),key='admin',target=True)
@@ -229,7 +257,15 @@ def verify(binary, native=True, semantic=False, hedging=False, collect=False, er
                     assert len(events)==rescues,(rid,rescues,len(events))
                     assert [f['trace_detail']['upstream_400_retry_used'] for f in events]==list(range(1,rescues+1)),rid
                     assert all(f['trace_detail']['attempt_status_code']==(200 if semantic else 400) for f in events),rid
+                for rid,providers in repairs.items():
+                    events = [f for f in shared['facts'] if f.get('request_id')==rid and f.get('stage')=='tool_schema_repair']
+                    assert [f['provider'] for f in events] == providers
+                    for event in events:
+                        assert event['attempt_id'] and event['trace_detail'] == {
+                            'tool_schema_repaired':True,'tool_schema_repair_mode':'labels_only',
+                            'tool_schema_repaired_count':1,'tool_schema_removed_required_count':1}
                 encoded=json.dumps(shared['facts'])+(root/'log').read_text()
+                assert 'fixture private schema' not in encoded and 'private_fixture_fn' not in encoded
                 assert 'fixture-upstream-secret' not in encoded and 'fixture private input' not in encoded
                 assert (root/'config').read_bytes()==original
                 print(f'PASS all-upstream-400 native={native} semantic={semantic} hedging={hedging} collect={collect} flat={flat} generic_parameter={selected_error["error"]["message"]=="Invalid request parameter"}: {count} HTTP cases')

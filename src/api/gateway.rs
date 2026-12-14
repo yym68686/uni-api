@@ -550,6 +550,7 @@ pub(crate) async fn run_moderation_preflight(
         };
         let Ok(mut prepared) = build_attempt(
             provider,
+            &resolved.snapshot.preferences,
             &provider_key,
             model,
             &original_model,

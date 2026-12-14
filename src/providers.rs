@@ -11,6 +11,7 @@ pub(crate) mod overrides;
 pub(crate) mod request;
 pub(crate) mod responses;
 pub(crate) mod stream_mode;
+pub(crate) mod tool_schema;
 pub(crate) mod types;
 pub(crate) mod vertex;
 pub(crate) mod video;

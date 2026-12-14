@@ -28,6 +28,7 @@ pub(crate) fn record_log(log: &Value) {
             | "upstream_attempt"
             | "rust_request_spool"
             | "responses_missing_item_repair"
+            | "tool_schema_repair"
             | "upstream_400_retry"
             | "upstream_413_failover"
     ) {
@@ -75,6 +76,10 @@ pub(crate) fn record_log(log: &Value) {
         "resource_wait_ms",
         "failure_resource",
         "original_attempt_id",
+        "tool_schema_repaired",
+        "tool_schema_repaired_count",
+        "tool_schema_removed_required_count",
+        "tool_schema_repair_mode",
         "tool_pairs_converted",
         "reasoning_items_converted",
         "heartbeat_items_converted",

@@ -48,3 +48,37 @@ substantive output, within the normal `AUTO_RETRY` budget. Other 400s retain the
 policy above. Setting `preferences.service_tier_routing: false` retains legacy
 tier forwarding. Targeted probes and ordinary requests keep their existing
 behavior. Regression coverage uses loopback providers only.
+
+## Optional Responses tool schema compatibility
+
+Set `preferences.tool_schema_compatibility` to `labels_only` globally or on a
+provider. The default is `"off"`. A provider value overrides the global setting.
+Remove the provider value to inherit. Both settings accept hot updates through
+`/v1/channel-settings`.
+
+```yaml
+preferences:
+  tool_schema_compatibility: labels_only
+```
+
+Each Responses generation attempt, including one converted from Chat, starts
+with the original input and applies its own channel settings. After conversion
+and overrides, the compiler removes only the exact string `__labels__` from
+the top-level `parameters.required` of a function when all of these hold.
+
+- `strict` is absent or false.
+- The schema is an object with `additionalProperties: false` and a
+  `properties` map that omits `__labels__`.
+- `required` is an array of strings. Apart from the four schema fields above,
+  only `title`, `description`, and `$comment` are allowed at that level.
+
+Other required names keep their order. Nested schemas, tool calls, history,
+non-function tools, compaction and non-Responses wires are unchanged.
+The first attempt uses the same rule as later attempts. This setting adds
+no retries and leaves the HTTP 400 budget unchanged.
+
+A changed attempt emits a `tool_schema_repair` trace with
+`tool_schema_repaired`, `tool_schema_repair_mode`, `tool_schema_repaired_count`
+(number of functions) and `tool_schema_removed_required_count` (number of
+entries). Counts apply to the individual attempt. The event omits tool names,
+parameters and message content. Configuration previews never emit this event.

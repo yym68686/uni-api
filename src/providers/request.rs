@@ -52,6 +52,7 @@ pub(crate) const ALPHA_SEARCH_ENDPOINT: &str = "/v1/alpha/search";
 // refresh, key scheduling or model invocation occurs here.
 pub(crate) fn preview_channel_request(
     provider: &Provider,
+    global: &serde_json::Map<String, Value>,
     model: &str,
     upstream: &str,
     endpoint: &str,
@@ -75,6 +76,7 @@ pub(crate) fn preview_channel_request(
     };
     let attempt = build_attempt(
         provider,
+        global,
         "preview-key",
         model,
         upstream,
@@ -105,6 +107,7 @@ pub(crate) fn preview_channel_request(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_attempt(
     provider: &Provider,
+    global: &serde_json::Map<String, Value>,
     provider_key: &str,
     request_model: &str,
     original_model: &str,
@@ -172,6 +175,7 @@ pub(crate) fn build_attempt(
         };
         let mut attempt = build_attempt(
             provider,
+            global,
             provider_key,
             request_model,
             original_model,
@@ -287,6 +291,7 @@ pub(crate) fn build_attempt(
             AttemptBody::Replay(storage.clone_for_replay(), observation.clone())
         };
         return Ok(PreparedAttempt {
+            tool_schema_repairs: Default::default(),
             dispatch: None,
             provider_rate: None,
             method: method.clone(),
@@ -877,11 +882,17 @@ pub(crate) fn build_attempt(
             crate::providers::anthropic::normalize_haiku_thinking(root, &target_model);
         }
     }
-    // Capability applies only to the Responses generation wire endpoint (never compact/search).
-    if !is_alpha_search
+    // Apply wire preferences after channel overrides and protocol conversion.
+    let responses_generation = !is_alpha_search
         && !is_systemone
         && (generation_path == "/v1/responses" || adapter == ResponseAdapter::ResponsesToChat)
-        && crate::providers::stream_mode::responses_wire(&engine, &url)
+        && crate::providers::stream_mode::responses_wire(&engine, &url);
+    let tool_schema_repairs = if responses_generation && request_type != Some("compaction") {
+        super::tool_schema::repair(&mut payload, &provider.preferences, global)
+    } else {
+        Default::default()
+    };
+    if responses_generation
         && crate::providers::stream_mode::stream_only(provider, request_model, original_model)
     {
         payload["stream"] = Value::Bool(true);
@@ -994,6 +1005,7 @@ pub(crate) fn build_attempt(
         AttemptBody::Json(body)
     };
     Ok(PreparedAttempt {
+        tool_schema_repairs,
         dispatch: None,
         provider_rate: None,
         method: outgoing_method,

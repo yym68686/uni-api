@@ -29,6 +29,10 @@ pub(crate) fn compile_config_document(
             .and_then(|p| p.get(CONTEXT_OVERRIDES)),
         true,
     )?;
+    crate::providers::tool_schema::validate(
+        root.get("preferences")
+            .and_then(|p| p.get(crate::providers::tool_schema::KEY)),
+    )?;
     crate::routing::unknown_400::validate(
         root.get("preferences")
             .and_then(|p| p.get(crate::routing::unknown_400::KEY)),
@@ -47,6 +51,11 @@ pub(crate) fn compile_config_document(
         .flatten()
     {
         compile_model_protocols(provider)?;
+        crate::providers::tool_schema::validate(
+            provider
+                .get("preferences")
+                .and_then(|p| p.get(crate::providers::tool_schema::KEY)),
+        )?;
         if let Some(mode) = provider
             .get("preferences")
             .and_then(|p| p.get(crate::providers::responses::COMPACTION_MODE))
