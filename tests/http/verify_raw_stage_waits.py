@@ -75,6 +75,9 @@ try:
                 while time.monotonic()<deadline and not any(f['kind']=='attempt' for f in facts):time.sleep(.1)
                 attempt=next(f for f in facts if f['kind']=='attempt')
                 t=attempt['transport_timing'];raw=t['raw_stream'];tail=raw['totals']
+                # Fragmented metadata resets only the transport clock.
+                assert 180 <= t['max_transport_gap_ms'] < t['max_output_gap_ms'], t
+                assert t['max_output_gap_ms'] >= 440, t
                 assert t['upstream_http_version'] == 'HTTP/1.0', t
                 assert t['connection']['remote_addr'] == f'127.0.0.1:{server.server_port}', t
                 assert t['connection']['local_addr'] == f'{observed_peers[0][0]}:{observed_peers[0][1]}', t

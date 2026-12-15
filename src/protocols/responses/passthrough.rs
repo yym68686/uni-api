@@ -282,9 +282,11 @@ pub(crate) async fn prepare(
     let mut headers = filtered_response_headers(response.headers());
     // Body adapters and heartbeat insertion can change HTTP transfer framing.
     headers.remove("content-length");
+    let gaps = crate::observability::stream_gaps::StreamGaps::from_response(&response);
     let mut upstream = Box::pin(upstream_chunks(response, idle));
     let max_precommit_bytes = policy.max_precommit_bytes;
     let mut observer = Observer::new(started, policy);
+    observer.stats.gaps = gaps;
     observer.processor.require_access_programs = require_access_programs;
     let mut retained = BytesMut::new();
     let mut size = 0usize;

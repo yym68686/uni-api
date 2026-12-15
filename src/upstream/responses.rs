@@ -1041,7 +1041,7 @@ async fn preflight_attempt_with_trigger(
             .get("content-type")
             .is_some_and(|value| value == "text/event-stream");
     stats.stream_mode = mode.as_str();
-    let stream = Box::pin(response.bytes_stream());
+    let stream = Box::pin(stats.gaps.observe(response.bytes_stream()));
     let mut active = ActiveAttempt {
         decoder: SseDecoder::new(plan.max_event_bytes),
         processor: ResponsesProcessor::new(

@@ -7,6 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
 
 pub(crate) struct StreamStats {
+    pub(crate) gaps: super::stream_gaps::StreamGaps,
     pub(crate) transport_failed: bool,
     pub(crate) stream_mode: &'static str,
     pub(crate) upstream_bytes: u64,
@@ -37,8 +38,12 @@ pub(crate) struct StreamStats {
     pub(crate) raw_stream: Option<Box<RawStreamTiming>>,
 }
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, Default)]
 pub struct TransportTiming {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_transport_gap_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_gap_ms: Option<u64>,
     pub schema: u8,
     pub origin: String,
     pub headers_received_ms: Option<f64>,
@@ -100,6 +105,7 @@ impl StreamStats {
         attempt_id.hash(&mut sampler);
         let sampled = sample_bps >= 10_000 || sampler.finish() % 10_000 < sample_bps;
         Self {
+            gaps: Default::default(),
             transport_failed: false,
             stream_mode: "unknown",
             upstream_bytes: 0,
@@ -182,15 +188,15 @@ impl StreamStats {
         {
             self.first_text_ms = Some(elapsed);
         }
-        if self.first_output_ms.is_none()
-            && (has_real_output(event_type, payload)
-                || matches!(event_type, "response.completed" | "response.incomplete")
-                    && payload
-                        .pointer("/response/output")
-                        .and_then(Value::as_array)
-                        .is_some_and(|items| items.iter().any(item_has_output)))
+        if has_real_output(event_type, payload)
+            || matches!(event_type, "response.completed" | "response.incomplete")
+                && payload
+                    .pointer("/response/output")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| items.iter().any(item_has_output))
         {
-            self.first_output_ms = Some(self.started_at.elapsed().as_secs_f64() * 1000.0);
+            self.gaps.output();
+            self.first_output_ms.get_or_insert(elapsed);
         }
     }
 
@@ -282,7 +288,10 @@ impl StreamStats {
     }
 
     pub(crate) fn transport_timing(&self) -> TransportTiming {
+        let (max_transport_gap_ms, max_output_gap_ms) = self.gaps.maxima();
         TransportTiming {
+            max_transport_gap_ms,
+            max_output_gap_ms,
             schema: 1,
             origin: "attempt_http_send".into(),
             headers_received_ms: self.headers_received_ms,

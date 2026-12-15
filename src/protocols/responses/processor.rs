@@ -320,7 +320,7 @@ pub(crate) fn inspect_terminal_frame(
     stats: &mut StreamStats,
 ) -> Result<Option<Terminal>, String> {
     observe_light_frame(stats, frame);
-    if stats.first_output_ms.is_none() || stats.first_text_ms.is_none() {
+    if !terminal_candidate(frame) {
         // Observation is best-effort and cannot reject or rewrite raw traffic.
         if let Ok(parsed) = parse_sse_frame(frame) {
             if let Some(data) = parsed.data {
@@ -333,8 +333,6 @@ pub(crate) fn inspect_terminal_frame(
                 }
             }
         }
-    }
-    if !terminal_candidate(frame) {
         return Ok(None);
     }
     let parsed = parse_sse_frame(frame)?;

@@ -5,6 +5,7 @@ pub(crate) mod outcome;
 pub(crate) mod passthrough;
 pub(crate) mod request_trace;
 pub(crate) mod stream;
+pub(crate) mod stream_gaps;
 pub(crate) mod telemetry;
 pub(crate) mod timing;
 pub(crate) mod token_verification;

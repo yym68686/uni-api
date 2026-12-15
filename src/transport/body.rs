@@ -75,7 +75,11 @@ pub(crate) fn upstream_chunks(
     idle: Option<Duration>,
 ) -> impl futures_util::Stream<Item = Result<Bytes, io::Error>> + Send {
     futures_util::stream::unfold(
-        (response.bytes_stream(), false),
+        (
+            crate::observability::stream_gaps::StreamGaps::from_response(&response)
+                .observe(response.bytes_stream()),
+            false,
+        ),
         move |(mut stream, ended)| async move {
             if ended {
                 return None;

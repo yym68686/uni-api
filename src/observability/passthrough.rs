@@ -24,6 +24,7 @@ pub(crate) fn observe(
     let (tx, rx) = oneshot::channel();
     let mut observer = Observer::new();
     observer.start = started;
+    observer.gaps = crate::observability::stream_gaps::StreamGaps::from_response(&response);
     observer.observational_only = !control_routing;
     observer.sender = Some(tx);
     let body = futures_util::stream::unfold(
@@ -66,6 +67,7 @@ pub(crate) fn observe(
 }
 
 struct Observer {
+    gaps: crate::observability::stream_gaps::StreamGaps,
     observational_only: bool,
     line: Vec<u8>,
     overflow: bool,
@@ -90,6 +92,7 @@ impl Observer {
             line: Vec::new(),
             overflow: false,
             usage: Default::default(),
+            gaps: Default::default(),
             first_output_ms: None,
             response_created_ms: None,
             first_text_ms: None,
@@ -157,11 +160,10 @@ impl Observer {
             self.response_created_ms = Some(elapsed);
         }
         use crate::protocols::provider_stream::{text_output_value, Protocol};
-        if self.first_text_ms.is_none()
-            && [Protocol::Responses, Protocol::Claude, Protocol::Chat]
-                .iter()
-                .any(|p| text_output_value(*p, &value))
-        {
+        let text = [Protocol::Responses, Protocol::Claude, Protocol::Chat]
+            .iter()
+            .any(|p| text_output_value(*p, &value));
+        if self.first_text_ms.is_none() && text {
             self.first_text_ms = Some(elapsed);
         }
 
@@ -215,6 +217,9 @@ impl Observer {
                 .get("delta")
                 .and_then(Value::as_str)
                 .is_some_and(|v| !v.is_empty()));
+        if semantic || text {
+            self.gaps.output();
+        }
         if (semantic || self.first_text_ms.is_some()) && self.first_output_ms.is_none() {
             self.first_output_ms = Some(self.start.elapsed().as_secs_f64() * 1000.0);
         }

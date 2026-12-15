@@ -772,6 +772,7 @@ pub(crate) fn observe_stream(
     );
     let (sender, outcome) = oneshot::channel();
     let observation = Observation {
+        gaps: crate::observability::stream_gaps::StreamGaps::from_response(&upstream),
         decoder: Some(SseDecoder::new(1024 * 1024)),
         started,
         sender: Some(sender),
@@ -807,6 +808,7 @@ pub(crate) fn observe_stream(
 }
 
 struct Observation {
+    gaps: crate::observability::stream_gaps::StreamGaps,
     decoder: Option<SseDecoder>,
     started: Instant,
     sender: Option<oneshot::Sender<StreamOutcome>>,
@@ -849,6 +851,7 @@ impl Observation {
                             .as_str()
                             .is_some_and(|s| !s.is_empty()) =>
                 {
+                    self.gaps.output();
                     self.text_ms.get_or_insert(elapsed);
                 }
                 Some("interaction.completed") if self.kind.is_none() => {
@@ -960,6 +963,7 @@ mod tests {
     #[test]
     fn observes_only_complete_terminal_frames_and_does_not_double_count() {
         let mut o = Observation {
+            gaps: Default::default(),
             decoder: Some(SseDecoder::new(1024)),
             started: Instant::now(),
             sender: None,

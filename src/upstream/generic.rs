@@ -1383,6 +1383,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
             "started",
             None,
         );
+        let stream_gaps = ready.gaps.clone();
         match dispatch_upstream_attempt(
             &state,
             &provider,
@@ -1583,7 +1584,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                             terminal_kind: Some(final_facts.terminal.label().to_owned()),
                             failure_reason: outcome.failure_reason.map(str::to_owned),
                             response_completed: outcome.response_completed,
-                            transport_timing: None,
+                            transport_timing: stream_gaps.timing(),
                             duration_ms: Some(attempt_started.elapsed().as_secs_f64() * 1000.0),
                             first_output_ms: outcome.first_output_ms,
                             response_created_ms: outcome.response_created_ms,
@@ -1709,7 +1710,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     response_completed: collected_outcome
                         .as_ref()
                         .map(|v| v["kind"] == "completed"),
-                    transport_timing: None,
+                    transport_timing: stream_gaps.timing(),
                     duration_ms: Some(attempt_started.elapsed().as_secs_f64() * 1000.0),
                     first_output_ms: collected_outcome
                         .as_ref()
@@ -1824,7 +1825,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     terminal_kind: is_model_refusal.then(|| "completed".into()),
                     failure_reason: Some(failure.failure_reason.clone()),
                     response_completed: is_model_refusal.then_some(true),
-                    transport_timing: None,
+                    transport_timing: stream_gaps.timing(),
                     duration_ms: Some(attempt_started.elapsed().as_secs_f64() * 1000.0),
                     first_output_ms: None,
                     response_created_ms: None,
@@ -2263,6 +2264,7 @@ pub(crate) async fn send_attempt(
 }
 
 struct ReadyUpstreamAttempt {
+    gaps: crate::observability::stream_gaps::StreamGaps,
     attempt: PreparedAttempt,
     wire_body: Option<Bytes>,
     client: reqwest::Client,
@@ -2494,6 +2496,7 @@ async fn prepare_upstream_attempt(
         refusal: None,
     })?;
     Ok(ReadyUpstreamAttempt {
+        gaps: Default::default(),
         attempt: prepared,
         wire_body,
         client,
@@ -2512,6 +2515,7 @@ async fn dispatch_upstream_attempt(
     require_access_programs: bool,
 ) -> Result<AttemptSuccess, AttemptFailure> {
     let ReadyUpstreamAttempt {
+        gaps,
         attempt: prepared,
         client,
         request,
@@ -2541,7 +2545,7 @@ async fn dispatch_upstream_attempt(
     }
     let send_started = Instant::now();
     let started = tokio::time::Instant::from_std(send_started);
-    let response = await_with_hedge(
+    let mut response = await_with_hedge(
         client.execute(request),
         hedge_deadline(started, timeouts.first_byte),
         earliest_timeout(&[timeouts.write, timeouts.pool, timeouts.total])
@@ -2574,6 +2578,9 @@ async fn dispatch_upstream_attempt(
         );
     }
     let status = response.status();
+    if status.is_success() && prepared.upstream_stream && prepared.downstream_stream {
+        response.extensions_mut().insert(gaps);
+    }
     let attribution_headers = response.headers().clone();
     if !status.is_success() {
         let headers = response.headers().clone();

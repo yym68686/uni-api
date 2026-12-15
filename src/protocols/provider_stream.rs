@@ -72,7 +72,7 @@ struct StreamTimeouts {
     total: Option<Duration>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct TranslationOptions {
     include_usage: bool,
     require_terminal: bool,
@@ -82,8 +82,9 @@ struct TranslationOptions {
 
 // Observation has one origin: immediately before sending the upstream HTTP
 // request. Precommit filtering may discard wire events, never their timestamps.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct StreamTiming {
+    gaps: crate::observability::stream_gaps::StreamGaps,
     // Preserve the existing EOF/commit policy independently of added clocks.
     routing_output_seen: bool,
     started_at: tokio::time::Instant,
@@ -95,6 +96,7 @@ struct StreamTiming {
 impl StreamTiming {
     fn new(started_at: tokio::time::Instant) -> Self {
         Self {
+            gaps: Default::default(),
             routing_output_seen: false,
             started_at,
             first_output_ms: None,
@@ -128,8 +130,9 @@ impl StreamTiming {
         if self.first_text_ms.is_none() && text_output_value(protocol, value) {
             self.first_text_ms = Some(elapsed);
         }
-        if self.first_output_ms.is_none() && semantic_output_value(protocol, value) {
-            self.first_output_ms = Some(elapsed);
+        if semantic_output_value(protocol, value) {
+            self.gaps.output();
+            self.first_output_ms.get_or_insert(elapsed);
         }
     }
 
@@ -168,10 +171,11 @@ pub fn translate(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    let gaps = crate::observability::stream_gaps::StreamGaps::from_response(&response);
     spawn_translation(
         status,
         content_type,
-        Box::pin(response.bytes_stream()),
+        Box::pin(gaps.observe(response.bytes_stream())),
         protocol,
         output_protocol,
         model,
@@ -180,7 +184,10 @@ pub fn translate(
         total_timeout_seconds,
         false,
         false,
-        StreamTiming::new(observed_from),
+        StreamTiming {
+            gaps,
+            ..StreamTiming::new(observed_from)
+        },
     )
 }
 
@@ -197,10 +204,11 @@ pub(crate) fn translate_compaction(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    let gaps = crate::observability::stream_gaps::StreamGaps::from_response(&response);
     spawn_translation(
         response.status(),
         content_type,
-        Box::pin(response.bytes_stream()),
+        Box::pin(gaps.observe(response.bytes_stream())),
         protocol,
         OutputProtocol::Chat,
         String::new(),
@@ -209,7 +217,10 @@ pub(crate) fn translate_compaction(
         total_timeout_seconds,
         false,
         true,
-        StreamTiming::new(observed_from),
+        StreamTiming {
+            gaps,
+            ..StreamTiming::new(observed_from)
+        },
     )
 }
 
@@ -232,7 +243,8 @@ pub async fn translate_responses_to_chat(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let mut upstream: UpstreamStream = Box::pin(response.bytes_stream());
+    let gaps = crate::observability::stream_gaps::StreamGaps::from_response(&response);
+    let mut upstream: UpstreamStream = Box::pin(gaps.observe(response.bytes_stream()));
     let started = tokio::time::Instant::now();
     let first_deadline = positive_duration(first_byte_timeout_seconds).map(|value| started + value);
     let total_deadline = positive_duration(total_timeout_seconds).map(|value| started + value);
@@ -245,7 +257,10 @@ pub async fn translate_responses_to_chat(
     let idle = positive_duration(idle_timeout_seconds);
     let mut buffer = Vec::new();
     let mut retained = Vec::new();
-    let mut timing = StreamTiming::new(observed_from);
+    let mut timing = StreamTiming {
+        gaps,
+        ..StreamTiming::new(observed_from)
+    };
 
     loop {
         while let Some((end, separator)) = next_event_boundary(&buffer) {

@@ -191,6 +191,9 @@ def verify(binary, hedging):
                     for case in CASES:
                         first_fact = next(f for f in attempts if f["request_id"] == case and f["provider"] == f"first-{case}")
                         timing = first_fact["transport_timing"]
+                        assert timing["max_output_gap_ms"] >= timing["max_transport_gap_ms"] >= 0, timing
+                        if case == "idle-timeout":
+                            assert timing["max_transport_gap_ms"] >= 100, timing
                         assert timing["public_stream_ready_ms"] - first_fact["response_created_ms"] < 100, first_fact
                         if case in RETRIES or case in ("exhausted", "empty-terminal"):
                             assert first_fact["first_output_ms"] is None, first_fact
