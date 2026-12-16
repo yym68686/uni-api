@@ -145,6 +145,19 @@ impl ResponsesProcessor {
         validate_terminal(&event_type, &payload)?;
 
         let normalized = if let Some(normalizer) = self.normalizer.as_mut() {
+            if normalizer.is_non_message_space(&payload) {
+                stats.normalized_events = stats.normalized_events.saturating_add(1);
+                return Ok(ProcessedEvent {
+                    hold: false,
+                    wire: None,
+                    event_type: Some(event_type),
+                    commits: false,
+                    reasoning_progress: false,
+                    canonical_keepalive: false,
+                    terminal: None,
+                    access_programs_empty: false,
+                });
+            }
             normalizer.normalize(&mut payload)?
         } else {
             false

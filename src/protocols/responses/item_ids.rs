@@ -13,6 +13,23 @@ pub(crate) struct ResponsesItemIdNormalizer {
 }
 
 impl ResponsesItemIdNormalizer {
+    // A relay can send a space heartbeat referencing an existing reasoning
+    // or tool item. Inferring a message ID from the delta would rename it for
+    // every later event, including response.completed.
+    pub(crate) fn is_non_message_space(&self, payload: &Value) -> bool {
+        if payload["type"] != "response.output_text.delta" || payload["delta"] != " " {
+            return false;
+        }
+        let Some(id) = payload["item_id"].as_str() else {
+            return false;
+        };
+        let known = self.id_map.get(id).map(String::as_str).unwrap_or(id);
+        self.seen_ids.contains(known)
+            && ["rs_", "fc_", "ctc_"]
+                .iter()
+                .any(|prefix| known.starts_with(prefix))
+    }
+
     pub(crate) fn normalize(&mut self, payload: &mut Value) -> Result<bool, String> {
         let Some(root) = payload.as_object_mut() else {
             return Ok(false);

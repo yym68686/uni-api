@@ -3331,6 +3331,43 @@ mod tests {
     }
 
     #[test]
+    fn space_heartbeats_cannot_rename_non_message_items() {
+        for (kind, id) in [
+            ("function_call", "fc123"),
+            ("custom_tool_call", "ctc_x"),
+            ("reasoning", "rs_y"),
+        ] {
+            let mut processor = ResponsesProcessor::new("real_output".into(), true);
+            let mut stats = StreamStats::default();
+            let mut send = |e: Value| {
+                let wire = encode_event(e["type"].as_str().unwrap(), &e).unwrap();
+                let frame = SseDecoder::new(4096).feed(&wire).unwrap().remove(0);
+                processor.process(frame, &mut stats).unwrap().wire
+            };
+            let item = if kind == "reasoning" {
+                json!({"id":id,"type":kind,"encrypted_content":"opaque","summary":[]})
+            } else {
+                json!({"id":id,"type":kind,"name":"lookup","call_id":"call_1","arguments":"{}"})
+            };
+            let added =
+                send(json!({"type":"response.output_item.added","output_index":0,"item":item}))
+                    .unwrap();
+            let space = json!({"type":"response.output_text.delta","item_id":id,"output_index":0,"content_index":0,"delta":" "});
+            assert!(send(space.clone()).is_none());
+            let done =
+                send(json!({"type":"response.output_item.done","output_index":0,"item":item}))
+                    .unwrap();
+            assert!(send(space).is_none());
+            let terminal = send(json!({"type":"response.completed","response":{"status":"completed","output":[item],"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}})).unwrap();
+            for wire in [added, done, terminal] {
+                let wire = std::str::from_utf8(&wire).unwrap();
+                assert!(!wire.contains("msg_"), "{wire}");
+                assert!(wire.contains(if kind == "function_call" { "fc_" } else { id }));
+            }
+        }
+    }
+
+    #[test]
     fn codex_discards_only_abandoned_priming_before_real_output() {
         let prefix = vec![
             json!({"type":"response.created","response":{"id":"resp_ka_123","status":"in_progress"}}),
@@ -3379,6 +3416,17 @@ mod tests {
         direct[6]["output_index"] = json!(0);
         check(&direct, &[2, 3, 4], &[]);
         check(&direct, &[2, 3, 4], &[5, 5, 5]);
+        let mut parked = direct.clone();
+        parked[0]["response"]["id"] = json!("resp_normal");
+        parked[1] = json!({"type":"response.queued","response":{"id":"resp_normal"}});
+        parked[5]["response"]["id"] = json!("resp_normal");
+        for event in &mut parked[2..5] {
+            event["output_index"] = json!(900);
+        }
+        parked.insert(2, json!({"type":"response.audio.done"}));
+        check(&parked, &[3, 4, 5], &[5, 6, 6]);
+        parked[5]["output_index"] = json!(0);
+        check(&parked, &[], &[6]);
         let mut mixed = direct.clone();
         mixed.insert(
             5,

@@ -1,5 +1,5 @@
 //! Some relays prime the stream with a single space in an assistant message,
-//! then either reuse index zero or finish the empty message and advance to
+//! then either start the real output at zero or finish the empty message and advance to
 //! index one. Only the second form needs an index shift and terminal repair.
 use bytes::Bytes;
 use serde_json::Value;
@@ -22,6 +22,7 @@ enum State {
 pub(crate) struct Priming {
     state: State,
     keepalive_response: bool,
+    placeholder_index: u64,
     discard: Vec<usize>,
 }
 
@@ -31,8 +32,11 @@ impl Priming {
         if !self.pending() || kind == "keepalive" {
             return;
         }
-        let same_part =
-            |id: &str| e["item_id"] == id && e["output_index"] == 0 && e["content_index"] == 0;
+        let same_part = |id: &str| {
+            e["item_id"] == id
+                && e["output_index"] == self.placeholder_index
+                && e["content_index"] == 0
+        };
         let item = &e["item"];
         self.state = match (std::mem::take(&mut self.state), kind) {
             (State::Start, "response.created") => {
@@ -42,7 +46,7 @@ impl Priming {
                 State::Message
             }
             (State::Message, "response.output_item.added")
-                if e["output_index"] == 0
+                if e["output_index"].is_u64()
                     && item["type"] == "message"
                     && item["role"] == "assistant"
                     && item["status"] == "in_progress"
@@ -51,6 +55,7 @@ impl Priming {
             {
                 match item["id"].as_str() {
                     Some(id) if id.starts_with("msg_") && id.len() <= 64 => {
+                        self.placeholder_index = e["output_index"].as_u64().unwrap();
                         self.discard.push(index);
                         State::Part(id.to_owned())
                     }
@@ -73,7 +78,9 @@ impl Priming {
                 State::Pending(id)
             }
             (State::Pending(id), "response.output_item.added")
-                if self.keepalive_response
+                // Some relays park the first item at an out-of-order index
+                // (observed 900) before starting the real stream at zero.
+                if (self.keepalive_response || self.placeholder_index > 0)
                     && e["output_index"] == 0
                     && item["id"]
                         .as_str()
@@ -83,7 +90,7 @@ impl Priming {
             }
             (state @ State::Pending(_), "response.output_text.delta")
                 if e["delta"] == ""
-                    && e["output_index"] == 0
+                    && e["output_index"] == self.placeholder_index
                     && e["content_index"] == 0
                     && e.get("SSE-Keep-Alive").is_some() =>
             {
@@ -102,7 +109,7 @@ impl Priming {
                 State::Pending(id)
             }
             (State::Pending(id), "response.output_item.done")
-                if e["output_index"] == 0 && item["id"] == id && blank_message(item) =>
+                if self.placeholder_index == 0 && e["output_index"] == 0 && item["id"] == id && blank_message(item) =>
             {
                 self.discard.push(index);
                 State::Finished(id)
