@@ -24,7 +24,7 @@ use std::time::Duration;
 
 const INTERNAL_PREFIX: &str = "/_internal/rust-responses";
 
-pub async fn handler(State(state): State<AppState>, mut request: Request) -> Response<Body> {
+pub async fn handler(State(mut state): State<AppState>, mut request: Request) -> Response<Body> {
     let gemini = crate::protocols::gemini::route(request.uri().path()).map(|(_, a)| a.to_owned());
     let gemini_catalog = request.uri().path().starts_with("/v1beta/models");
     let interactions = crate::protocols::interactions::is_route(request.uri().path())
@@ -40,6 +40,37 @@ pub async fn handler(State(state): State<AppState>, mut request: Request) -> Res
     let cors = crate::api::cors::CorsRequest::from_headers(request.headers());
     if let Some(response) = cors.preflight_response(request.method(), request.headers()) {
         return response;
+    }
+    let mut lease = None;
+    if let Some(managed) = &state.managed_config {
+        if crate::api::gateway::supports(
+            request.method(),
+            request.uri().path().trim_end_matches('/'),
+        ) {
+            state.runtime = state.runtime.for_request().await;
+        }
+        if let Some(snapshot) = state.runtime.snapshot().await {
+            match managed.credentials.admit(
+                &snapshot,
+                &mut request,
+                managed.applied_revision().unwrap_or_default(),
+            ) {
+                Ok(active) => lease = active,
+                Err(mut response) => {
+                    cors.apply(&mut response);
+                    return *response;
+                }
+            }
+        }
+    }
+    if let Some(version) = &lease {
+        state.persistence.bind_credential(version.credential_id());
+        if let Some(arrival) = request
+            .extensions_mut()
+            .get_mut::<crate::observability::timing::RequestArrival>()
+        {
+            arrival.bind_credential(version.credential_id());
+        }
     }
     let trace = if crate::api::gateway::supports(
         request.method(),
@@ -70,6 +101,10 @@ pub async fn handler(State(state): State<AppState>, mut request: Request) -> Res
     cors.apply(&mut response);
     if let Some(trace) = trace {
         response = trace.response(response);
+    }
+    if let Some(lease) = lease {
+        let status = response.status();
+        response = response.map(|body| lease.attach(body, status));
     }
     response
 }

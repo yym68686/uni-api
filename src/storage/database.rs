@@ -10,6 +10,7 @@ const DEFAULT_WRITE_QUEUE: usize = 4096;
 
 #[derive(Clone)]
 pub struct Persistence {
+    credential_id: Option<String>,
     fact_writer: Option<crate::storage::facts::FactWriter>,
     backend: Arc<Backend>,
     writer: Option<mpsc::Sender<WriteEvent>>,
@@ -82,14 +83,40 @@ pub struct ChannelStat {
 }
 
 enum WriteEvent {
-    Request(RequestStat),
-    Channel(ChannelStat),
+    Request(RequestStat, StatIdentity),
+    Channel(ChannelStat, StatIdentity),
+}
+
+struct StatIdentity {
+    caller_id: String,
+    credential_id: String,
+}
+
+impl StatIdentity {
+    fn resolve(selector: &str, version: Option<&str>) -> Self {
+        let caller_id = crate::routing::catalog::key_id(selector);
+        let credential_id = version.unwrap_or(&caller_id).to_string();
+        Self {
+            caller_id,
+            credential_id,
+        }
+    }
+    // Legacy rows keep their old representation. Rotated callers persist only
+    // non-secret identifiers, including in the old compatibility column.
+    fn stored<'a>(&'a self, selector: &'a str) -> &'a str {
+        if self.credential_id == self.caller_id {
+            selector
+        } else {
+            &self.caller_id
+        }
+    }
 }
 
 impl Persistence {
     pub async fn initialize(disabled: bool) -> Result<Self, String> {
         if disabled {
             return Ok(Self {
+                credential_id: None,
                 fact_writer: crate::storage::facts::global(),
                 backend: Arc::new(Backend::Disabled),
                 writer: None,
@@ -154,10 +181,20 @@ impl Persistence {
         let (writer, receiver) = mpsc::channel(queue_capacity);
         spawn_writer(backend.clone(), receiver);
         Ok(Self {
+            credential_id: None,
             fact_writer,
             backend,
             writer: Some(writer),
         })
+    }
+
+    // AppState is cloned for each ingress request. All late stream completions
+    // and retries retain that request's version while charging one caller.
+    pub(crate) fn bind_credential(&mut self, id: &str) {
+        self.credential_id = Some(id.into());
+        if let Some(writer) = &mut self.fact_writer {
+            writer.credential_id = self.credential_id.clone();
+        }
     }
 
     pub fn disabled(&self) -> bool {
@@ -178,7 +215,11 @@ impl Persistence {
         let Some(writer) = &self.writer else {
             return;
         };
-        if writer.try_send(WriteEvent::Request(stat)).is_err() {
+        let identity = StatIdentity::resolve(&stat.api_key, self.credential_id.as_deref());
+        if writer
+            .try_send(WriteEvent::Request(stat, identity))
+            .is_err()
+        {
             eprintln!("rust_persistence_write_dropped record_type=request_stat");
         }
     }
@@ -189,7 +230,11 @@ impl Persistence {
         let Some(writer) = &self.writer else {
             return;
         };
-        if writer.try_send(WriteEvent::Channel(stat)).is_err() {
+        let identity = StatIdentity::resolve(&stat.api_key, self.credential_id.as_deref());
+        if writer
+            .try_send(WriteEvent::Channel(stat, identity))
+            .is_err()
+        {
             eprintln!("rust_persistence_write_dropped record_type=channel_stat");
         }
     }
@@ -271,8 +316,8 @@ impl Persistence {
                     let connection = sqlite_connection(&path)?;
                     connection
                         .query_row(
-                            "SELECT COALESCE(SUM((COALESCE(prompt_tokens, 0) * COALESCE(prompt_price, 0.3) + COALESCE(completion_tokens, 0) * COALESCE(completion_price, 1.0)) / 1000000.0), 0.0) FROM request_stats WHERE api_key = ?1 AND timestamp >= datetime(?2, 'unixepoch')",
-                            params![api_key, start_unix],
+                            "SELECT COALESCE(SUM((COALESCE(prompt_tokens, 0) * COALESCE(prompt_price, 0.3) + COALESCE(completion_tokens, 0) * COALESCE(completion_price, 1.0)) / 1000000.0), 0.0) FROM request_stats WHERE (caller_id=?3 OR (caller_id IS NULL AND api_key=?1)) AND timestamp >= datetime(?2, 'unixepoch')",
+                            params![api_key, start_unix,crate::routing::catalog::key_id(&api_key)],
                             |row| row.get::<_, f64>(0),
                         )
                         .map_err(|error| format!("query SQLite API-key cost: {error}"))
@@ -282,8 +327,8 @@ impl Persistence {
             }
             Backend::Postgres { client } => client
                 .query_one(
-                    "SELECT COALESCE(SUM((COALESCE(prompt_tokens, 0) * COALESCE(prompt_price, 0.3) + COALESCE(completion_tokens, 0) * COALESCE(completion_price, 1.0)) / 1000000.0), 0.0)::DOUBLE PRECISION FROM request_stats WHERE api_key = $1 AND timestamp >= to_timestamp($2)",
-                    &[&api_key, &start_unix],
+                    "SELECT COALESCE(SUM((COALESCE(prompt_tokens, 0) * COALESCE(prompt_price, 0.3) + COALESCE(completion_tokens, 0) * COALESCE(completion_price, 1.0)) / 1000000.0), 0.0)::DOUBLE PRECISION FROM request_stats WHERE (caller_id=$3 OR (caller_id IS NULL AND api_key=$1)) AND timestamp >= to_timestamp($2::bigint)",
+                    &[&api_key, &start_unix,&crate::routing::catalog::key_id(api_key)],
                 )
                 .await
                 .map(|row| row.get::<_, f64>(0))
@@ -328,7 +373,30 @@ async fn initialize_sqlite(path: PathBuf) -> Result<(), String> {
         let connection = sqlite_connection(&path)?;
         connection
             .execute_batch(SQLITE_SCHEMA)
-            .map_err(|error| format!("initialize SQLite stats schema: {error}"))
+            .map_err(|error| format!("initialize SQLite stats schema: {error}"))?;
+        for table in ["request_stats", "channel_stats"] {
+            for column in ["caller_id", "credential_id"] {
+                let exists: bool = connection
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name=?2)",
+                        params![table, column],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if !exists {
+                    connection
+                        .execute(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"), [])
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
+        connection
+            .execute(
+                "CREATE INDEX IF NOT EXISTS ix_request_stats_caller_id ON request_stats(caller_id)",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
     })
     .await
     .map_err(|error| format!("join SQLite schema initialization: {error}"))?
@@ -343,15 +411,27 @@ fn sqlite_connection(path: &PathBuf) -> Result<Connection, String> {
     connection
         .pragma_update(None, "journal_mode", "WAL")
         .map_err(|error| format!("configure SQLite WAL: {error}"))?;
+    connection
+        .create_scalar_function(
+            "caller_hash",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_DETERMINISTIC,
+            |ctx| {
+                Ok(ctx
+                    .get::<Option<String>>(0)?
+                    .map(|v| crate::routing::catalog::key_id(&v)))
+            },
+        )
+        .map_err(|e| e.to_string())?;
     Ok(connection)
 }
 
 fn sqlite_write(path: &PathBuf, event: WriteEvent) -> Result<(), String> {
     let connection = sqlite_connection(path)?;
     match event {
-        WriteEvent::Request(stat) => connection
+        WriteEvent::Request(stat,identity) => connection
             .execute(
-                "INSERT INTO request_stats (request_id, trace_id, endpoint, client_ip, process_time, first_response_time, provider, model, api_key, is_flagged, text, prompt_tokens, completion_tokens, total_tokens, prompt_price, completion_price, timing_spans) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                "INSERT INTO request_stats (request_id, trace_id, endpoint, client_ip, process_time, first_response_time, provider, model, api_key, is_flagged, text, prompt_tokens, completion_tokens, total_tokens, prompt_price, completion_price, timing_spans,caller_id,credential_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 params![
                     stat.request_id,
                     stat.trace_id,
@@ -361,7 +441,7 @@ fn sqlite_write(path: &PathBuf, event: WriteEvent) -> Result<(), String> {
                     stat.first_response_time,
                     stat.provider,
                     stat.model,
-                    stat.api_key,
+                    identity.stored(&stat.api_key),
                     stat.is_flagged,
                     stat.text,
                     stat.prompt_tokens,
@@ -370,20 +450,24 @@ fn sqlite_write(path: &PathBuf, event: WriteEvent) -> Result<(), String> {
                     stat.prompt_price,
                     stat.completion_price,
                     stat.timing_spans,
+                    identity.caller_id,
+                    identity.credential_id,
                 ],
             )
             .map(|_| ())
             .map_err(|error| format!("insert SQLite request stat: {error}")),
-        WriteEvent::Channel(stat) => connection
+        WriteEvent::Channel(stat,identity) => connection
             .execute(
-                "INSERT INTO channel_stats (request_id, provider, model, api_key, provider_api_key, success) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO channel_stats (request_id, provider, model, api_key, provider_api_key, success,caller_id,credential_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     stat.request_id,
                     stat.provider,
                     stat.model,
-                    stat.api_key,
+                    identity.stored(&stat.api_key),
                     stat.provider_api_key,
                     stat.success,
+                    identity.caller_id,
+                    identity.credential_id,
                 ],
             )
             .map(|_| ())
@@ -395,14 +479,19 @@ async fn initialize_postgres(client: &Client) -> Result<(), String> {
     client
         .batch_execute(POSTGRES_SCHEMA)
         .await
+        .map_err(|error| format!("initialize PostgreSQL stats schema: {error}"))?;
+    client
+        .batch_execute("ALTER TABLE request_stats ADD COLUMN IF NOT EXISTS caller_id TEXT, ADD COLUMN IF NOT EXISTS credential_id TEXT;
+          ALTER TABLE channel_stats ADD COLUMN IF NOT EXISTS caller_id TEXT, ADD COLUMN IF NOT EXISTS credential_id TEXT;")
+        .await
         .map_err(|error| format!("initialize PostgreSQL stats schema: {error}"))
 }
 
 async fn postgres_write(client: &Client, event: WriteEvent) -> Result<(), String> {
     match event {
-        WriteEvent::Request(stat) => client
+        WriteEvent::Request(stat,identity) => client
             .execute(
-                "INSERT INTO request_stats (request_id, trace_id, endpoint, client_ip, process_time, first_response_time, provider, model, api_key, is_flagged, text, prompt_tokens, completion_tokens, total_tokens, prompt_price, completion_price, timing_spans) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)",
+                "INSERT INTO request_stats (request_id, trace_id, endpoint, client_ip, process_time, first_response_time, provider, model, api_key, is_flagged, text, prompt_tokens, completion_tokens, total_tokens, prompt_price, completion_price, timing_spans,caller_id,credential_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
                 &[
                     &stat.request_id,
                     &stat.trace_id,
@@ -412,7 +501,7 @@ async fn postgres_write(client: &Client, event: WriteEvent) -> Result<(), String
                     &stat.first_response_time,
                     &stat.provider,
                     &stat.model,
-                    &stat.api_key,
+                    &identity.stored(&stat.api_key),
                     &stat.is_flagged,
                     &stat.text,
                     &stat.prompt_tokens,
@@ -421,21 +510,25 @@ async fn postgres_write(client: &Client, event: WriteEvent) -> Result<(), String
                     &stat.prompt_price,
                     &stat.completion_price,
                     &stat.timing_spans,
+                    &identity.caller_id,
+                    &identity.credential_id,
                 ],
             )
             .await
             .map(|_| ())
             .map_err(|error| format!("insert PostgreSQL request stat: {error}")),
-        WriteEvent::Channel(stat) => client
+        WriteEvent::Channel(stat,identity) => client
             .execute(
-                "INSERT INTO channel_stats (request_id, provider, model, api_key, provider_api_key, success) VALUES ($1,$2,$3,$4,$5,$6)",
+                "INSERT INTO channel_stats (request_id, provider, model, api_key, provider_api_key, success,caller_id,credential_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)",
                 &[
                     &stat.request_id,
                     &stat.provider,
                     &stat.model,
-                    &stat.api_key,
+                    &identity.stored(&stat.api_key),
                     &stat.provider_api_key,
                     &stat.success,
+                    &identity.caller_id,
+                    &identity.credential_id,
                 ],
             )
             .await
@@ -547,25 +640,34 @@ fn sqlite_token_usage(
     let connection = sqlite_connection(path)?;
     let mut statement = connection
         .prepare(
-            "SELECT api_key, model, SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens), COUNT(*) FROM request_stats WHERE (?1 IS NULL OR api_key = ?1) AND (?2 IS NULL OR model = ?2) AND (?3 IS NULL OR timestamp >= datetime(?3, 'unixepoch')) AND (?4 IS NULL OR timestamp < datetime(?4, 'unixepoch')) AND model IS NOT NULL AND model != '' GROUP BY api_key, model",
+            "SELECT COALESCE(caller_id,caller_hash(api_key)), model, SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens), COUNT(*) FROM request_stats WHERE (?1 IS NULL OR caller_id=?5 OR (caller_id IS NULL AND api_key=?1)) AND (?2 IS NULL OR model = ?2) AND (?3 IS NULL OR timestamp >= datetime(?3, 'unixepoch')) AND (?4 IS NULL OR timestamp < datetime(?4, 'unixepoch')) AND model IS NOT NULL AND model != '' GROUP BY 1, model",
         )
         .map_err(|error| format!("prepare SQLite token query: {error}"))?;
     let rows = statement
-        .query_map(params![api_key, model, start_unix, end_unix], |row| {
-            Ok(json!({
-                "api_key_prefix": mask_key(&row.get::<_, String>(0)?),
-                "model": row.get::<_, String>(1)?,
-                "total_prompt_tokens": row.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                "total_completion_tokens": row.get::<_, Option<i64>>(3)?.unwrap_or(0),
-                "total_tokens": row.get::<_, Option<i64>>(4)?.unwrap_or(0),
-                "request_count": row.get::<_, i64>(5)?,
-            }))
-        })
+        .query_map(
+            params![
+                api_key,
+                model,
+                start_unix,
+                end_unix,
+                api_key.map(crate::routing::catalog::key_id)
+            ],
+            |row| {
+                Ok(json!({
+                    "api_key_prefix": mask_key(&row.get::<_, String>(0)?),
+                    "model": row.get::<_, String>(1)?,
+                    "total_prompt_tokens": row.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                    "total_completion_tokens": row.get::<_, Option<i64>>(3)?.unwrap_or(0),
+                    "total_tokens": row.get::<_, Option<i64>>(4)?.unwrap_or(0),
+                    "request_count": row.get::<_, i64>(5)?,
+                }))
+            },
+        )
         .map_err(|error| format!("query SQLite token usage: {error}"))?;
     Ok(json!({
         "usage": rows.filter_map(Result::ok).collect::<Vec<_>>(),
         "query_details": {
-            "api_key_filter": api_key,
+            "api_key_filter": api_key.map(mask_key),
             "model_filter": model,
             "start_datetime": start_unix,
             "end_datetime": end_unix,
@@ -688,8 +790,8 @@ async fn postgres_token_usage(
 ) -> Result<Value, String> {
     let rows = client
         .query(
-            "SELECT api_key, model, SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens), COUNT(*) FROM request_stats WHERE ($1::text IS NULL OR api_key = $1) AND ($2::text IS NULL OR model = $2) AND ($3::bigint IS NULL OR timestamp >= to_timestamp($3)) AND ($4::bigint IS NULL OR timestamp < to_timestamp($4)) AND model IS NOT NULL AND model != '' GROUP BY api_key, model",
-            &[&api_key, &model, &start_unix, &end_unix],
+            "SELECT COALESCE(caller_id,'key-'||encode(sha256(convert_to(api_key,'UTF8')),'hex')), model, SUM(prompt_tokens)::bigint, SUM(completion_tokens)::bigint, SUM(total_tokens)::bigint, COUNT(*) FROM request_stats WHERE ($1::text IS NULL OR caller_id=$5 OR (caller_id IS NULL AND api_key=$1)) AND ($2::text IS NULL OR model = $2) AND ($3::bigint IS NULL OR timestamp >= to_timestamp($3)) AND ($4::bigint IS NULL OR timestamp < to_timestamp($4)) AND model IS NOT NULL AND model != '' GROUP BY 1, model",
+            &[&api_key, &model, &start_unix, &end_unix,&api_key.map(crate::routing::catalog::key_id)],
         )
         .await
         .map_err(|error| format!("query PostgreSQL token usage: {error}"))?;
@@ -706,7 +808,7 @@ async fn postgres_token_usage(
             })
         }).collect::<Vec<_>>(),
         "query_details": {
-            "api_key_filter": api_key,
+            "api_key_filter": api_key.map(mask_key),
             "model_filter": model,
             "start_datetime": start_unix,
             "end_datetime": end_unix,
@@ -723,7 +825,7 @@ async fn postgres_channel_rankings(
     let start = start_unix.unwrap_or_else(|| unix_seconds().saturating_sub(86_400));
     let rows = client
         .query(
-            "SELECT provider_api_key, COUNT(*), SUM(CASE WHEN success THEN 1 ELSE 0 END) FROM channel_stats WHERE provider = $1 AND timestamp >= to_timestamp($2) AND ($3::bigint IS NULL OR timestamp < to_timestamp($3)) AND provider_api_key IS NOT NULL GROUP BY provider_api_key",
+            "SELECT provider_api_key, COUNT(*), SUM(CASE WHEN success THEN 1 ELSE 0 END) FROM channel_stats WHERE provider = $1 AND timestamp >= to_timestamp($2::bigint) AND ($3::bigint IS NULL OR timestamp < to_timestamp($3)) AND provider_api_key IS NOT NULL GROUP BY provider_api_key",
             &[&provider, &start, &end_unix],
         )
         .await
@@ -879,5 +981,100 @@ mod tests {
     fn masks_long_keys_without_exposing_the_middle() {
         assert_eq!(mask_key("sk-1234567890"), "sk-1234...7890");
         assert_eq!(mask_key("short"), "short");
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    const SELECTOR: &str = "synthetic-caller";
+    fn charge(cost: i64, version: Option<&str>) -> WriteEvent {
+        let request = RequestStat {
+            api_key: SELECTOR.to_owned(),
+            request_id: format!("test-{cost}"),
+            model: "fixture".to_owned(),
+            prompt_price: 1.0,
+            prompt_tokens: cost * 1_000_000,
+            total_tokens: cost * 1_000_000,
+            ..Default::default()
+        };
+        WriteEvent::Request(request, StatIdentity::resolve(SELECTOR, version))
+    }
+
+    async fn check(store: Persistence) {
+        let total = store.total_cost(SELECTOR, 0).await.unwrap();
+        assert!(
+            (total - 80.).abs() < 0.0001,
+            "one caller must have 20 remaining, actual charge {total}"
+        );
+        let report = store
+            .token_usage(Some(SELECTOR), None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(report["usage"].as_array().unwrap().len(), 1);
+        assert_eq!(report["usage"][0]["request_count"], 3);
+        assert_eq!(report["usage"][0]["total_tokens"], 80_000_000);
+        assert!(!report.to_string().contains(SELECTOR));
+    }
+
+    #[tokio::test]
+    async fn sqlite_versions_preserve_cost_and_filter_on_upgrade() {
+        let path = std::env::temp_dir().join(crate::storage::facts::new_event_id("cost-test"));
+        let db = sqlite_connection(&path).unwrap();
+        db.execute_batch(SQLITE_SCHEMA).unwrap();
+        db.execute("INSERT INTO request_stats(api_key,model,prompt_price,prompt_tokens,total_tokens) VALUES(?1,'fixture',1.0,70000000,70000000)",params![SELECTOR]).unwrap();
+        initialize_sqlite(path.clone()).await.unwrap();
+        initialize_sqlite(path.clone()).await.unwrap();
+        sqlite_write(&path, charge(4, None)).unwrap();
+        sqlite_write(&path, charge(6, Some(&"d".repeat(64)))).unwrap();
+        let stored: String = db
+            .query_row(
+                "SELECT api_key FROM request_stats WHERE credential_id=?1",
+                params!["d".repeat(64)],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, crate::routing::catalog::key_id(SELECTOR));
+        check(Persistence {
+            backend: Arc::new(Backend::Sqlite { path: path.clone() }),
+            fact_writer: None,
+            writer: None,
+            credential_id: None,
+        })
+        .await;
+        drop(db);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_versions_preserve_cost_and_filter_on_upgrade() {
+        let Ok(dsn) = std::env::var("TEST_GATEWAY_DATABASE_URL") else {
+            return;
+        };
+        let (client, connection) = tokio_postgres::connect(&dsn, NoTls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client.batch_execute("BEGIN; CREATE SCHEMA isolated_credential_ledger; SET LOCAL search_path=isolated_credential_ledger").await.unwrap();
+        client.batch_execute(POSTGRES_SCHEMA).await.unwrap();
+        client.execute("INSERT INTO request_stats(api_key,model,prompt_price,prompt_tokens,total_tokens) VALUES($1,'fixture',1.0,70000000,70000000)",&[&SELECTOR]).await.unwrap();
+        initialize_postgres(&client).await.unwrap();
+        initialize_postgres(&client).await.unwrap();
+        postgres_write(&client, charge(4, None)).await.unwrap();
+        postgres_write(&client, charge(6, Some(&"d".repeat(64))))
+            .await
+            .unwrap();
+        let client = Arc::new(client);
+        check(Persistence {
+            backend: Arc::new(Backend::Postgres {
+                client: client.clone(),
+            }),
+            fact_writer: None,
+            writer: None,
+            credential_id: None,
+        })
+        .await;
+        client.batch_execute("ROLLBACK").await.unwrap();
     }
 }

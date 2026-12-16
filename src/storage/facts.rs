@@ -41,6 +41,7 @@ struct UploadConfig {
 
 #[derive(Clone)]
 pub struct FactWriter {
+    pub(crate) credential_id: Option<String>,
     sender: mpsc::Sender<Value>,
 }
 
@@ -98,9 +99,15 @@ impl FactWriter {
                 }
             }
         });
-        Some(Self { sender })
+        Some(Self {
+            sender,
+            credential_id: None,
+        })
     }
-    pub fn enqueue(&self, event: Value) {
+    pub fn enqueue(&self, mut event: Value) {
+        if let Some(id) = &self.credential_id {
+            event["credential_id"] = json!(id);
+        }
         QUEUED.fetch_add(1, Ordering::Relaxed);
         if self.sender.try_send(event).is_err() {
             QUEUED.fetch_sub(1, Ordering::Relaxed);

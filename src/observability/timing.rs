@@ -7,11 +7,17 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RequestArrival(Instant);
+pub(crate) struct RequestArrival(Instant, Option<[u8; 32]>);
 
 impl RequestArrival {
     pub(crate) fn now() -> Self {
-        Self(Instant::now())
+        Self(Instant::now(), None)
+    }
+
+    pub(crate) fn bind_credential(&mut self, version: &str) {
+        self.1 = hex::decode(version)
+            .ok()
+            .and_then(|bytes| bytes.try_into().ok());
     }
 
     pub(crate) fn attempt(
@@ -22,12 +28,14 @@ impl RequestArrival {
         api_key: &str,
     ) -> AttemptDispatch {
         let key_id = crate::routing::catalog::key_id(api_key);
-        let billing = Arc::new(crate::observability::billing::BillingAttempt::new(
+        let mut charge = crate::observability::billing::BillingAttempt::new(
             key.clone(),
             request_id.clone(),
             attempt_id.clone(),
             key_id.clone(),
-        ));
+        );
+        charge.credential_id = self.1.map(hex::encode).unwrap_or_else(|| key_id.clone());
+        let billing = Arc::new(charge);
         AttemptDispatch {
             arrival: self,
             key,
@@ -59,7 +67,8 @@ impl AttemptDispatch {
         *self.recorded.get_or_init(|| {
             let elapsed = self.arrival.0.elapsed().as_secs_f64() * 1000.0;
             metrics.observe_dispatch(&self.key, elapsed);
-            if let Some(writer) = crate::storage::facts::global() {
+            if let Some(mut writer) = crate::storage::facts::global() {
+                writer.credential_id = Some(self.billing.credential_id.clone());
                 writer.enqueue(crate::storage::facts::dispatch_event(
                     &self.key,
                     &self.request_id,
@@ -97,7 +106,7 @@ mod tests {
         let rows = vec![
             json!({"provider":"channel","model":"model","upstream_model":"upstream","endpoint":"/v1/responses","stream":true}),
         ];
-        let arrival = RequestArrival(Instant::now() - std::time::Duration::from_millis(250));
+        let arrival = RequestArrival(Instant::now() - std::time::Duration::from_millis(250), None);
         let dispatch = arrival.attempt(
             key.clone(),
             "request".into(),

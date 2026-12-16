@@ -38,6 +38,7 @@ pub(crate) struct BillingAttempt {
     request_id: String,
     attempt_id: String,
     caller_key_id: String,
+    pub(crate) credential_id: String,
     started: OnceLock<i64>,
     receipt: Mutex<Receipt>,
 }
@@ -53,6 +54,7 @@ impl BillingAttempt {
             key,
             request_id,
             attempt_id,
+            credential_id: caller_key_id.clone(),
             caller_key_id,
             started: OnceLock::new(),
             receipt: Mutex::new(Receipt::default()),
@@ -134,6 +136,7 @@ impl BillingAttempt {
             0.0,
         );
         event["kind"] = json!("billing");
+        event["credential_id"] = json!(self.credential_id);
         event["started_ms"] = json!(started);
         event["upstream_base"] = json!(r.base);
         event["upstream_key_hash"] = json!(r.key_hash);

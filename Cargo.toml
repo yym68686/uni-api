@@ -26,7 +26,7 @@ memchr = "2.7.4"
 multer = "=3.1.0"
 reqwest = { version = "=0.12.22", default-features = false, features = ["json", "multipart", "rustls-tls-webpki-roots", "socks", "stream"] }
 ring = "=0.17.14"
-rusqlite = { version = "=0.32.1", features = ["bundled"] }
+rusqlite = { version = "=0.32.1", features = ["bundled","functions"] }
 serde = { version = "=1.0.219", features = ["derive"] }
 serde_json = "=1.0.142"
 serde_yaml = { package = "serde_yaml", version = "=0.9.34-deprecated" }

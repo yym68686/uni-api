@@ -29,6 +29,8 @@ pub(crate) struct ManagedConfig {
     credential: Arc<str>,
     client: reqwest::Client,
     active: Arc<AtomicU64>,
+    pub(crate) credentials: super::credentials::Credentials,
+    anchor: Option<String>,
     serial: Arc<Mutex<()>>,
     allow_local_seed: bool,
 }
@@ -52,6 +54,7 @@ struct Versions {
     revision: u64,
     #[serde(default)]
     uninitialized: bool,
+    credential_policy: Option<super::credentials::Policy>,
     published: Option<Version>,
     pending: Option<Version>,
 }
@@ -90,8 +93,48 @@ impl ManagedConfig {
         {
             return Err("invalid managed configuration URL".into());
         }
-        let token = std::env::var("UNI_API_MANAGED_CONFIG_ADMIN_KEY")
-            .map_err(|_| "managed configuration admin key missing")?;
+        let anchor = std::env::var("UNI_API_MANAGED_ADMIN_ID").ok();
+        let management = match (
+            std::env::var("UNI_API_MANAGEMENT_CALLER_ID")
+                .ok()
+                .or_else(|| anchor.clone()),
+            std::env::var("UNI_API_MANAGEMENT_TOKEN").ok(),
+        ) {
+            (Some(id), Some(token)) => Some((id, token)),
+            (None, None) => None,
+            _ => return Err("incomplete management binding".into()),
+        };
+        let credentials = super::credentials::Credentials::new(management)?;
+        let credentials = match &anchor {
+            Some(id) => {
+                let mut unique = std::collections::BTreeSet::new();
+                for name in [
+                    "UNI_API_RUNTIME_CONFIG_TOKEN",
+                    "UNI_API_MANAGEMENT_TOKEN",
+                    "UNI_API_CONFIG_ACCESS_TOKEN",
+                    "FACTS_INGEST_TOKEN",
+                    "UNI_API_CONTROL_RESTORE_TOKEN",
+                ] {
+                    let secret =
+                        std::env::var(name).map_err(|_| "missing dedicated service credential")?;
+                    if secret.len() < 32 || !unique.insert(secret) {
+                        return Err("missing or reused service credential".into());
+                    }
+                }
+                credentials.with_configuration(
+                    id.clone(),
+                    std::env::var("UNI_API_CONFIG_ACCESS_TOKEN")
+                        .map_err(|_| "missing configuration access credential")?,
+                )?
+            }
+            None => credentials,
+        };
+        let token = std::env::var(if anchor.is_some() {
+            "UNI_API_RUNTIME_CONFIG_TOKEN"
+        } else {
+            "UNI_API_MANAGED_CONFIG_ADMIN_KEY"
+        })
+        .map_err(|_| "managed configuration admin key missing")?;
         if token.len() < 8 || token.len() > 4096 || !token.bytes().all(|c| c.is_ascii_graphic()) {
             return Err("invalid managed configuration admin key".into());
         }
@@ -103,6 +146,8 @@ impl ManagedConfig {
             .map_err(|_| "managed configuration client unavailable")?;
         Ok(Some(Self {
             url,
+            credentials,
+            anchor,
             credential: token.into(),
             client,
             active: Arc::new(AtomicU64::new(0)),
@@ -188,16 +233,25 @@ impl ManagedConfig {
     async fn synchronize(&self, state: &AppState) -> Result<(), SyncError> {
         let _writer = self.serial.lock().await;
         let active = self.applied_revision().unwrap_or(0);
+        let snapshot = state.runtime.snapshot().await;
+        let report = self.credentials.report(snapshot.as_deref(), active);
         let versions: Versions = self
             .exchange(
                 self.client
                     .get(self.url.clone())
+                    .header("X-Uni-Credential-Report", report)
                     .query(&[("applied_revision", active)]),
             )
             .await?;
         if versions.revision < active {
             return Err(SyncError::Changed);
         }
+        if self.anchor.is_some() && versions.credential_policy.is_none() {
+            return Err(SyncError::Invalid);
+        }
+        self.credentials
+            .install(versions.credential_policy.unwrap_or_default())
+            .map_err(|_| SyncError::Invalid)?;
         if let Some(pending) = versions.pending {
             if pending.revision <= versions.revision {
                 return Err(SyncError::Invalid);
@@ -225,6 +279,7 @@ impl ManagedConfig {
             self.install(state, candidate, version.revision).await?;
         } else if versions.revision == 0
             && versions.uninitialized
+            && self.anchor.is_none()
             && self.allow_local_seed
             && !state.runtime.is_ready().await
         {
@@ -484,7 +539,12 @@ async fn build_candidate(
     if state
         .managed_config
         .as_ref()
-        .is_some_and(|managed| !is_admin_key(&base, managed.credential.as_ref()))
+        .is_some_and(|managed| match &managed.anchor {
+            Some(id) => !base.api_keys.keys().any(|token| {
+                crate::routing::catalog::key_id(token) == *id && is_admin_key(&base, token)
+            }),
+            None => !is_admin_key(&base, managed.credential.as_ref()),
+        })
         || base.api_keys.is_empty()
         || (base.providers.is_empty() && bundle.controls.temporary_channels.is_empty())
     {
