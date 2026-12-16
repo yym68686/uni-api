@@ -4,7 +4,7 @@ use bytes::Bytes;
 use futures_util::stream;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::convert::Infallible;
+
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -49,8 +49,46 @@ struct Entry {
 struct CachedResponse {
     status: StatusCode,
     headers: HeaderMap,
-    chunks: Arc<Vec<Bytes>>,
+    chunks: Arc<[CachedChunk]>,
     bytes: usize,
+}
+
+// Keep quota, TTL and eviction based on the original wire length. Only
+// completed replay bytes change representation. Compression never affects
+// the live HTTP stream and does not add a Content-Encoding header.
+pub(super) enum CachedChunk {
+    Raw(Bytes),
+    Packed(Bytes),
+}
+
+pub(super) const BLOCK_BYTES: usize = 64 * 1024;
+
+impl CachedChunk {
+    pub(super) fn pack(data: &[u8]) -> Self {
+        debug_assert!(data.len() <= BLOCK_BYTES);
+        if data.len() >= 4096 {
+            if let Ok(compressed) = zstd::bulk::compress(data, 1) {
+                if compressed.len() < data.len() {
+                    // Avoid pinning compress_bound bytes for a tiny result.
+                    return Self::Packed(Bytes::copy_from_slice(&compressed));
+                }
+            }
+        }
+        Self::Raw(Bytes::copy_from_slice(data))
+    }
+
+    fn stored_len(&self) -> usize {
+        match self {
+            Self::Raw(data) | Self::Packed(data) => data.len(),
+        }
+    }
+
+    fn read(&self) -> std::io::Result<Bytes> {
+        match self {
+            Self::Raw(data) => Ok(data.clone()),
+            Self::Packed(data) => zstd::bulk::decompress(data, BLOCK_BYTES).map(Bytes::from),
+        }
+    }
 }
 
 pub enum Claim {
@@ -189,7 +227,20 @@ impl Coordinator {
             .values()
             .filter(|entry| entry.nonreplayable_reason.is_some())
             .count();
+        let payload_bytes: usize = state
+            .entries
+            .values()
+            .filter_map(|entry| entry.response.as_ref())
+            .map(|response| {
+                response
+                    .chunks
+                    .iter()
+                    .map(CachedChunk::stored_len)
+                    .sum::<usize>()
+            })
+            .sum();
         serde_json::json!({
+            "cached_payload_bytes": payload_bytes,
             "entries":state.entries.len(),
             "inflight":state.entries.values().filter(|entry| entry.owner_token.is_some()).count(),
             "completed":completed,
@@ -293,10 +344,26 @@ impl Owner {
     }
 
     pub async fn complete(
+        self,
+        status: StatusCode,
+        headers: HeaderMap,
+        chunks: Vec<Bytes>,
+        bytes: usize,
+    ) {
+        self.complete_chunks(
+            status,
+            headers,
+            chunks.into_iter().map(CachedChunk::Raw).collect(),
+            bytes,
+        )
+        .await;
+    }
+
+    pub(super) async fn complete_chunks(
         mut self,
         status: StatusCode,
         mut headers: HeaderMap,
-        chunks: Vec<Bytes>,
+        chunks: Vec<CachedChunk>,
         bytes: usize,
     ) {
         headers.remove(STATUS_HEADER);
@@ -342,7 +409,7 @@ impl Owner {
             entry.response = Some(CachedResponse {
                 status,
                 headers,
-                chunks: Arc::new(chunks),
+                chunks: chunks.into(),
                 bytes,
             });
             entry.completed_at = Some(now);
@@ -447,9 +514,10 @@ pub fn response_from_bytes(
 }
 
 fn replay_response(response: CachedResponse) -> Response<Body> {
-    let chunks = response.chunks.as_ref().clone();
+    let chunks = response.chunks;
+    // Decoding happens only when polled, after the coordinator lock is released.
     let body = Body::from_stream(stream::iter(
-        chunks.into_iter().map(Ok::<Bytes, Infallible>),
+        (0..chunks.len()).map(move |i| chunks[i].read()),
     ));
     let mut output = Response::new(body);
     *output.status_mut() = response.status;
@@ -660,6 +728,42 @@ mod tests {
         };
         assert_eq!(conflict.status(), StatusCode::CONFLICT);
         assert_eq!(conflict.headers()[STATUS_HEADER], "conflict");
+    }
+
+    #[tokio::test]
+    async fn stream_cache_packs_blocks_and_replays_exact_bytes_twice() {
+        let coordinator = Coordinator::new();
+        let (method, uri, headers) = request_parts();
+        let claim = || coordinator.claim(identity(&method, &uri, &headers, "packed", b"one"));
+        let Claim::Owner(owner) = claim().await else {
+            panic!("expected owner")
+        };
+        let mut capture =
+            crate::runtime::replay::ReplayCapture::new(owner, StatusCode::OK, HeaderMap::new());
+        let mut wire = "data: {\"delta\":\"测试🚀\"}\n\n"
+            .repeat(10000)
+            .into_bytes();
+        wire.resize(BLOCK_BYTES * 5 + 37, b'!');
+        for chunk in wire.chunks(43) {
+            capture.push(&Bytes::copy_from_slice(chunk));
+        }
+        capture.finish(true).await;
+        let metrics = coordinator.observability_snapshot().await;
+        assert_eq!(metrics["inflight_response_bytes"], 0);
+        assert_eq!(metrics["stored_bytes"], wire.len());
+        assert!(metrics["cached_payload_bytes"].as_u64().unwrap() < wire.len() as u64 / 4);
+        for _ in 0..2 {
+            let Claim::Response(response) = claim().await else {
+                panic!("replay became owner")
+            };
+            assert_eq!(response.headers()[STATUS_HEADER], "replayed");
+            assert_eq!(
+                axum::body::to_bytes(response.into_body(), wire.len())
+                    .await
+                    .unwrap(),
+                wire
+            );
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 //! Bounded response capture shared by both execution paths.
-use crate::runtime::idempotency::Owner;
+use crate::runtime::idempotency::{CachedChunk, Owner, BLOCK_BYTES};
 use axum::{
     body::Body,
     http::{HeaderMap, Response, StatusCode},
@@ -11,7 +11,8 @@ pub(crate) struct ReplayCapture {
     owner: Option<Owner>,
     status: StatusCode,
     headers: HeaderMap,
-    chunks: Vec<Bytes>,
+    chunks: Vec<CachedChunk>,
+    pending: Vec<u8>,
     bytes: usize,
     overflowed: bool,
 }
@@ -23,6 +24,7 @@ impl ReplayCapture {
             status,
             headers,
             chunks: Vec::new(),
+            pending: Vec::new(),
             bytes: 0,
             overflowed: false,
         }
@@ -37,10 +39,22 @@ impl ReplayCapture {
             owner.release_inflight_response(self.bytes);
             self.bytes = 0;
             self.chunks.clear();
+            self.pending = Vec::new();
             self.overflowed = true;
         } else {
             self.bytes = next;
-            self.chunks.push(chunk.clone());
+            // Small SSE frames may be slices into much larger receive buffers.
+            // Copy into one bounded block, then release those buffers immediately.
+            let mut rest = chunk.as_ref();
+            while !rest.is_empty() {
+                let n = rest.len().min(BLOCK_BYTES - self.pending.len());
+                self.pending.extend_from_slice(&rest[..n]);
+                rest = &rest[n..];
+                if self.pending.len() == BLOCK_BYTES {
+                    self.chunks.push(CachedChunk::pack(&self.pending));
+                    self.pending.clear();
+                }
+            }
         }
     }
     pub async fn finish(mut self, completed: bool) {
@@ -53,8 +67,11 @@ impl ReplayCapture {
         } else if self.overflowed {
             owner.nonreplayable("response_too_large").await;
         } else {
+            if !self.pending.is_empty() {
+                self.chunks.push(CachedChunk::pack(&self.pending));
+            }
             owner
-                .complete(
+                .complete_chunks(
                     self.status,
                     std::mem::take(&mut self.headers),
                     std::mem::take(&mut self.chunks),
