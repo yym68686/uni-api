@@ -3332,7 +3332,7 @@ mod tests {
             json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_real","encrypted_content":"opaque","summary":[]}}),
             json!({"type":"response.output_item.added","output_index":1,"item":{"type":"custom_tool_call","id":"ctc_real","name":"exec","call_id":"call_test"}}),
         ];
-        let check = |events: &[Value], removed: std::ops::Range<usize>, comments: &[usize]| {
+        let check = |events: &[Value], removed: &[usize], comments: &[usize]| {
             let mut active = test_active("codex");
             let mut expected = Vec::new();
             let mut input = Vec::new();
@@ -3359,14 +3359,25 @@ mod tests {
             assert_eq!(active.take_buffered().concat(), expected);
             assert_eq!(active.stats.normalized_events, removed.len() as u64);
         };
-        check(&prefix, 2..6, &[]);
-        check(&prefix, 2..6, &[1, 2, 3, 4, 5, 6, 7]);
+        check(&prefix, &[2, 3, 4, 5], &[]);
+        check(&prefix, &[2, 3, 4, 5], &[1, 2, 3, 4, 5, 6, 7]);
         let mut direct = prefix.clone();
         direct.drain(7..9);
         direct.remove(5);
         direct[6]["output_index"] = json!(0);
-        check(&direct, 2..5, &[]);
-        check(&direct, 2..5, &[5, 5, 5]);
+        check(&direct, &[2, 3, 4], &[]);
+        check(&direct, &[2, 3, 4], &[5, 5, 5]);
+        let mut mixed = direct.clone();
+        mixed.insert(
+            5,
+            json!({"type":"response.queued","response":{"id":"resp_ka_123"}}),
+        );
+        mixed.insert(6, json!({"type":"response.audio.done"}));
+        check(&mixed, &[2, 3, 4], &[5, 5, 5, 6]);
+        mixed.insert(3, json!({"type":"response.metadata","metadata":{}}));
+        check(&mixed, &[2, 4, 5], &[1, 3, 5]);
+        mixed.insert(6, json!({"type":"response.output_text.delta","item_id":"msg_prime","output_index":0,"content_index":0,"delta":"real"}));
+        check(&mixed, &[], &[5]);
         for (i, field, value) in [
             (0, "response", json!({"id":"resp_normal"})),
             (3, "item_id", json!("msg_unrelated")),
@@ -3377,12 +3388,12 @@ mod tests {
         ] {
             let mut variant = prefix.clone();
             variant[i][field] = value;
-            check(&variant, 0..0, &[]);
-            check(&variant, 0..0, &[3, 5]);
+            check(&variant, &[], &[]);
+            check(&variant, &[], &[3, 5]);
         }
         let mut finished = prefix;
         finished.insert(5,json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_prime","content":[]}}));
-        check(&finished, 0..0, &[5]);
+        check(&finished, &[], &[5]);
     }
 
     #[test]

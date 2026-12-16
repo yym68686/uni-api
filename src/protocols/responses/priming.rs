@@ -1,49 +1,55 @@
-//! Some relays start an assistant item with a single space, then abandon
-//! it and restart output index zero. Codex shows the unfinished item between
-//! tools. Only recognize this exact prefix, using already parsed events.
+//! Some relays prime the stream with a single space in an assistant message,
+//! then replace that unfinished item at output index zero. Only remove frames
+//! belonging to the abandoned placeholder. Keep interleaved metadata intact.
 use super::processor::frame_is_comment_only;
 use bytes::Bytes;
 use serde_json::Value;
 
 #[derive(Default)]
-pub(crate) enum Priming {
+enum State {
     #[default]
     Start,
-    Progress,
     Message,
     Part(String),
     Space(String),
-    Restart(String, usize),
-    Replacement(String, usize),
-    Matched(usize),
+    Pending(String),
+    Matched,
     Off,
+}
+
+#[derive(Default)]
+pub(crate) struct Priming {
+    state: State,
+    data_index: usize,
+    discard: Vec<usize>,
 }
 
 impl Priming {
     pub(crate) fn interrupt(&mut self) {
-        if !matches!(self, Self::Matched(_)) {
-            *self = Self::Off;
+        if !matches!(self.state, State::Matched) {
+            self.state = State::Off;
         }
     }
 
     pub(crate) fn observe(&mut self, kind: &str, e: &Value) {
-        if matches!(self, Self::Off | Self::Matched(_)) {
+        // Guarded relays send keepalives separately or suppress them.
+        if matches!(self.state, State::Off | State::Matched) || kind == "keepalive" {
             return;
         }
+        let index = self.data_index;
+        self.data_index += 1;
         let same_part =
             |id: &str| e["item_id"] == id && e["output_index"] == 0 && e["content_index"] == 0;
-        let ka = || {
-            e["response"]["id"]
-                .as_str()
-                .is_some_and(|id| id.starts_with("resp_ka_"))
-        };
         let item = &e["item"];
-        *self = match (std::mem::take(self), kind) {
-            // The guarded relay sends these separately or suppresses them.
-            (state, "keepalive") if super::events::is_canonical_keepalive(e) => state,
-            (Self::Start, "response.created") if ka() => Self::Progress,
-            (Self::Progress, "response.in_progress") if ka() => Self::Message,
-            (Self::Message, "response.output_item.added")
+        self.state = match (std::mem::take(&mut self.state), kind) {
+            (State::Start, "response.created")
+                if e["response"]["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("resp_ka_")) =>
+            {
+                State::Message
+            }
+            (State::Message, "response.output_item.added")
                 if e["output_index"] == 0
                     && item["type"] == "message"
                     && item["role"] == "assistant"
@@ -53,58 +59,80 @@ impl Priming {
             {
                 match item["id"].as_str() {
                     Some(id) if id.starts_with("msg_") && id.len() <= 64 => {
-                        Self::Part(id.to_owned())
+                        self.discard.push(index);
+                        State::Part(id.to_owned())
                     }
-                    _ => Self::Off,
+                    _ => State::Off,
                 }
             }
-            (Self::Part(id), "response.content_part.added")
+            (State::Part(id), "response.content_part.added")
                 if same_part(&id)
                     && e["part"]["type"] == "output_text"
                     && e["part"]["text"] == "" =>
             {
-                Self::Space(id)
+                self.discard.push(index);
+                State::Space(id)
             }
-            (Self::Space(id), "response.output_text.delta")
+            (State::Space(id), "response.output_text.delta")
                 if same_part(&id) && e["delta"] == " " =>
             {
-                Self::Restart(id, 3)
+                self.discard.push(index);
+                State::Pending(id)
             }
-            (Self::Restart(id, n), "response.output_text.delta")
-                if e["delta"] == ""
-                    && e["output_index"] == 0
-                    && e["content_index"] == 0
-                    && e.get("SSE-Keep-Alive").is_some() =>
-            {
-                Self::Restart(id, n + 1)
-            }
-            (Self::Restart(id, n), "response.in_progress") if ka() => Self::Replacement(id, n),
-            (Self::Replacement(id, n), "response.output_item.added")
+            (State::Pending(id), "response.output_item.added")
                 if e["output_index"] == 0
                     && item["id"]
                         .as_str()
                         .is_some_and(|next| !next.is_empty() && next != id) =>
             {
-                Self::Matched(n)
+                State::Matched
             }
-            _ => Self::Off,
+            (state @ State::Pending(_), "response.output_text.delta")
+                if e["delta"] == ""
+                    && e["output_index"] == 0
+                    && e["content_index"] == 0
+                    && e.get("SSE-Keep-Alive").is_some() =>
+            {
+                self.discard.push(index);
+                state
+            }
+            // Any continuation or end of the text/item prevents removal.
+            // The relay may interleave unrelated lifecycle or media events.
+            (
+                _,
+                "response.created" | "response.output_item.added" | "response.output_item.done",
+            ) => State::Off,
+            (_, event)
+                if event.starts_with("response.output_text.")
+                    || event.starts_with("response.content_part.")
+                    || event.starts_with("response.refusal.") =>
+            {
+                State::Off
+            }
+            (state, _)
+                if !super::events::is_reasoning_progress(kind, e)
+                    && !super::events::has_real_output(kind, e) =>
+            {
+                state
+            }
+            _ => State::Off,
         };
     }
 
-    // Count only data events. Heartbeat comments may appear anywhere in
-    // the prefix and must survive unchanged, including between empty deltas.
     pub(crate) fn strip_abandoned(&self, wires: &mut Vec<Bytes>) -> usize {
-        let Self::Matched(n) = *self else {
+        if !matches!(self.state, State::Matched) {
             return 0;
-        };
-        let mut data_index = 0;
+        }
+        let mut discard = self.discard.iter().copied().peekable();
+        let mut index = 0;
         let before = wires.len();
         wires.retain(|wire| {
-            if data_index >= 2 + n || frame_is_comment_only(wire) {
+            if discard.peek().is_none() || frame_is_comment_only(wire) {
                 return true;
             }
-            data_index += 1;
-            data_index <= 2
+            let remove = discard.next_if_eq(&index).is_some();
+            index += 1;
+            !remove
         });
         before - wires.len()
     }
