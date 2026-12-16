@@ -2814,7 +2814,11 @@ async fn dispatch_upstream_attempt(
             refusal: None,
         })?;
         collected_outcome = Some(done.outcome);
-        Some(done.payload)
+        let mut payload = done.payload;
+        if endpoint == "/v1/responses" && provider.engine.eq_ignore_ascii_case("codex") {
+            crate::protocols::responses::priming::normalize_json(&mut payload);
+        }
+        Some(payload)
     } else {
         None
     };
@@ -2831,6 +2835,7 @@ async fn dispatch_upstream_attempt(
             positive_duration(timeouts.idle),
             responses_policy.clone(),
             require_access_programs,
+            provider.engine.eq_ignore_ascii_case("codex"),
         )
         .await
         .map_err(|failure| AttemptFailure {
@@ -3184,7 +3189,17 @@ async fn dispatch_upstream_attempt(
             response: None,
             refusal: None,
         })?;
-        let parsed = serde_json::from_slice::<Value>(&body).ok();
+        let mut parsed = serde_json::from_slice::<Value>(&body).ok();
+        let body = if endpoint == "/v1/responses"
+            && provider.engine.eq_ignore_ascii_case("codex")
+            && parsed
+                .as_mut()
+                .is_some_and(crate::protocols::responses::priming::normalize_json)
+        {
+            Bytes::from(parsed.as_ref().unwrap().to_string())
+        } else {
+            body
+        };
         if let Some(required) = required_tool {
             if let Some(error) = parsed
                 .as_ref()

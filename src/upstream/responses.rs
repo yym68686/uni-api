@@ -505,6 +505,9 @@ async fn serve_native_nonstream(
                     }
                     let mut changed =
                         crate::protocols::responses::usage::normalize_payload(payload);
+                    if !plan.compaction && plan.engine.eq_ignore_ascii_case("codex") {
+                        changed |= crate::protocols::responses::priming::normalize_json(payload);
+                    }
                     if plan.normalize_custom_tool_call_ids {
                         let mut normalizer = ResponsesItemIdNormalizer::default();
                         changed |= normalizer.normalize(payload).unwrap_or(false);
@@ -1177,7 +1180,7 @@ fn process_preflight_frames_inner(
     let mut started = false;
     let semantic_guard = precommit_semantic_guard(&active.plan);
     for frame in frames {
-        let processed = active.processor.process(frame, &mut active.stats)?;
+        let processed = active.process_frame(frame)?;
         if processed.access_programs_empty {
             return Ok(Some(PreflightResult::Retry(json!({
                 "kind":"protocol_error", "status_code":502, "upstream_status_code":active.status.as_u16(),
@@ -1481,7 +1484,9 @@ async fn run_active_attempt(
         }
 
         loop {
-            if active.business_committed {
+            // A completed placeholder changes every later output_index,
+            // including events in subsequent HTTP chunks and the terminal.
+            if active.business_committed && !active.processor.priming.shifting() {
                 let mode = active.mode;
                 if mode.relays_raw_after_commit() {
                     break 'request run_raw_committed(
@@ -2226,16 +2231,23 @@ async fn flush_initial_output(
 }
 
 impl ActiveAttempt {
+    fn process_frame(
+        &mut self,
+        frame: SseFrame,
+    ) -> Result<crate::protocols::responses::processor::ProcessedEvent, String> {
+        let slot = (!self.business_committed
+            && !self.plan.compaction
+            && precommit_semantic_guard(&self.plan)
+            && self.plan.engine.eq_ignore_ascii_case("codex"))
+        .then_some(self.buffered.len());
+        self.processor
+            .process_buffered(frame, &mut self.stats, slot)
+    }
+
     fn take_buffered(&mut self) -> Vec<Bytes> {
         self.finish_reasoning_run();
         let mut wires = std::mem::take(&mut self.buffered);
-        if !self.plan.compaction
-            && precommit_semantic_guard(&self.plan)
-            && self.plan.engine.eq_ignore_ascii_case("codex")
-        {
-            self.stats.normalized_events +=
-                self.processor.priming.strip_abandoned(&mut wires) as u64;
-        }
+        self.stats.normalized_events += self.processor.priming.strip_placeholder(&mut wires) as u64;
         wires
     }
 
@@ -2421,7 +2433,7 @@ async fn process_active_frames(
     frames: Vec<SseFrame>,
 ) -> ActiveFrameResult {
     for frame in frames {
-        let processed = match active.processor.process(frame, &mut active.stats) {
+        let processed = match active.process_frame(frame) {
             Ok(processed) => processed,
             Err(error) => {
                 if !active.business_committed {

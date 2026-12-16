@@ -8,7 +8,7 @@ use crate::protocols::sse::{SseDecoder, SseFrame};
 use crate::routing::attempt_policy::ResponseStreamPolicy;
 use crate::transport::{body::upstream_chunks, http::filtered_response_headers};
 use axum::{body::Body, http::Response};
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use futures_util::{stream, StreamExt};
 use std::{io, time::Duration};
 use tokio::{sync::oneshot, time::Instant};
@@ -44,7 +44,8 @@ pub(crate) fn protocol_error_code(detail: &str) -> &'static str {
 
 struct Observer {
     policy: ResponseStreamPolicy,
-    wire: bytes::BytesMut,
+    wire: BytesMut,
+    prefix: Option<Vec<Bytes>>,
     decoder: SseDecoder,
     processor: ResponsesProcessor,
     stats: StreamStats,
@@ -67,7 +68,8 @@ impl Observer {
             decoder: SseDecoder::new(0),
             processor: ResponsesProcessor::new(policy.commit_policy.clone(), policy.normalize_ids),
             policy,
-            wire: bytes::BytesMut::new(),
+            wire: BytesMut::new(),
+            prefix: None,
             stats,
             committed: false,
             precommit_groups: 0,
@@ -81,15 +83,21 @@ impl Observer {
         }
     }
 
+    fn rewriting(&self) -> bool {
+        self.policy.normalize_ids || self.processor.priming.matched()
+    }
+
     fn frames(&mut self, frames: Vec<SseFrame>) -> Result<(), PrecommitFailure> {
         for frame in frames {
             if self.terminal || self.failure.is_some() {
                 break;
             }
             let frame_bytes = frame.wire.len();
+            let slot = self.prefix.as_ref().map(Vec::len);
+            let original = slot.map(|_| frame.wire.clone());
             let event = self
                 .processor
-                .process(frame, &mut self.stats)
+                .process_buffered(frame, &mut self.stats, slot)
                 .map_err(|detail| failure("protocol_error", 502, detail))?;
             if event.access_programs_empty {
                 return Err(failure(
@@ -98,7 +106,26 @@ impl Observer {
                     super::processor::EMPTY_ACCESS_PROGRAMS_DETAIL,
                 ));
             }
-            if self.policy.normalize_ids {
+            // Only hold individual frames while the prefix is ambiguous. An
+            // unmatched transparent stream still uses the original HTTP bytes.
+            let rewriting = self.rewriting();
+            if let Some(prefix) = &mut self.prefix {
+                if rewriting {
+                    prefix.extend(event.wire.iter().cloned());
+                } else {
+                    prefix.extend(original);
+                }
+                if !self.processor.priming.pending() || event.commits {
+                    let mut prefix = self.prefix.take().unwrap();
+                    if rewriting {
+                        self.stats.normalized_events +=
+                            self.processor.priming.strip_placeholder(&mut prefix) as u64;
+                        for frame in prefix {
+                            self.wire.extend_from_slice(&frame);
+                        }
+                    }
+                }
+            } else if rewriting {
                 if let Some(wire) = &event.wire {
                     self.wire.extend_from_slice(wire);
                 }
@@ -259,6 +286,7 @@ pub(crate) async fn prepare(
     idle: Option<Duration>,
     policy: ResponseStreamPolicy,
     require_access_programs: bool,
+    codex: bool,
 ) -> Result<Translation, PrecommitFailure> {
     if !response
         .headers()
@@ -286,6 +314,7 @@ pub(crate) async fn prepare(
     let mut upstream = Box::pin(upstream_chunks(response, idle));
     let max_precommit_bytes = policy.max_precommit_bytes;
     let mut observer = Observer::new(started, policy);
+    observer.prefix = codex.then(Vec::new);
     observer.stats.gaps = gaps;
     observer.processor.require_access_programs = require_access_programs;
     let mut retained = BytesMut::new();
@@ -301,12 +330,7 @@ pub(crate) async fn prepare(
             Some(Ok(bytes)) => {
                 size = size.saturating_add(bytes.len());
                 let result = observer.feed(&bytes);
-                if observer.policy.normalize_ids {
-                    let wire = observer.wire.split().freeze();
-                    if !wire.is_empty() {
-                        retained.extend_from_slice(&wire);
-                    }
-                } else {
+                if !observer.rewriting() {
                     retained.extend_from_slice(&bytes);
                 }
                 result
@@ -332,6 +356,9 @@ pub(crate) async fn prepare(
             ));
         }
     }
+    if observer.rewriting() {
+        retained = observer.wire.split();
+    }
     let (sender, outcome) = oneshot::channel();
     observer.sender = Some(sender);
     let tail = stream::unfold(
@@ -353,7 +380,7 @@ pub(crate) async fn prepare(
                         observer.failure = Some(error);
                         observer.ended = true;
                     }
-                    let result = if observer.policy.normalize_ids {
+                    let result = if observer.rewriting() {
                         result.map(|_| observer.wire.split().freeze())
                     } else {
                         result
@@ -364,7 +391,11 @@ pub(crate) async fn prepare(
                     if let Err(error) = observer.finish() {
                         observer.failure = Some(error);
                     }
-                    None
+                    if observer.wire.is_empty() {
+                        None
+                    } else {
+                        Some((Ok(observer.wire.split().freeze()), (upstream, observer)))
+                    }
                 }
             }
         },

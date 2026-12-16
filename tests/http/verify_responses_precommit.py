@@ -20,7 +20,7 @@ RETRY = {"failed", "coalesced", "eof", "whitespace-failed", "empty-completed",
          "audio-marker-eof", "audio-marker-completed"}
 NO_RETRY = {"text-failed", "tool-failed", "custom-tool-failed", "partial-incomplete", "flat-error-after-output",
             "reasoning-then-text-failed", "reasoning-then-tool-failed", "real-audio-failed"}
-SUCCESS = {"tool-only", "terminal-only", "whitespace-success", "opaque-reasoning", "refusal", "long-reasoning-success"}
+SUCCESS = {"completed-prefix", "tool-only", "terminal-only", "whitespace-success", "opaque-reasoning", "refusal", "long-reasoning-success"}
 SEMANTIC_400 = {"semantic-400", "flat-400", "audio-marker-400", "audio-marker-coalesced-400"}
 CASES = sorted(RETRY | NO_RETRY | SUCCESS | SEMANTIC_400 | {"exhausted"})
 VARIANTS = [("gpt", False, 0, False), ("codex", False, 0, True),
@@ -46,6 +46,29 @@ def fixture(case, role):
     ok = created + event("response.output_text.delta", delta="OK") + complete([text])
     if role != "first" and case != "exhausted":
         return [ok]
+    if case == "completed-prefix":
+        loc = dict(output_index=0, item_id="msg_prime", content_index=0)
+        msg = dict(type="message", id="msg_prime", role="assistant", status="in_progress", content=[])
+        part = dict(type="output_text", text=" ", annotations=[])
+        blank = dict(msg, status="completed", content=[part])
+        reasoning.update(id="rs_real")
+        tool.update(id="fc_real")
+        # Deliberately omit the initial response ID. Split before the match,
+        # inside the first post-commit delta, and before the final response.
+        prefix = (event("response.created", response={"status": "in_progress", "output": []}) +
+                  event("response.in_progress", response={"status": "in_progress"}) +
+                  event("response.output_item.added", output_index=0, item=msg) +
+                  event("response.content_part.added", **loc, part=dict(part, text="")) +
+                  event("response.output_text.delta", **loc, delta=" ") +
+                  b": keepalive\n\n" + event("response.output_text.done", **loc, text=" ") +
+                  event("response.content_part.done", **loc, part=part) +
+                  event("response.output_item.done", output_index=0, item=blank))
+        real = (event("response.output_item.added", output_index=1, item=reasoning) +
+                event("response.output_item.done", output_index=1, item=reasoning) +
+                event("response.output_item.added", output_index=2, item=dict(tool, arguments="")))
+        delta = event("response.function_call_arguments.delta", output_index=2, item_id="fc_real", delta="{}")
+        return [prefix, real + delta[:24], delta[24:] + event("response.output_item.done", output_index=2, item=tool),
+                complete([blank, reasoning, tool])]
     if case.startswith("audio-marker-"):
         prefix = created + event("response.queued", response={"id": rid, "status": "queued"})
         prefix += event("response.audio.delta", sequence_number=2, delta="AAAAAAAAAAAAAAAA")
@@ -215,9 +238,18 @@ def verify(binary, engine, mixed, budget, hedging, converted=False):
                         if case == "long-reasoning-success":
                             assert wire.count(b"fixture-private-reasoning") == 257, (label, case)
                             assert wire.index(b"fixture-private-reasoning") < wire.index(b"response.output_text.delta")
-                        if mixed and case in SUCCESS and not converted:
+                        if case == "completed-prefix" and engine == "codex":
+                            values = [json.loads(line[5:]) for line in wire.splitlines() if line.startswith(b"data:")]
+                            assert b"msg_prime" not in wire and b": keepalive" in wire, (label, wire)
+                            assert [e["output_index"] for e in values if "output_index" in e] == [0, 0, 1, 1, 1], (label, wire)
+                            result = values[-1]["response"]
+                            assert [v["id"] for v in result["output"]] == ["rs_real", "fc_real"], (label, result)
+                            assert result["usage"]["total_tokens"] == 2 and result["output"][1]["call_id"] == "call_fixture"
+                        elif case == "completed-prefix":
+                            assert b"msg_prime" in wire, (label, wire)
+                        if mixed and case in SUCCESS and not converted and not (case == "completed-prefix" and engine == "codex"):
                             # Gateway comments may be added, while upstream event bytes stay exact.
-                            expected = b"".join(fixture(case, "first"))
+                            expected = b"".join(fixture(case, "first")).replace(b": keepalive\n\n", b"")
                             business = b"".join(frame + b"\n\n" for frame in wire.split(b"\n\n")
                                                 if frame and not frame.startswith(b": keepalive"))
                             assert business == expected, (label, case, wire)

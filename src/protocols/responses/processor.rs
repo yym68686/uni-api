@@ -63,6 +63,16 @@ impl ResponsesProcessor {
         frame: SseFrame,
         stats: &mut StreamStats,
     ) -> Result<ProcessedEvent, String> {
+        self.process_buffered(frame, stats, None)
+    }
+
+    // A slot is supplied only by Codex relays that can still retract a prefix.
+    pub(crate) fn process_buffered(
+        &mut self,
+        frame: SseFrame,
+        stats: &mut StreamStats,
+        slot: Option<usize>,
+    ) -> Result<ProcessedEvent, String> {
         let (frame, usage_normalized) = super::usage::normalize_frame(frame);
         if usage_normalized {
             stats.normalized_events = stats.normalized_events.saturating_add(1);
@@ -70,11 +80,6 @@ impl ResponsesProcessor {
         stats.event_count = stats.event_count.saturating_add(1);
         let parsed = parse_sse_frame(&frame)?;
         if parsed.comment_only {
-            // Keep ordinary SSE comment heartbeats out of the data-event
-            // matcher. Unusual encodings must agree with the wire classifier.
-            if !frame_is_comment_only(frame.raw()) {
-                self.priming.interrupt();
-            }
             if parsed.raw.starts_with(": oaix-terminal-flush-v1 ") {
                 return Ok(ProcessedEvent {
                     hold: false,
@@ -144,7 +149,7 @@ impl ResponsesProcessor {
         } else {
             false
         };
-        self.priming.observe(&event_type, &payload);
+        let normalized = self.priming.normalize(&event_type, &mut payload, slot) || normalized;
         let wire = if normalized {
             stats.normalized_events = stats.normalized_events.saturating_add(1);
             encode_event(&event_type, &payload)?
