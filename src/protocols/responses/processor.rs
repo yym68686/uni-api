@@ -70,7 +70,11 @@ impl ResponsesProcessor {
         stats.event_count = stats.event_count.saturating_add(1);
         let parsed = parse_sse_frame(&frame)?;
         if parsed.comment_only {
-            self.priming.interrupt();
+            // Keep ordinary SSE comment heartbeats out of the data-event
+            // matcher. Unusual encodings must agree with the wire classifier.
+            if !frame_is_comment_only(frame.raw()) {
+                self.priming.interrupt();
+            }
             if parsed.raw.starts_with(": oaix-terminal-flush-v1 ") {
                 return Ok(ProcessedEvent {
                     hold: false,

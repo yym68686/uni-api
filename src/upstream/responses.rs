@@ -2233,10 +2233,8 @@ impl ActiveAttempt {
             && precommit_semantic_guard(&self.plan)
             && self.plan.engine.eq_ignore_ascii_case("codex")
         {
-            if let Some(range) = self.processor.priming.abandoned_range(wires.len()) {
-                self.stats.normalized_events += range.len() as u64;
-                wires.drain(range);
-            }
+            self.stats.normalized_events +=
+                self.processor.priming.strip_abandoned(&mut wires) as u64;
         }
         wires
     }
@@ -3334,11 +3332,16 @@ mod tests {
             json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_real","encrypted_content":"opaque","summary":[]}}),
             json!({"type":"response.output_item.added","output_index":1,"item":{"type":"custom_tool_call","id":"ctc_real","name":"exec","call_id":"call_test"}}),
         ];
-        let check = |events: &[Value], removed: std::ops::Range<usize>| {
+        let check = |events: &[Value], removed: std::ops::Range<usize>, comments: &[usize]| {
             let mut active = test_active("codex");
             let mut expected = Vec::new();
             let mut input = Vec::new();
             for (i, event) in events.iter().enumerate() {
+                for _ in comments.iter().filter(|&&at| at == i) {
+                    let heartbeat = b": keepalive\r\n\r\n";
+                    input.extend_from_slice(heartbeat);
+                    expected.extend_from_slice(heartbeat);
+                }
                 let wire = encode_event(event["type"].as_str().unwrap(), event).unwrap();
                 input.extend_from_slice(&wire);
                 if !removed.contains(&i) {
@@ -3356,12 +3359,14 @@ mod tests {
             assert_eq!(active.take_buffered().concat(), expected);
             assert_eq!(active.stats.normalized_events, removed.len() as u64);
         };
-        check(&prefix, 2..6);
+        check(&prefix, 2..6, &[]);
+        check(&prefix, 2..6, &[1, 2, 3, 4, 5, 6, 7]);
         let mut direct = prefix.clone();
         direct.drain(7..9);
         direct.remove(5);
         direct[6]["output_index"] = json!(0);
-        check(&direct, 2..5);
+        check(&direct, 2..5, &[]);
+        check(&direct, 2..5, &[5, 5, 5]);
         for (i, field, value) in [
             (0, "response", json!({"id":"resp_normal"})),
             (3, "item_id", json!("msg_unrelated")),
@@ -3372,11 +3377,12 @@ mod tests {
         ] {
             let mut variant = prefix.clone();
             variant[i][field] = value;
-            check(&variant, 0..0);
+            check(&variant, 0..0, &[]);
+            check(&variant, 0..0, &[3, 5]);
         }
         let mut finished = prefix;
         finished.insert(5,json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_prime","content":[]}}));
-        check(&finished, 0..0);
+        check(&finished, 0..0, &[5]);
     }
 
     #[test]

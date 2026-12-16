@@ -1,8 +1,9 @@
 //! Some relays start an assistant item with a single space, then abandon
 //! it and restart output index zero. Codex shows the unfinished item between
 //! tools. Only recognize this exact prefix, using already parsed events.
+use super::processor::frame_is_comment_only;
+use bytes::Bytes;
 use serde_json::Value;
-use std::ops::Range;
 
 #[derive(Default)]
 pub(crate) enum Priming {
@@ -38,7 +39,8 @@ impl Priming {
         };
         let item = &e["item"];
         *self = match (std::mem::take(self), kind) {
-            (Self::Start, "keepalive") if super::events::is_canonical_keepalive(e) => Self::Start,
+            // The guarded relay sends these separately or suppresses them.
+            (state, "keepalive") if super::events::is_canonical_keepalive(e) => state,
             (Self::Start, "response.created") if ka() => Self::Progress,
             (Self::Progress, "response.in_progress") if ka() => Self::Message,
             (Self::Message, "response.output_item.added")
@@ -89,12 +91,21 @@ impl Priming {
         };
     }
 
-    // Before the replacement, each matched data event occupies exactly one
-    // buffer slot. Keep created, both progress events and all real output.
-    pub(crate) fn abandoned_range(&self, slots: usize) -> Option<Range<usize>> {
-        match *self {
-            Self::Matched(n) if slots >= n + 4 => Some(2..2 + n),
-            _ => None,
-        }
+    // Count only data events. Heartbeat comments may appear anywhere in
+    // the prefix and must survive unchanged, including between empty deltas.
+    pub(crate) fn strip_abandoned(&self, wires: &mut Vec<Bytes>) -> usize {
+        let Self::Matched(n) = *self else {
+            return 0;
+        };
+        let mut data_index = 0;
+        let before = wires.len();
+        wires.retain(|wire| {
+            if data_index >= 2 + n || frame_is_comment_only(wire) {
+                return true;
+            }
+            data_index += 1;
+            data_index <= 2
+        });
+        before - wires.len()
     }
 }
