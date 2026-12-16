@@ -2216,8 +2216,7 @@ async fn flush_initial_output(
 ) -> Result<(), ()> {
     let mut wires = std::mem::take(&mut active.early_output);
     if active.business_committed {
-        active.finish_reasoning_run();
-        wires.extend(std::mem::take(&mut active.buffered));
+        wires.extend(active.take_buffered());
     }
     for wire in wires {
         active.stats.observe_wire(&wire);
@@ -2227,6 +2226,21 @@ async fn flush_initial_output(
 }
 
 impl ActiveAttempt {
+    fn take_buffered(&mut self) -> Vec<Bytes> {
+        self.finish_reasoning_run();
+        let mut wires = std::mem::take(&mut self.buffered);
+        if !self.plan.compaction
+            && precommit_semantic_guard(&self.plan)
+            && self.plan.engine.eq_ignore_ascii_case("codex")
+        {
+            if let Some(range) = self.processor.priming.abandoned_range(wires.len()) {
+                self.stats.normalized_events += range.len() as u64;
+                wires.drain(range);
+            }
+        }
+        wires
+    }
+
     fn buffered_bytes(&self) -> usize {
         self.buffered.iter().map(Bytes::len).sum::<usize>() + self.reasoning_tail.len()
     }
@@ -2547,7 +2561,7 @@ async fn process_active_frames(
             if coordinator.commit(state, &observation).await.is_err() {
                 return ActiveFrameResult::Done(false);
             }
-            for wire in std::mem::take(&mut active.buffered) {
+            for wire in active.take_buffered() {
                 active.stats.observe_wire(&wire);
                 if output.send_wire(wire).await.is_err() {
                     complete_disconnect(
@@ -3304,6 +3318,65 @@ mod tests {
             processor.process(frame, &mut stats).unwrap().terminal,
             Some(Terminal::SemanticFailure { .. })
         ));
+    }
+
+    #[test]
+    fn codex_discards_only_abandoned_priming_before_real_output() {
+        let prefix = vec![
+            json!({"type":"response.created","response":{"id":"resp_ka_123","status":"in_progress"}}),
+            json!({"type":"response.in_progress","response":{"id":"resp_ka_123"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg_prime","type":"message","content":[],"role":"assistant","status":"in_progress"}}),
+            json!({"type":"response.content_part.added","item_id":"msg_prime","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}),
+            json!({"type":"response.output_text.delta","item_id":"msg_prime","output_index":0,"content_index":0,"delta":" "}),
+            json!({"type":"response.output_text.delta","item_id":"msg_other","output_index":0,"content_index":0,"delta":"","SSE-Keep-Alive":true}),
+            json!({"type":"response.in_progress","response":{"id":"resp_ka_123"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_real"}}),
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_real","encrypted_content":"opaque","summary":[]}}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"custom_tool_call","id":"ctc_real","name":"exec","call_id":"call_test"}}),
+        ];
+        let check = |events: &[Value], removed: std::ops::Range<usize>| {
+            let mut active = test_active("codex");
+            let mut expected = Vec::new();
+            let mut input = Vec::new();
+            for (i, event) in events.iter().enumerate() {
+                let wire = encode_event(event["type"].as_str().unwrap(), event).unwrap();
+                input.extend_from_slice(&wire);
+                if !removed.contains(&i) {
+                    expected.extend_from_slice(&wire);
+                }
+            }
+            let frames = active.decoder.feed(&input).unwrap();
+            let Some(PreflightResult::Started(mut active)) =
+                process_preflight_frames(&mut active, frames).unwrap()
+            else {
+                panic!("expected a live stream");
+            };
+            assert!(active.business_committed);
+            assert_eq!(active.early_output.len(), 1);
+            assert_eq!(active.take_buffered().concat(), expected);
+            assert_eq!(active.stats.normalized_events, removed.len() as u64);
+        };
+        check(&prefix, 2..6);
+        let mut direct = prefix.clone();
+        direct.drain(7..9);
+        direct.remove(5);
+        direct[6]["output_index"] = json!(0);
+        check(&direct, 2..5);
+        for (i, field, value) in [
+            (0, "response", json!({"id":"resp_normal"})),
+            (3, "item_id", json!("msg_unrelated")),
+            (4, "delta", json!(" real text")),
+            (5, "delta", json!("more")),
+            (7, "output_index", json!(1)),
+            (7, "item", json!({"type":"message","id":"msg_prime"})),
+        ] {
+            let mut variant = prefix.clone();
+            variant[i][field] = value;
+            check(&variant, 0..0);
+        }
+        let mut finished = prefix;
+        finished.insert(5,json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_prime","content":[]}}));
+        check(&finished, 0..0);
     }
 
     #[test]

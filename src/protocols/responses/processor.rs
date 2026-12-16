@@ -32,6 +32,7 @@ pub(crate) struct ProcessedEvent {
 }
 
 pub(crate) struct ResponsesProcessor {
+    pub(crate) priming: super::priming::Priming,
     pub(crate) compaction: Option<super::compaction::CompactionValidator>,
     pub(crate) commit_policy: String,
     pub(crate) normalizer: Option<ResponsesItemIdNormalizer>,
@@ -46,6 +47,7 @@ impl ResponsesProcessor {
         };
         Self {
             compaction: None,
+            priming: Default::default(),
             commit_policy,
             normalizer: normalize_ids.then(ResponsesItemIdNormalizer::default),
             require_access_programs: false,
@@ -68,6 +70,7 @@ impl ResponsesProcessor {
         stats.event_count = stats.event_count.saturating_add(1);
         let parsed = parse_sse_frame(&frame)?;
         if parsed.comment_only {
+            self.priming.interrupt();
             if parsed.raw.starts_with(": oaix-terminal-flush-v1 ") {
                 return Ok(ProcessedEvent {
                     hold: false,
@@ -137,6 +140,7 @@ impl ResponsesProcessor {
         } else {
             false
         };
+        self.priming.observe(&event_type, &payload);
         let wire = if normalized {
             stats.normalized_events = stats.normalized_events.saturating_add(1);
             encode_event(&event_type, &payload)?

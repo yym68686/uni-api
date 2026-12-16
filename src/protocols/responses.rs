@@ -5,5 +5,6 @@ pub(crate) mod item_ids;
 pub(crate) mod media;
 pub(crate) mod missing_item;
 pub(crate) mod passthrough;
+pub(crate) mod priming;
 pub(crate) mod processor;
 pub(crate) mod usage;
