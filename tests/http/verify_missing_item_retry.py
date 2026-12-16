@@ -177,6 +177,8 @@ def verify(binary, hedging):
                     for label in cases:
                         server.case, server.hits = label, []
                         body = payload(stream)
+                        if label == "repair":
+                            body["input"][2]["output"] = "unchanged" * 40000
                         if label == "without-null-fields":
                             body["input"][4].pop("content")
                             body["input"][4].pop("encrypted_content")

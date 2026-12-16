@@ -27,6 +27,15 @@ VARIANTS = [("gpt", False, 0, False), ("codex", False, 0, True),
             ("gpt", True, 0, False), ("gpt", True, 3, False), ("codex", True, 3, False)]
 
 
+def large_input():
+    return [
+        {"role": "user", "content": [{"type": "input_text", "text": '测试 "esc" \\\n' * 20000}]},
+        {"type": "function_call", "name": "lookup", "call_id": "call_x",
+         "arguments": json.dumps({"query": "q" * 80000})},
+        {"type": "function_call_output", "call_id": "call_x", "output": "result" * 20000},
+    ]
+
+
 def event(kind, **fields):
     return (f"event: {kind}\ndata: " + json.dumps({"type": kind, **fields}) + "\n\n").encode()
 
@@ -137,6 +146,9 @@ class Upstream(BaseHTTPRequestHandler):
         if self.path == "/facts": return accept_facts(self, self.server.facts)
         raw = self.rfile.read(int(self.headers["Content-Length"]))
         case, role = json.loads(raw)["model"], self.path.split("/")[1]
+        if case == "failed" and not self.server.converted:
+            assert json.loads(raw)["input"] == large_input(), (case, role, "lost input on retry")
+            assert b"__uni_" not in raw
         self.server.hits.append((case, role, hashlib.sha256(raw).hexdigest()))
         chunks = fixture(case, role)
         if self.path.endswith("/chat/completions"):
@@ -179,6 +191,7 @@ def verify(binary, engine, mixed, budget, hedging, converted=False):
               "whitespace-failed", "text-failed", "tool-only", "exhausted"] if converted else CASES)
     server = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     server.hits, server.facts = [], []
+    server.converted = converted
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         with tempfile.TemporaryDirectory(prefix="uni-responses-precommit-") as directory:
@@ -213,7 +226,8 @@ def verify(binary, engine, mixed, budget, hedging, converted=False):
                     else: raise AssertionError("gateway did not start")
                     for case in cases:
                         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
-                        conn.request("POST", "/v1/responses", json.dumps({"model": case, "stream": True, "input": "fixture"}),
+                        payload = large_input() if case == "failed" and not converted else "fixture"
+                        conn.request("POST", "/v1/responses", json.dumps({"model": case, "stream": True, "input": payload}),
                             {"Authorization": "Bearer fixture-key", "Content-Type": "application/json", "X-Request-ID": case})
                         response = conn.getresponse()
                         try: wire = response.read()
@@ -256,6 +270,10 @@ def verify(binary, engine, mixed, budget, hedging, converted=False):
                         if mixed and case in ("exhausted", "semantic-400") and not expected_success:
                             values = [json.loads(line[5:]) for line in wire.splitlines() if line.startswith(b"data:")]
                             assert any(v.get("type") == "error" for v in values), (label, case, values)
+                    if not converted and not mixed:
+                        records = [json.loads(line[line.index("{"):]) for line in (root / "runtime.log").read_text().splitlines()
+                                   if '"disk_input_bytes"' in line and '"failed"' in line]
+                        assert any(r.get("disk_input_bytes", 0) > 256 * 1024 for r in records), label
                     deadline = time.monotonic() + 8
                     while time.monotonic() < deadline and sum(f.get("kind") == "request" for f in server.facts) < len(cases): time.sleep(.1)
                     for case in [c for c in cases if c.startswith("audio-marker-") or c in

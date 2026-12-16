@@ -1,5 +1,5 @@
 use crate::storage::facts::FactWriter;
-use bytes::Bytes;
+use crate::transport::replay_body::ReplayBody;
 use reqwest::Client;
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -11,7 +11,14 @@ pub(crate) const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 static SLOTS: Semaphore = Semaphore::const_new(8);
 static CLIENT: OnceLock<Option<Client>> = OnceLock::new();
 
-pub(crate) fn submit(writer: FactWriter, key: &str, body: Bytes, mut fact: Value, reported: i64) {
+pub(crate) fn submit(
+    writer: FactWriter,
+    key: &str,
+    body: impl Into<ReplayBody>,
+    mut fact: Value,
+    reported: i64,
+) {
+    let body = body.into();
     if body.len() > MAX_BODY_BYTES || reported <= 0 {
         return;
     }
@@ -21,7 +28,7 @@ pub(crate) fn submit(writer: FactWriter, key: &str, body: Bytes, mut fact: Value
     let key = key.to_owned();
     tokio::spawn(async move {
         let _slot = slot;
-        let Some(payload) = count_payload(body) else {
+        let Some(payload) = body.map_metadata(|bytes| count_payload(bytes)) else {
             return;
         };
         let Some(client) = CLIENT.get_or_init(|| {
@@ -50,11 +57,14 @@ pub(crate) fn submit(writer: FactWriter, key: &str, body: Bytes, mut fact: Value
     });
 }
 
-async fn count(client: &Client, key: &str, payload: &Value) -> Option<i64> {
-    let mut response = client
-        .post(COUNT_URL)
-        .bearer_auth(key)
-        .json(payload)
+async fn count(client: &Client, key: &str, payload: &ReplayBody) -> Option<i64> {
+    let mut response = payload
+        .request(
+            client
+                .post(COUNT_URL)
+                .bearer_auth(key)
+                .header("content-type", "application/json"),
+        )
         .send()
         .await
         .ok()?

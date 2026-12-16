@@ -273,6 +273,10 @@ pub struct MultipartFile {
 }
 
 impl StoredBody {
+    pub(super) async fn open(&self) -> std::io::Result<File> {
+        File::open(&self.path).await
+    }
+
     fn local(path: PathBuf) -> Self {
         Self {
             cleanup: Arc::new(LocalCleanup { path: path.clone() }),
@@ -303,6 +307,23 @@ impl StoredBody {
         ),
         JsonReadFailure,
     > {
+        self.read_json(governor, false)
+            .await
+            .map(|(value, guard, _)| (value, guard))
+    }
+
+    pub(crate) async fn read_json(
+        &self,
+        governor: &ResourceGovernor,
+        project: bool,
+    ) -> Result<
+        (
+            serde_json::Value,
+            crate::runtime::resources::MemoryReservation,
+            Option<Arc<super::replay_body::InputRanges>>,
+        ),
+        JsonReadFailure,
+    > {
         let storage = self.clone();
         let estimate = tokio::task::spawn_blocking(move || {
             let file = std::fs::File::open(&storage.path)?;
@@ -311,8 +332,11 @@ impl StoredBody {
                 .ok()
                 .and_then(|value| value.parse::<u64>().ok())
                 .unwrap_or(0);
-            crate::transport::json_memory::estimate(std::io::BufReader::new(file))
-                .map(|structural| structural.max(wire_bytes.saturating_mul(configured_floor)))
+            crate::transport::json_memory::estimate(std::io::BufReader::with_capacity(
+                64 * 1024,
+                file,
+            ))
+            .map(|structural| structural.max(wire_bytes.saturating_mul(configured_floor)))
         })
         .await
         .map_err(|error| JsonReadFailure::Invalid(error.to_string()))?
@@ -327,12 +351,33 @@ impl StoredBody {
         tokio::task::spawn_blocking(move || {
             let file = std::fs::File::open(&storage.path)
                 .map_err(|error| JsonReadFailure::Invalid(error.to_string()))?;
-            let payload =
-                serde_json::from_reader(std::io::BufReader::new(file)).map_err(|error| {
-                    JsonReadFailure::Invalid(format!("invalid JSON request body: {error}"))
-                })?;
+            let invalid = |e: std::io::Error| JsonReadFailure::Invalid(e.to_string());
+            let size = file.metadata().map_err(invalid)?.len();
+            let file = if project && size >= 256 * 1024 {
+                let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+                if let Some((payload, ranges)) =
+                    super::replay_body::InputRanges::project(storage.clone(), reader)
+                {
+                    reservation.materialize();
+                    return Ok((payload, reservation, Some(Arc::new(ranges))));
+                }
+                std::fs::File::open(&storage.path).map_err(invalid)?
+            } else {
+                file
+            };
+            let payload = if size <= 4 * 1024 * 1024 {
+                use std::io::Read;
+                let mut raw = Vec::with_capacity(size as usize);
+                file.take(size).read_to_end(&mut raw).map_err(invalid)?;
+                serde_json::from_slice(&raw)
+            } else {
+                serde_json::from_reader(std::io::BufReader::with_capacity(64 * 1024, file))
+            }
+            .map_err(|error| {
+                JsonReadFailure::Invalid(format!("invalid JSON request body: {error}"))
+            })?;
             reservation.materialize();
-            Ok((payload, reservation))
+            Ok((payload, reservation, None))
         })
         .await
         .map_err(|error| JsonReadFailure::Invalid(error.to_string()))?
@@ -552,6 +597,94 @@ mod tests {
                 governor.observability_snapshot()["reserved_memory_bytes"],
                 0
             );
+        }
+    }
+
+    async fn stored_document(governor: &ResourceGovernor, raw: String) -> StoredBody {
+        let manager = SpoolManager::new(governor.clone()).unwrap();
+        let mut writer = manager.begin(None, None, Duration::ZERO).await.unwrap();
+        writer.append(Bytes::from(raw)).await.unwrap();
+        writer.finish().await.unwrap().storage
+    }
+
+    #[tokio::test]
+    async fn projected_strings_replay_across_boundaries_and_in_new_key_order() {
+        let governor = ResourceGovernor::unconstrained_for_test();
+        // Object keys are serialized in a different order. Exercise backward
+        // seeks, escaped quotes, split surrogate pairs and raw multibyte UTF-8.
+        for boundary in 1..=11 {
+            let pad = "x".repeat(65535 - boundary);
+            let raw = format!(
+                r#"{{"model":"old","input":[{{"text":"{pad}\uD83D\uDE80{}","arguments":"{}","content":"{}","output":"{}"}}]}}"#,
+                "abc😀".repeat(44001),
+                r#"a\\\"b"#.repeat(800),
+                "中".repeat(4000),
+                "c".repeat(6000)
+            );
+            let mut expected = serde_json::from_str::<serde_json::Value>(&raw).unwrap();
+            let stored = stored_document(&governor, raw).await;
+            let path = stored.path.clone();
+            let (mut value, guard, ranges) = stored.read_json(&governor, true).await.ok().unwrap();
+            let ranges = ranges.unwrap();
+            assert!(ranges.disk_bytes() > 256 * 1024);
+            value["model"] = "new".into();
+            expected["model"] = "new".into();
+            value["input"][0].as_object_mut().unwrap().remove("content");
+            expected["input"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove("content");
+            let body = ranges.render(Bytes::from(value.to_string())).unwrap();
+            drop((stored, guard, ranges));
+            assert!(path.exists());
+            let (a, b) = tokio::join!(body.bytes(), body.bytes());
+            let wire = a.unwrap();
+            assert_eq!(wire.len(), body.len());
+            assert_eq!(wire, b.unwrap());
+            assert!(serde_json::from_slice::<serde_json::Value>(&wire).unwrap() == expected);
+            let filtered = body
+                .map_metadata(|raw| {
+                    let mut v = serde_json::from_slice::<serde_json::Value>(raw).ok()?;
+                    v["model"] = "verified".into();
+                    Some(v)
+                })
+                .unwrap();
+            expected["model"] = "verified".into();
+            assert!(
+                serde_json::from_slice::<serde_json::Value>(&filtered.bytes().await.unwrap())
+                    .unwrap()
+                    == expected
+            );
+            drop(filtered);
+            assert!(!path.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn projection_never_hides_invalid_literals_or_non_input_fields() {
+        let governor = ResourceGovernor::unconstrained_for_test();
+        let long = "x".repeat(300000);
+        for invalid in [r#"\uD800"#, r#"\uDC00"#, r#"\q"#, "\x01"] {
+            let stored =
+                stored_document(&governor, format!(r#"{{"input":"{long}{invalid}end"}}"#)).await;
+            assert!(matches!(
+                stored.read_json(&governor, true).await,
+                Err(JsonReadFailure::Invalid(_))
+            ));
+        }
+        for raw in [
+            format!(r#"{{"input":"abc","tools":[{{"text":"{long}"}}]}}"#),
+            format!(r#"{{"input":"{long}","input":"actual"}}"#),
+            format!(
+                r#"{{"input":[{{"type":"compaction","encrypted_content":"compact-v1:{long}"}}]}}"#
+            ),
+            String::from(r#"{"input":"tiny"}"#),
+        ] {
+            let expected = serde_json::from_str::<serde_json::Value>(&raw).unwrap();
+            let stored = stored_document(&governor, raw).await;
+            let (value, _, ranges) = stored.read_json(&governor, true).await.ok().unwrap();
+            assert!(ranges.is_none());
+            assert!(value == expected);
         }
     }
 

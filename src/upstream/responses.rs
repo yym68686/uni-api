@@ -66,7 +66,7 @@ pub(crate) struct Plan {
     pub(crate) attempt_id: String,
     pub(crate) url: String,
     pub(crate) headers: HashMap<String, String>,
-    pub(crate) body: String,
+    pub(crate) body: crate::transport::replay_body::ReplayBody,
     #[serde(default)]
     pub(crate) collect_stream: bool,
     #[serde(default)]
@@ -195,6 +195,12 @@ enum Coordinator {
 }
 
 impl Coordinator {
+    fn release_retry_input(&mut self, plan: &mut Plan) {
+        if let Self::Native { route } = self {
+            route.release_retry_input(plan);
+        }
+    }
+
     async fn commit(&mut self, state: &AppState, observation: &Value) -> Result<(), String> {
         match self {
             Self::Python { session_id } => control_commit(state, session_id, observation)
@@ -679,10 +685,9 @@ async fn send_native_nonstream_attempt(
         plan.total_timeout_seconds,
     ]);
     let billing_secret = crate::observability::billing::request_key(&headers, &plan.url);
-    let mut request = client
-        .post(&plan.url)
-        .headers(headers)
-        .body(plan.body.clone());
+    headers.remove("content-length");
+    headers.remove("transfer-encoding");
+    let mut request = plan.body.request(client.post(&plan.url).headers(headers));
     // RequestBuilder::timeout covers both headers and the complete body. A
     // timeout around send() alone stops protecting the request after headers.
     if let Some(total) = positive_duration(plan.total_timeout_seconds) {
@@ -930,10 +935,11 @@ async fn preflight_attempt_with_trigger(
         send_stage_deadline,
     );
     let billing_secret = crate::observability::billing::request_key(&headers, &plan.url);
-    let request = client
-        .post(&plan.url)
-        .headers(headers)
-        .body(plan.body.clone())
+    headers.remove("content-length");
+    headers.remove("transfer-encoding");
+    let request = plan
+        .body
+        .request(client.post(&plan.url).headers(headers))
         .build()
         .map_err(|_| "native upstream request could not be built")?;
     if let Some(rate) = &plan.provider_rate {
@@ -1444,6 +1450,9 @@ async fn run_active_attempt(
     } = runtime;
     let cancellation = output.cancellation.clone();
     let cacheable = 'request: loop {
+        if active.business_committed {
+            coordinator.release_retry_input(&mut active.plan);
+        }
         if flush_initial_output(&mut active, &mut output)
             .await
             .is_err()
@@ -2567,6 +2576,7 @@ async fn process_active_frames(
 
         if processed.commits && !active.business_committed {
             active.business_committed = true;
+            coordinator.release_retry_input(&mut active.plan);
             let observation = commit_observation(active, "real_output");
             if coordinator.commit(state, &observation).await.is_err() {
                 return ActiveFrameResult::Done(false);
@@ -2935,7 +2945,7 @@ mod tests {
             attempt_id: "attempt-1".into(),
             url: "http://provider.example/v1/responses".into(),
             headers: HashMap::new(),
-            body: "{}".into(),
+            body: "{}".to_owned().into(),
             collect_stream: false,
             require_access_programs: false,
             compaction: false,

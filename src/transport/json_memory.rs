@@ -16,7 +16,20 @@ pub(super) fn estimate(mut input: impl BufRead) -> io::Result<u64> {
         if buffer.is_empty() {
             break;
         }
-        for &byte in buffer {
+        let mut remaining = buffer;
+        while !remaining.is_empty() {
+            // Skip ordinary string runs in bulk. Only quotes and escapes
+            // affect the structural budget, including across read boundaries.
+            if in_string && !escaped {
+                let run = memchr::memchr2(b'"', b'\\', remaining).unwrap_or(remaining.len());
+                string_bytes = string_bytes.saturating_add(run as u64);
+                remaining = &remaining[run..];
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+            let byte = remaining[0];
+            remaining = &remaining[1..];
             if in_string {
                 string_bytes = string_bytes.saturating_add(1);
                 if escaped {

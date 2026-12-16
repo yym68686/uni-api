@@ -164,8 +164,22 @@ async fn native_route_for_test(provider: Arc<Provider>, max_attempts: usize) -> 
         arrival: Some(crate::observability::timing::RequestArrival::now()),
         started_at: tokio::time::Instant::now(),
         final_emitted: false,
-        _memory_reservation: memory_reservation,
+        memory_reservation: Some(memory_reservation),
+        disk_input_bytes: 0,
+        input_ranges: None,
     }
+}
+
+#[tokio::test]
+async fn committed_stream_releases_retry_body_and_reservation() {
+    let mut route = native_route_for_test(named_provider("first"), 2).await;
+    let mut plan = route.next_plan().await.unwrap().unwrap();
+    assert!(plan.body.len() > 0);
+    assert!(route.memory_reservation.is_some());
+    route.release_retry_input(&mut plan);
+    assert!(route.base_payload.is_null());
+    assert_eq!(plan.body.len(), 0);
+    assert!(route.memory_reservation.is_none());
 }
 
 #[tokio::test]
@@ -1925,12 +1939,12 @@ async fn every_400_uses_global_budget_without_mutation_cooldown_or_special_remap
                 route.base_payload["input"] =
                     json!([{"type":"compaction","encrypted_content":"preserve"}]);
                 let first = route.next_plan().await.unwrap().unwrap();
-                let wire = first.body.clone();
+                let wire = first.body.bytes().await.unwrap();
                 let outcome = json!({"kind":kind,"status_code":400,"upstream_status_code":raw,
                     "committed":false,"body":detail,"detail":detail});
                 let mut plan = first;
                 for n in 0..=limit {
-                    assert_eq!(plan.body, wire);
+                    assert_eq!(plan.body.bytes().await.unwrap(), wire);
                     assert_eq!(route.record_plan_failure(plan, &outcome).await, n < limit);
                     assert_eq!(route.last_status, 400);
                     if n < limit {

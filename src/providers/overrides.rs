@@ -1,6 +1,38 @@
 use crate::config::snapshot::Provider;
 use serde_json::{Map, Value};
 
+// Conditional removals can compare actual values. Keep the full parser
+// for any rule targeting input, including model-specific rules.
+pub(crate) fn overrides_input(provider: &Provider, request_model: &str) -> bool {
+    fn affects_input(rule: &Value) -> bool {
+        rule.as_str()
+            .or_else(|| rule.get("path")?.as_str())
+            .and_then(|path| path.split('.').map(str::trim).find(|part| !part.is_empty()))
+            == Some("input")
+    }
+    let Some(rules) = provider
+        .preferences
+        .get("post_body_parameter_overrides")
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    [
+        Some(rules),
+        rules.get(request_model).and_then(Value::as_object),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|section| {
+        section.contains_key("input")
+            || match section.get("__remove__") {
+                Some(Value::Array(items)) => items.iter().any(affects_input),
+                Some(rule) => affects_input(rule),
+                None => false,
+            }
+    })
+}
+
 pub(crate) fn apply_overrides(
     root: &mut Map<String, Value>,
     provider: &Provider,

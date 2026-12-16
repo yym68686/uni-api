@@ -109,7 +109,9 @@ pub struct ResponsesRoute {
     pub(crate) arrival: Option<crate::observability::timing::RequestArrival>,
     pub(crate) started_at: tokio::time::Instant,
     pub(crate) final_emitted: bool,
-    pub(crate) _memory_reservation: MemoryReservation,
+    pub(crate) memory_reservation: Option<MemoryReservation>,
+    pub(crate) disk_input_bytes: usize,
+    pub(crate) input_ranges: Option<Arc<crate::transport::replay_body::InputRanges>>,
 }
 
 impl ResponsesRoute {
@@ -255,7 +257,17 @@ impl ResponsesRoute {
         {
             return self.has_attempts_remaining();
         }
-        let missing_item = crate::protocols::responses::missing_item::repair(&plan.body, outcome);
+        let missing_item = if crate::protocols::responses::missing_item::is_uncommitted_404(outcome)
+        {
+            match plan.body.bytes().await {
+                Ok(wire) => std::str::from_utf8(&wire).ok().and_then(|text| {
+                    crate::protocols::responses::missing_item::repair(text, outcome)
+                }),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
         if self.history_repair_attempted {
             return retryable || (missing_item.is_some() && self.has_attempts_remaining());
         }
@@ -290,7 +302,7 @@ impl ResponsesRoute {
         };
         self.history_repair_attempted = true;
         let original_attempt_id = plan.attempt_id.clone();
-        plan.body = body;
+        plan.body = body.into();
         plan.attempt_id = native_attempt_id(&self.request_id, self.routing_attempts);
         self.missing_item_repair_attempt_id = Some(plan.attempt_id.clone());
         for (name, value) in &mut plan.headers {
@@ -538,7 +550,11 @@ impl ResponsesRoute {
             if collect_stream {
                 payload["stream"] = Value::Bool(true);
             }
-            let body = payload.to_string();
+            let data = bytes::Bytes::from(payload.to_string());
+            let body = match &self.input_ranges {
+                Some(input) => input.render(data)?,
+                None => data.into(),
+            };
             let attempt_id = native_attempt_id(&self.request_id, attempt_number);
             let Ok(mut headers) = build_headers(
                 &self.request_headers,
@@ -873,6 +889,27 @@ impl ResponsesRoute {
         self.emit_final_event(status, kind, outcome);
     }
 
+    // A heartbeat is not a commit. Keep replay material until the gateway
+    // cannot retry, then retain only the exact wire needed for verification.
+    pub(super) fn release_retry_input(&mut self, plan: &mut Plan) {
+        self.base_payload = Value::Null;
+        self.input_ranges = None;
+        self.pending_history_repair = None;
+        if plan.compaction
+            || self.request_headers.contains_key(TARGET_PROVIDER_HEADER)
+            || plan.body.len() > crate::observability::token_verification::MAX_BODY_BYTES
+            || self
+                .snapshot
+                .routing
+                .token_verification_key(&self.api_key.token, &self.request_model)
+                .is_none()
+            || self.persistence.fact_writer().is_none()
+        {
+            plan.body = Default::default();
+            self.memory_reservation = None;
+        }
+    }
+
     pub(crate) fn verify_input_tokens(&self, plan: &mut Plan, outcome: &Value) {
         if self.endpoint != "/v1/responses"
             || self.request_type.as_deref() == Some("compaction")
@@ -919,7 +956,7 @@ impl ResponsesRoute {
         crate::observability::token_verification::submit(
             writer,
             key,
-            std::mem::take(&mut plan.body).into(),
+            std::mem::take(&mut plan.body),
             fact,
             reported,
         );
@@ -1277,6 +1314,7 @@ impl ResponsesRoute {
                 "duration_ms": elapsed_ms,
                 "upstream_ms": self.upstream_duration_ms,
                 "bytes_in": self.request_body_bytes,
+                "disk_input_bytes": self.disk_input_bytes,
                 "bytes_out": outcome.get("downstream_bytes").and_then(Value::as_u64).unwrap_or(0),
                 "streaming": self.stream,
                 "error_type": (!success || status >= 400).then_some(kind),

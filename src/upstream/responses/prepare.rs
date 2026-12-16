@@ -143,53 +143,58 @@ pub async fn prepare_request(
         return ResponsesPreparation::Fallback;
     }
     let role = api_key.role.as_ref();
-    let (mut payload, memory_reservation) = match storage.parse_json_governed(governor).await {
-        Ok((Value::Object(payload), reservation)) => (Value::Object(payload), reservation),
-        Ok(_) => {
-            emit_native_rejection(
-                422,
-                NativeRejectionObservation {
-                    request_id: &request_id,
-                    request_model: None,
-                    stream: None,
-                    role,
-                    request_body_bytes: observation.body_bytes,
-                    snapshot_revision: snapshot.revision.as_ref(),
-                    reason: "request_body_not_object",
-                },
-            );
-            return ResponsesPreparation::Response(json_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({"detail": "Request body must be a JSON object"}),
-            ));
-        }
-        Err(error) => {
-            if let crate::transport::spool::JsonReadFailure::Capacity(failure) = error {
-                return ResponsesPreparation::Response(
-                    crate::api::handler::resource_capacity_response(failure),
-                );
+    let project = endpoint.trim_end_matches('/') == "/v1/responses"
+        && crate::runtime::context::env_bool("RUST_RESPONSES_DISK_INPUT", true);
+    let (mut payload, mut memory_reservation, mut input_ranges) =
+        match storage.read_json(governor, project).await {
+            Ok((Value::Object(payload), reservation, ranges)) => {
+                (Value::Object(payload), reservation, ranges)
             }
-            let crate::transport::spool::JsonReadFailure::Invalid(error) = error else {
-                unreachable!()
-            };
-            emit_native_rejection(
-                422,
-                NativeRejectionObservation {
-                    request_id: &request_id,
-                    request_model: None,
-                    stream: None,
-                    role,
-                    request_body_bytes: observation.body_bytes,
-                    snapshot_revision: snapshot.revision.as_ref(),
-                    reason: "request_body_invalid_json",
-                },
-            );
-            return ResponsesPreparation::Response(json_response(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                json!({"detail": error}),
-            ));
-        }
-    };
+            Ok(_) => {
+                emit_native_rejection(
+                    422,
+                    NativeRejectionObservation {
+                        request_id: &request_id,
+                        request_model: None,
+                        stream: None,
+                        role,
+                        request_body_bytes: observation.body_bytes,
+                        snapshot_revision: snapshot.revision.as_ref(),
+                        reason: "request_body_not_object",
+                    },
+                );
+                return ResponsesPreparation::Response(json_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({"detail": "Request body must be a JSON object"}),
+                ));
+            }
+            Err(error) => {
+                if let crate::transport::spool::JsonReadFailure::Capacity(failure) = error {
+                    return ResponsesPreparation::Response(
+                        crate::api::handler::resource_capacity_response(failure),
+                    );
+                }
+                let crate::transport::spool::JsonReadFailure::Invalid(error) = error else {
+                    unreachable!()
+                };
+                emit_native_rejection(
+                    422,
+                    NativeRejectionObservation {
+                        request_id: &request_id,
+                        request_model: None,
+                        stream: None,
+                        role,
+                        request_body_bytes: observation.body_bytes,
+                        snapshot_revision: snapshot.revision.as_ref(),
+                        reason: "request_body_invalid_json",
+                    },
+                );
+                return ResponsesPreparation::Response(json_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({"detail": error}),
+                ));
+            }
+        };
     if let Err(detail) = crate::protocols::responses::compaction::restore_history(&mut payload) {
         return ResponsesPreparation::Response(json_response(
             StatusCode::BAD_REQUEST,
@@ -296,7 +301,7 @@ pub async fn prepare_request(
         }
     };
     let providers = context.route.providers.clone();
-    if providers.iter().any(|provider| {
+    let fallback = providers.iter().any(|provider| {
         !matches!(provider.engine.as_ref(), "gpt" | "codex")
             || provider.api_keys.is_empty()
             || (provider.engine.as_ref() == "gpt" && !provider.base_url.contains("v1/responses"))
@@ -309,7 +314,44 @@ pub async fn prepare_request(
                         upstream,
                     )
                 }))
-    }) {
+    });
+    // The generic adapters and conditional input overrides must be able to
+    // inspect actual text. Resolve once, then expand without routing twice.
+    if input_ranges.is_some()
+        && (fallback
+            || providers.iter().any(|provider| {
+                crate::providers::overrides::overrides_input(provider, &request_model)
+            }))
+    {
+        input_ranges = None;
+        drop(payload);
+        drop(memory_reservation);
+        (payload, memory_reservation) = match storage.parse_json_governed(governor).await {
+            Ok(parsed) => parsed,
+            Err(crate::transport::spool::JsonReadFailure::Capacity(failure)) => {
+                return ResponsesPreparation::Response(
+                    crate::api::handler::resource_capacity_response(failure),
+                )
+            }
+            Err(crate::transport::spool::JsonReadFailure::Invalid(error)) => {
+                return ResponsesPreparation::Response(json_response(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({"detail":error}),
+                ))
+            }
+        };
+        if let Err(detail) = crate::protocols::responses::compaction::restore_history(&mut payload)
+        {
+            return ResponsesPreparation::Response(json_response(
+                StatusCode::BAD_REQUEST,
+                json!({"error":detail}),
+            ));
+        }
+        if !matches!(payload["stream"], Value::Null | Value::Bool(_)) {
+            payload["stream"] = Value::Bool(stream);
+        }
+    }
+    if fallback {
         return ResponsesPreparation::PreparedFallback(context, payload, memory_reservation);
     }
     let targeted = parts.headers.contains_key(TARGET_PROVIDER_HEADER);
@@ -374,7 +416,9 @@ pub async fn prepare_request(
             .copied(),
         started_at: tokio::time::Instant::now(),
         final_emitted: false,
-        _memory_reservation: memory_reservation,
+        memory_reservation: Some(memory_reservation),
+        disk_input_bytes: input_ranges.as_ref().map_or(0, |r| r.disk_bytes()),
+        input_ranges,
     })
 }
 
