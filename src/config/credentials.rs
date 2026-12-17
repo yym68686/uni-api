@@ -237,6 +237,7 @@ impl Credentials {
         let inference = gateway::supports(req.method(), path)
             || (req.method() == Method::GET
                 && matches!(path, "/v1/models" | "/v1/codex/models" | "/v1beta/models"));
+        let targeted_diagnostic = targeted_diagnostic_request(req);
         let deny = || {
             Box::new(crate::transport::http::json_error(
                 StatusCode::FORBIDDEN,
@@ -249,11 +250,8 @@ impl Credentials {
             return Err(deny());
         }
         let version = state.policy.versions.iter().find(|v| v.verifier == proof);
-        let management = self
-            .management
-            .as_ref()
-            .filter(|(_, h)| h == &proof)
-            .or_else(|| self.configuration.as_ref().filter(|(_, h)| h == &proof));
+        let management = self.management.as_ref().filter(|(_, h)| h == &proof);
+        let configuration = self.configuration.as_ref().filter(|(_, h)| h == &proof);
         let (caller_id, credential_id, scope) = if let Some(v) = version {
             if (!inference && !inspect)
                 || req
@@ -263,12 +261,29 @@ impl Credentials {
             {
                 return Err(deny());
             }
-            (v.caller_id.clone(), v.credential_id.clone(), "inference")
+            (
+                v.caller_id.clone(),
+                Some(v.credential_id.clone()),
+                "inference",
+            )
         } else if let Some((anchor, _)) = management {
+            if inspect || inference && !targeted_diagnostic {
+                return Err(deny());
+            }
+            (
+                anchor.clone(),
+                if targeted_diagnostic { None } else { Some(id) },
+                if targeted_diagnostic {
+                    "diagnostic"
+                } else {
+                    "management"
+                },
+            )
+        } else if let Some((anchor, _)) = configuration {
             if inference || inspect {
                 return Err(deny());
             }
-            (anchor.clone(), id, "management")
+            (anchor.clone(), Some(id), "management")
         } else {
             if !inference && !inspect {
                 return Ok(None);
@@ -276,7 +291,7 @@ impl Credentials {
             if snapshot.caller(&token).is_none() {
                 return if inspect { Err(deny()) } else { Ok(None) };
             }
-            (id.clone(), id, "legacy")
+            (id.clone(), Some(id), "legacy")
         };
         if scope != "legacy" {
             let canonical = snapshot
@@ -284,7 +299,7 @@ impl Credentials {
                 .iter()
                 .find(|k| key_id(k) == caller_id && snapshot.caller(k).is_some())
                 .ok_or_else(deny)?;
-            if scope == "management"
+            if matches!(scope, "management" | "diagnostic")
                 && !crate::routing::catalog::can_inspect_all(
                     snapshot,
                     snapshot.caller(canonical).unwrap(),
@@ -312,13 +327,15 @@ impl Credentials {
         if !inference {
             return Ok(None);
         }
-        let entry = state.activity.entry(credential_id.clone()).or_default();
+        let activity_id = credential_id.clone().unwrap_or_else(|| caller_id.clone());
+        let entry = state.activity.entry(activity_id.clone()).or_default();
         entry.requests = entry.requests.saturating_add(1);
         entry.last_used_ms = now_ms();
         entry.in_flight += 1;
         Ok(Some(Lease {
             inner: self.inner.clone(),
-            id: credential_id,
+            id: activity_id,
+            credential_id,
             business: gateway::supports(req.method(), req.uri().path().trim_end_matches('/')),
             status: None,
             complete: false,
@@ -326,9 +343,41 @@ impl Credentials {
     }
 }
 
+// The console's management credential may run only the protocols used for
+// targeted channel checks. The route planner still validates the selected
+// provider and protocol before choosing an upstream.
+fn targeted_diagnostic_request(request: &Request) -> bool {
+    if request.method() != Method::POST
+        || !request
+            .headers()
+            .get(crate::routing::planner::TARGET_PROVIDER_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| !value.is_empty() && value.len() <= 256 && !value.contains('/'))
+    {
+        return false;
+    }
+    let protocol = request
+        .headers()
+        .get(crate::routing::planner::FINGERPRINT_PROTOCOL_HEADER)
+        .and_then(|value| value.to_str().ok());
+    match (request.uri().path(), protocol) {
+        ("/v1/responses", None | Some("endpoint-responses"))
+        | ("/v1/chat/completions", Some("chat" | "endpoint-chat"))
+        | ("/v1/messages", Some("endpoint-messages"))
+        | ("/v1/systemone", Some("endpoint-systemone")) => true,
+        (path, Some("gemini" | "endpoint-gemini")) => {
+            request.uri().query() == Some("alt=sse")
+                && crate::protocols::gemini::route(path)
+                    .is_some_and(|(_, action)| action == "streamGenerateContent")
+        }
+        _ => false,
+    }
+}
+
 pub(crate) struct Lease {
     inner: Arc<Mutex<Registry>>,
     id: String,
+    credential_id: Option<String>,
     business: bool,
     status: Option<StatusCode>,
     complete: bool,
@@ -353,8 +402,8 @@ impl Drop for Lease {
     }
 }
 impl Lease {
-    pub fn credential_id(&self) -> &str {
-        &self.id
+    pub fn credential_id(&self) -> Option<&str> {
+        self.credential_id.as_deref()
     }
 
     pub fn attach(mut self, body: Body, status: StatusCode) -> Body {
@@ -553,5 +602,119 @@ mod tests {
         p.revision += 1;
         p.versions.push(p.versions[0].clone());
         assert!(registry.install(p).is_err());
+    }
+
+    #[tokio::test]
+    async fn management_identity_can_run_only_targeted_diagnostics() {
+        let (runtime, registry, _) = fixture().await;
+        let snapshot = runtime.snapshot().await.unwrap();
+        let management = "a".repeat(36);
+        for (path, protocol, native_gemini) in [
+            ("/v1/responses", None, false),
+            ("/v1/chat/completions", Some("endpoint-chat"), false),
+            ("/v1/messages", Some("endpoint-messages"), false),
+            ("/v1/systemone", Some("endpoint-systemone"), false),
+            (
+                "/v1beta/models/m:streamGenerateContent?alt=sse",
+                Some("gemini"),
+                true,
+            ),
+        ] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("content-type", "application/json")
+                .header("x-uni-api-provider", "standard");
+            request = if native_gemini {
+                request.header("x-goog-api-key", &management)
+            } else {
+                request.header("authorization", format!("Bearer {management}"))
+            };
+            if let Some(protocol) = protocol {
+                request = request.header("x-uni-api-fingerprint-protocol", protocol);
+            }
+            let mut request = request.body(Body::empty()).unwrap();
+            if native_gemini {
+                crate::protocols::gemini::normalize_auth(&mut request);
+            }
+            let _lease = registry
+                .admit(&snapshot, &mut request, 17)
+                .unwrap()
+                .expect("targeted diagnostic should be admitted");
+            assert!(_lease.credential_id().is_none());
+            let auth = runtime
+                .authorize(request.headers())
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("authorization failed: {} {}", error.status, error.message)
+                });
+            let selected = crate::routing::planner::diagnostic_key(
+                &snapshot,
+                &auth.api_key,
+                request.headers(),
+                request.uri().path(),
+            )
+            .unwrap_or_else(|error| {
+                panic!(
+                    "diagnostic route failed: {} {}",
+                    error.status, error.message
+                )
+            });
+            assert_eq!(
+                selected
+                    .preferences
+                    .get("__diagnostic_provider")
+                    .and_then(serde_json::Value::as_str),
+                Some("standard")
+            );
+        }
+
+        for path in [
+            "/v1/chat/completions",
+            "/v1/images/generations",
+            "/v1beta/models/m:streamGenerateContent?alt=json",
+        ] {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("authorization", format!("Bearer {management}"))
+                .header("content-type", "application/json")
+                .header("x-uni-api-provider", "standard")
+                .body(Body::empty())
+                .unwrap();
+            assert!(
+                registry.admit(&snapshot, &mut request, 17).is_err(),
+                "{path}"
+            );
+        }
+
+        let config_token = "b".repeat(36);
+        let config_only = Credentials::new(Some((key_id("control-fixture"), management)))
+            .unwrap()
+            .with_configuration(key_id("control-fixture"), config_token.clone())
+            .unwrap();
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("authorization", format!("Bearer {config_token}"))
+            .header("content-type", "application/json")
+            .header("x-uni-api-provider", "standard")
+            .body(Body::empty())
+            .unwrap();
+        assert!(config_only.admit(&snapshot, &mut request, 17).is_err());
+
+        let limited_management =
+            Credentials::new(Some((key_id("consumer-fixture"), "c".repeat(36)))).unwrap();
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("authorization", format!("Bearer {}", "c".repeat(36)))
+            .header("content-type", "application/json")
+            .header("x-uni-api-provider", "standard")
+            .body(Body::empty())
+            .unwrap();
+        assert!(limited_management
+            .admit(&snapshot, &mut request, 17)
+            .is_err());
     }
 }

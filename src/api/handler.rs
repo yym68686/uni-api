@@ -68,13 +68,15 @@ pub async fn handler(State(mut state): State<AppState>, mut request: Request) ->
             }
         }
     }
-    if let Some(version) = &lease {
-        state.persistence.bind_credential(version.credential_id());
-        if let Some(arrival) = request
-            .extensions_mut()
-            .get_mut::<crate::observability::timing::RequestArrival>()
-        {
-            arrival.bind_credential(version.credential_id());
+    if let Some(lease) = &lease {
+        if let Some(credential_id) = lease.credential_id() {
+            state.persistence.bind_credential(credential_id);
+            if let Some(arrival) = request
+                .extensions_mut()
+                .get_mut::<crate::observability::timing::RequestArrival>()
+            {
+                arrival.bind_credential(credential_id);
+            }
         }
     }
     let trace = if crate::api::gateway::supports(
