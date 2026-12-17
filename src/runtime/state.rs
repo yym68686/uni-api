@@ -20,6 +20,8 @@ pub(crate) struct SnapshotStamp {
 
 #[derive(Clone)]
 pub struct GatewayRuntime {
+    pub(crate) upstream: crate::runtime::upstream_rotation::Registry,
+    pub(crate) upstream_guard: Option<Arc<crate::runtime::upstream_rotation::Guard>>,
     // Only request-local clones pin configuration. Scheduling and controls remain shared.
     pub(crate) request_snapshot: Option<Option<Arc<Snapshot>>>,
     pub(crate) request_rules: Option<Arc<crate::control::channels::Controls>>,
@@ -36,6 +38,8 @@ impl GatewayRuntime {
         let path = std::env::var("RUST_RESPONSES_CONFIG_SNAPSHOT_PATH")
             .unwrap_or_else(|_| "/tmp/uni-api-rust-responses-config-v1.json".into());
         Self {
+            upstream: Default::default(),
+            upstream_guard: None,
             request_snapshot: None,
             request_rules: None,
             explicit_cache: crate::runtime::explicit_cache::Guard::default(),

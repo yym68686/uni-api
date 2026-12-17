@@ -6,3 +6,4 @@ pub(crate) mod replay;
 pub(crate) mod resources;
 pub(crate) mod scheduling;
 pub(crate) mod state;
+pub(crate) mod upstream_rotation;

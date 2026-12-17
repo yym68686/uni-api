@@ -715,6 +715,10 @@ async fn send_native_nonstream_attempt(
             .await
             .map_err(|error| format!("upstream non-streaming request failed: {error}"))?
     };
+    state
+        .runtime
+        .upstream
+        .observe_response(&billing_secret, response.status().as_u16());
     if let Some(dispatch) = &plan.dispatch {
         dispatch.billing.headers(
             response.headers(),
@@ -989,6 +993,10 @@ async fn preflight_attempt_with_trigger(
     stats.started_at = started_at;
     stats.headers_received_ms = Some(headers_received_ms);
     stats.observe_response_connection(&response);
+    state
+        .runtime
+        .upstream
+        .observe_response(&billing_secret, response.status().as_u16());
     if let Some(dispatch) = &plan.dispatch {
         dispatch.billing.headers(
             response.headers(),

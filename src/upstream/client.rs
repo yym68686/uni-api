@@ -4,6 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 
+#[cfg(test)]
+pub(crate) static TEST_ROOT: std::sync::OnceLock<reqwest::Certificate> = std::sync::OnceLock::new();
+
 #[derive(Clone, Default)]
 pub(crate) struct ClientPool {
     clients: Arc<Mutex<HashMap<ClientKey, reqwest::Client>>>,
@@ -38,6 +41,10 @@ impl ClientPool {
         let mut builder = reqwest::Client::builder()
             .pool_max_idle_per_host(256)
             .tcp_keepalive(std::time::Duration::from_secs(30));
+        #[cfg(test)]
+        if let Some(root) = TEST_ROOT.get() {
+            builder = builder.add_root_certificate(root.clone());
+        }
         if single_dispatch {
             builder = builder.redirect(reqwest::redirect::Policy::none());
         }

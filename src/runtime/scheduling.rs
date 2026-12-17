@@ -31,9 +31,9 @@ mod admission_tests {
             assert_eq!(retry_after_seconds(detail), None);
             runtime.cool_failed_route(FailedRoute { provider: &provider, key:"a", original_model:"m", endpoint:"/v1/responses", has_alternative:true, status:429, detail, provider_model_unavailable:false, force_quota_cooldown:false }).await;
             let deadlines = runtime.scheduling.key_cooldowns.lock().await;
-            let until = deadlines.get(&(provider.name.to_string(), "a".into())).unwrap();
+            let until = deadlines.get(&(provider.name.to_string(), runtime.upstream.bucket("a"))).unwrap();
             assert!(until.saturating_duration_since(tokio::time::Instant::now()) <= Duration::from_secs(1800));
-            assert!(!deadlines.contains_key(&(provider.name.to_string(), "b".into())));
+            assert!(!deadlines.contains_key(&(provider.name.to_string(), runtime.upstream.bucket("b"))));
         }
         assert_eq!(retry_after_seconds("try again in 1500 ms"), Some(2.0));
         assert_eq!(retry_after_seconds("try again in 2 minutes"), Some(120.0));
@@ -157,7 +157,7 @@ mod admission_tests {
         assert!(available().await.is_err());
         runtime.scheduling.channel_cooldowns.lock().await.clear();
         runtime.scheduling.key_cooldowns.lock().await.insert(
-            ("repair-provider".into(), "key".into()),
+            ("repair-provider".into(), runtime.upstream.bucket("key")),
             tokio::time::Instant::now() + Duration::from_secs(60),
         );
         assert!(available().await.is_err());
@@ -319,7 +319,7 @@ impl GatewayRuntime {
             .key_cooldowns
             .lock()
             .await
-            .get(&(provider.name.to_string(), key.to_owned()))
+            .get(&(provider.name.to_string(), self.upstream.bucket(key)))
             .is_none_or(|until| *until <= now);
         if !key_available {
             return Err(());
@@ -385,13 +385,19 @@ impl GatewayRuntime {
         );
         let mut refused_rate = false;
         for index in candidates {
-            let key = provider.api_keys[index].clone();
+            let Some(key) = self.upstream.select(
+                provider,
+                &provider.api_keys[index],
+                self.upstream_guard.as_deref(),
+            ) else {
+                continue;
+            };
             let cooling = self
                 .scheduling
                 .key_cooldowns
                 .lock()
                 .await
-                .get(&(provider.name.to_string(), key.clone()))
+                .get(&(provider.name.to_string(), self.upstream.bucket(&key)))
                 .is_some_and(|until| *until > now);
             if cooling {
                 continue;
@@ -507,11 +513,10 @@ impl GatewayRuntime {
             cooldown_seconds(&provider.preferences, &globals, "api_key_cooldown_period")
         };
         if let Some(deadline) = cooldown_deadline(key_seconds) {
-            self.scheduling
-                .key_cooldowns
-                .lock()
-                .await
-                .insert((provider.name.to_string(), key.to_owned()), deadline);
+            self.scheduling.key_cooldowns.lock().await.insert(
+                (provider.name.to_string(), self.upstream.bucket(key)),
+                deadline,
+            );
         }
     }
 
@@ -531,7 +536,8 @@ impl GatewayRuntime {
         }
         periods.sort_unstable();
         periods.dedup();
-        let bucket: Arc<str> = format!("provider:{}:{}", provider.name, key).into();
+        let bucket: Arc<str> =
+            format!("provider:{}:{}", provider.name, self.upstream.bucket(key)).into();
         let mut buckets = self.scheduling.provider_windows.lock().unwrap();
         let now = tokio::time::Instant::now();
         for &(limit, seconds) in rules.iter().filter(|&&(_, seconds)| seconds > 0) {

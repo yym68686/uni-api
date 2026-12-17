@@ -2570,6 +2570,10 @@ async fn dispatch_upstream_attempt(
         response: None,
         refusal: None,
     })?;
+    state
+        .runtime
+        .upstream
+        .observe_response(&billing_secret, response.status().as_u16());
     if let Some(dispatch) = &prepared.dispatch {
         dispatch.billing.headers(
             response.headers(),

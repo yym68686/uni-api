@@ -55,6 +55,9 @@ struct Versions {
     #[serde(default)]
     uninitialized: bool,
     credential_policy: Option<super::credentials::Policy>,
+    #[serde(default)]
+    upstream_policy: crate::runtime::upstream_rotation::Policy,
+    upstream_staged: Option<Bundle>,
     published: Option<Version>,
     pending: Option<Version>,
 }
@@ -234,7 +237,9 @@ impl ManagedConfig {
         let _writer = self.serial.lock().await;
         let active = self.applied_revision().unwrap_or(0);
         let snapshot = state.runtime.snapshot().await;
-        let report = self.credentials.report(snapshot.as_deref(), active);
+        let report =
+            self.credentials
+                .report(snapshot.as_deref(), active, state.runtime.upstream.report());
         let versions: Versions = self
             .exchange(
                 self.client
@@ -252,11 +257,21 @@ impl ManagedConfig {
         self.credentials
             .install(versions.credential_policy.unwrap_or_default())
             .map_err(|_| SyncError::Invalid)?;
+        let policy = versions.upstream_policy;
+        if !state.runtime.upstream.accepts(&policy) {
+            return Err(SyncError::Invalid);
+        }
         if let Some(pending) = versions.pending {
             if pending.revision <= versions.revision {
                 return Err(SyncError::Invalid);
             }
-            let candidate = build_candidate(state, pending.bundle, false).await;
+            let mut candidate = build_candidate(state, pending.bundle, false).await;
+            if let Ok(staged) = &candidate {
+                let snap = staged.snapshot().await.ok_or(SyncError::Invalid)?;
+                if policy.verify(&snap, pending.revision).is_err() {
+                    candidate = Err(SyncError::Invalid)
+                }
+            }
             let committed = self
                 .post(json!({
                     "action": if candidate.is_ok() {"promote"} else {"reject"},
@@ -276,7 +291,42 @@ impl ManagedConfig {
                 return Err(SyncError::Invalid);
             }
             let candidate = build_candidate(state, version.bundle, false).await?;
+            let snap = candidate.snapshot().await.ok_or(SyncError::Invalid)?;
+            policy
+                .verify(&snap, version.revision)
+                .map_err(|_| SyncError::Invalid)?;
+            // A cold boot first installs the trusted graph. The next poll
+            // carries the detached candidate, without doubling the bundle size.
+            let check = if policy.staged().is_some() {
+                "staging"
+            } else {
+                policy.preflight(state, &snap).await
+            };
             self.install(state, candidate, version.revision).await?;
+            state.runtime.upstream.install(policy, check);
+        } else if active > 0 && state.runtime.upstream.needs_install(&policy) {
+            let snap = snapshot.ok_or(SyncError::Invalid)?;
+            policy
+                .verify(&snap, active)
+                .map_err(|_| SyncError::Invalid)?;
+            let check = if let Some(final_policy) = policy.staged() {
+                let staged = versions.upstream_staged.ok_or(SyncError::Invalid)?;
+                let compiled = match build_candidate(state, staged, false).await {
+                    Ok(rt) => rt.snapshot().await,
+                    Err(_) => None,
+                };
+                if compiled
+                    .as_ref()
+                    .is_some_and(|s| final_policy.verify(s, active).is_ok())
+                {
+                    policy.preflight(state, &snap).await
+                } else {
+                    "configuration_invalid"
+                }
+            } else {
+                policy.preflight(state, &snap).await
+            };
+            state.runtime.upstream.install(policy, check);
         } else if versions.revision == 0
             && versions.uninitialized
             && self.anchor.is_none()

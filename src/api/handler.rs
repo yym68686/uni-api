@@ -42,6 +42,11 @@ pub async fn handler(State(mut state): State<AppState>, mut request: Request) ->
         return response;
     }
     let mut lease = None;
+    let upstream_guard = state
+        .managed_config
+        .as_ref()
+        .map(|_| state.runtime.upstream.enter());
+    state.runtime.upstream_guard = upstream_guard.clone();
     if let Some(managed) = &state.managed_config {
         if crate::api::gateway::supports(
             request.method(),
@@ -105,6 +110,9 @@ pub async fn handler(State(mut state): State<AppState>, mut request: Request) ->
     if let Some(lease) = lease {
         let status = response.status();
         response = response.map(|body| lease.attach(body, status));
+    }
+    if let Some(guard) = upstream_guard {
+        response = response.map(|body| guard.attach(body));
     }
     response
 }

@@ -64,3 +64,16 @@ async fn shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
     }
 }
+
+// The opt-in companion test launches isolated processes. Only a test binary
+// can trust the synthetic local TLS server, never a release build.
+#[cfg(test)]
+#[tokio::test]
+#[ignore = "run with the console's upstream rotation integration test"]
+async fn upstream_rotation_fixture() {
+    let pem = std::fs::read(std::env::var("ROTATION_FIXTURE_CERT").unwrap()).unwrap();
+    assert!(crate::upstream::client::TEST_ROOT
+        .set(reqwest::Certificate::from_pem(&pem).unwrap())
+        .is_ok());
+    run().await.unwrap();
+}

@@ -172,7 +172,12 @@ impl Credentials {
         Ok(())
     }
 
-    pub fn report(&self, snapshot: Option<&Snapshot>, applied: u64) -> String {
+    pub fn report(
+        &self,
+        snapshot: Option<&Snapshot>,
+        applied: u64,
+        upstream: serde_json::Value,
+    ) -> String {
         let state = self.inner.lock().unwrap();
         let mut accepted = BTreeSet::new();
         let mut callers = BTreeSet::new();
@@ -209,7 +214,7 @@ impl Credentials {
                     .map(|(id, a)| (id, a.clone())),
             )
             .collect();
-        let report = json!({"protocol":1,"boot_id":self.boot.as_ref(),"instance_id":std::env::var("HOSTNAME").unwrap_or_else(|_|instance_id()),
+        let report = json!({"protocol":1,"upstream":upstream,"boot_id":self.boot.as_ref(),"instance_id":std::env::var("HOSTNAME").unwrap_or_else(|_|instance_id()),
             "revision":state.policy.revision,"applied_revision":applied,"accepted":accepted,
             "elevated":elevated,"activity":activity,"management_caller":self.management.as_ref().map(|v|&v.0),"config_admin":self.configuration.as_ref().map(|v|&v.0)});
         URL_SAFE_NO_PAD.encode(report.to_string())
@@ -453,7 +458,7 @@ mod tests {
         let stats = || -> serde_json::Value {
             serde_json::from_slice(
                 &URL_SAFE_NO_PAD
-                    .decode(registry.report(Some(&snapshot), 17))
+                    .decode(registry.report(Some(&snapshot), 17, json!(null)))
                     .unwrap(),
             )
             .unwrap()
