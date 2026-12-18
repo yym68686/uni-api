@@ -11,6 +11,10 @@ pub(crate) const SWITCH: &str = "service_tier_routing";
 pub(crate) const EVIDENCE: &str = "service_tier_evidence";
 pub(crate) const DISABLED: &str = "service_tier_disabled";
 pub(crate) const ROUTED: &str = "__verified_service_tier";
+pub(crate) const PERSISTENT_SWITCH: &str = "persistent_routing";
+pub(crate) const PERSISTENT: &str = "persistent";
+pub(crate) const PERSISTENT_MODEL: &str = "gpt-6.3-astra";
+pub(crate) const PERSISTENT_EFFORT: &str = "disabled";
 pub(crate) const TTL: i64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -18,6 +22,7 @@ pub(crate) const TTL: i64 = 7 * 24 * 60 * 60;
 pub(crate) enum Tier {
     Fast,
     Ultrafast,
+    Persistent,
 }
 
 impl Tier {
@@ -42,6 +47,7 @@ impl Tier {
         match self {
             Self::Fast => "fast",
             Self::Ultrafast => "ultrafast",
+            Self::Persistent => PERSISTENT,
         }
     }
 
@@ -252,7 +258,7 @@ pub(crate) fn valid_evidence(value: &Value) -> bool {
                 is_digest(id)
                     && v.as_object().is_some_and(|tiers| {
                         tiers.iter().all(|(tier, ts)| {
-                            matches!(tier.as_str(), "fast" | "ultrafast")
+                            matches!(tier.as_str(), "fast" | "ultrafast" | PERSISTENT)
                                 && ts.as_i64().is_some_and(|time| time > 0)
                         })
                     })
@@ -300,6 +306,52 @@ pub(crate) fn restrict(
     let selected = Arc::make_mut(&mut provider);
     selected.api_keys = Arc::new(keys);
     Arc::make_mut(&mut selected.preferences).insert(ROUTED.into(), json!(tier.wire()));
+    Some(provider)
+}
+
+pub(crate) fn persistent_endpoint(provider: &Provider, model: &str) -> Option<String> {
+    if provider.models.get(model)?.as_str() != PERSISTENT_MODEL {
+        return None;
+    }
+    let mut probe =
+        serde_json::Map::from_iter([("reasoning".into(), json!({"effort": PERSISTENT_EFFORT}))]);
+    crate::providers::overrides::apply_overrides(&mut probe, provider, model);
+    if probe.get("reasoning_effort").is_some()
+        || probe.get("reasoning")?.get("effort")?.as_str()? != PERSISTENT_EFFORT
+    {
+        return None;
+    }
+    endpoint(provider, model)
+}
+
+// Bind evidence to the actual key and wire mapping, just as for speed tiers.
+pub(crate) fn restrict_persistent(
+    snapshot: &Snapshot,
+    provider: Arc<Provider>,
+    model: &str,
+    now: i64,
+) -> Option<Arc<Provider>> {
+    let url = persistent_endpoint(&provider, model)?;
+    let evidence = provider.preferences.get(EVIDENCE)?;
+    let keys: Vec<_> = provider
+        .api_keys
+        .iter()
+        .filter(|key| {
+            !key.is_empty()
+                && !key.contains(',')
+                && evidence
+                    .get(binding(snapshot, &provider, model, &url, key))
+                    .and_then(|value| value.get(PERSISTENT))
+                    .and_then(Value::as_i64)
+                    .is_some_and(|at| fresh(at, now))
+        })
+        .cloned()
+        .collect();
+    if keys.is_empty() {
+        return None;
+    }
+    let mut provider = provider;
+    Arc::make_mut(&mut provider).api_keys = Arc::new(keys);
     Some(provider)
 }
 

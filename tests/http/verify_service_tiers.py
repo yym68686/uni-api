@@ -39,6 +39,8 @@ class Upstream(BaseHTTPRequestHandler):
                     "service_tier": {"fast": "priority", "ultrafast": (
                         "ultrafast" if self.path.startswith("/verified/") else "default"
                     )}.get(tier, tier)}
+        if "reasoning" in body:
+            response["reasoning"] = body["reasoning"]
         items = body.get("input")
         if self.path.endswith("/compact") or (isinstance(items, list) and any(
             item.get("type") == "compaction_trigger" for item in items
@@ -95,7 +97,15 @@ def main():
             "base_url": f"http://127.0.0.1:{upstream.server_port}/compat/v1/chat/completions",
             "api": "compat-key", "model": [{"wire": "public"}],
         })
+        for name in ("persistent-unverified", "persistent-verified"):
+            providers.append({
+                "provider": name, "engine": "gpt",
+                "base_url": f"http://127.0.0.1:{upstream.server_port}/{name}/v1/responses",
+                "api": ["first-" + name, "second-" + name], "model": ["gpt-6.3-astra"],
+            })
         config = {"providers": providers, "api_keys": [
+            {"api": "persistent-caller", "model": ["persistent-unverified/*", "persistent-verified/*"],
+             "preferences": {"SCHEDULING_ALGORITHM": "fixed_priority"}},
             {"api": "admin", "role": "admin", "model": ["all"]},
             {"api": "caller", "role": "user", "model": ["peer/*", "verified/*"],
              "preferences": {"SCHEDULING_ALGORITHM": "fixed_priority"}},
@@ -176,6 +186,25 @@ def main():
                     time.sleep(.05)
                 assert call("GET", "/v1/observability/runtime")[1]["service_tier_probe_version"] == 1
                 assert_catalog([])
+                as_model = "gpt-6.3-astra"
+                as_request = {"model": as_model, "input": "test", "reasoning": {"effort": "disabled"}}
+                as_probe = {"provider": "persistent-verified", "model": as_model, "tier": "persistent"}
+                _, probe = call("POST", probe_path, as_probe)
+                assert probe["status"] == "supported" and probe["observed"] == "disabled", probe
+                receipt = "/preferences/service_tier_evidence/" + probe["binding"] + "/persistent"
+                setting(as_probe["provider"], {receipt: probe["checked_at"]}, "verified-persistent-evidence")
+                setting(global_scope, {"/preferences/persistent_routing": True}, "enable-persistent")
+                upstream.hits.clear()
+                assert call("POST", "/v1/responses", as_request, "persistent-caller")[0] == 200
+                hit, = upstream.hits
+                assert hit[0].startswith("/persistent-verified/") and hit[1] == "Bearer first-persistent-verified" and hit[2]["reasoning"] == {"effort": "disabled"}, hit
+                upstream.hits.clear()
+                assert call("POST", "/v1/responses", dict(as_request, reasoning={"effort": "low"}), "persistent-caller")[0] == 200
+                assert upstream.hits[0][0].startswith("/persistent-unverified/")
+                setting(as_probe["provider"], {}, "revoke-persistent-evidence", [receipt])
+                upstream.hits.clear()
+                assert call("POST", "/v1/responses", as_request, "persistent-caller")[0] == 503
+                assert not upstream.hits
                 req = {"provider": "verified", "model": "public", "tier": "fast"}
                 assert call("POST", probe_path, req, "caller")[0] == 403
                 code, pre = call("POST", probe_path, dict(req, verify_only=True))

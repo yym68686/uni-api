@@ -184,6 +184,37 @@ impl GatewayRuntime {
                 }
             }
         }
+        if facts.endpoint == service_tier::ENDPOINT
+            && facts.request_type != Some("compaction")
+            && facts.reasoning_effort.as_deref() == Some(service_tier::PERSISTENT_EFFORT)
+            && (facts.model == service_tier::PERSISTENT_MODEL
+                || providers.iter().any(|provider| {
+                    provider
+                        .models
+                        .get(&facts.model)
+                        .is_some_and(|model| model == service_tier::PERSISTENT_MODEL)
+                }))
+            && !headers.contains_key(TARGET_PROVIDER_HEADER)
+            && snapshot
+                .preferences
+                .get(service_tier::PERSISTENT_SWITCH)
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            let now = crate::runtime::clock::unix_seconds();
+            providers = providers
+                .into_iter()
+                .filter_map(|provider| {
+                    service_tier::restrict_persistent(&snapshot, provider, &facts.model, now)
+                })
+                .collect();
+            if providers.is_empty() {
+                return Err(reject(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "No verified route for Persistent reasoning is available",
+                ));
+            }
+        }
         let tier = facts
             .service_tier
             .filter(|_| !headers.contains_key(TARGET_PROVIDER_HEADER));

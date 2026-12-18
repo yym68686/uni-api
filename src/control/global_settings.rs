@@ -18,6 +18,7 @@ pub(crate) const KEYS: &[&str] = &[
     crate::providers::tool_schema::KEY,
     CONTEXT_OVERRIDES,
     crate::routing::service_tier::SWITCH,
+    crate::routing::service_tier::PERSISTENT_SWITCH,
 ];
 
 pub(crate) fn document(preferences: &Map<String, Value>) -> Value {
@@ -28,7 +29,7 @@ pub(crate) fn schema() -> Value {
     json!({"version":1,"global_settings":true,"unknown_upstream_400_retries":true,"all_upstream_400_retries":true,"all_upstream_400_retries_max":retry_max,"fields":KEYS.iter().map(|k| {
         if *k == crate::routing::unknown_400::KEY {
             json!({"path":format!("/preferences/{k}"),"group":"重试保护","type":"integer","minimum":0,"maximum":retry_max,"note":note(k)})
-        } else if *k == crate::routing::service_tier::SWITCH {
+        } else if [crate::routing::service_tier::SWITCH, crate::routing::service_tier::PERSISTENT_SWITCH].contains(k) {
             json!({"path":format!("/preferences/{k}"),"group":"路由","type":"boolean"})
         } else if *k == crate::providers::tool_schema::KEY {
             json!({"path":format!("/preferences/{k}"),"group":"请求改写","type":"string","note":note(k)})
@@ -54,6 +55,7 @@ pub(crate) fn default_value(key: &str) -> Option<Value> {
         crate::providers::tool_schema::KEY => json!("off"),
         CONTEXT_OVERRIDES => json!({}),
         crate::routing::service_tier::SWITCH => json!(true),
+        crate::routing::service_tier::PERSISTENT_SWITCH => json!(false),
         _ => return None,
     })
 }
@@ -76,7 +78,13 @@ fn validate_preferences(raw: &Value, complete: bool) -> Result<(), String> {
         if !KEYS.contains(&k.as_str()) {
             return Err(format!("Unsupported global preference: {k}"));
         }
-        if k == crate::routing::service_tier::SWITCH && !v.is_boolean() {
+        if [
+            crate::routing::service_tier::SWITCH,
+            crate::routing::service_tier::PERSISTENT_SWITCH,
+        ]
+        .contains(&k.as_str())
+            && !v.is_boolean()
+        {
             return Err(format!("Invalid global preference: {k}"));
         }
         if k.ends_with("cooldown_period") && !numeric(v) {

@@ -144,14 +144,20 @@ pub(crate) async fn handle(state: &AppState, request: Request) -> Response<Body>
     if !crate::routing::filters::provider_accepts_requested_tier(
         &provider,
         None,
-        Some(input.tier.wire()),
+        (!matches!(input.tier, Tier::Persistent)).then(|| input.tier.wire()),
     ) {
         return unsupported_target();
     }
     let Some(upstream_model) = provider.models.get(&input.model) else {
         return unsupported_target();
     };
-    let Some(url) = tiers::endpoint(&provider, &input.model) else {
+    let persistent = input.tier == Tier::Persistent;
+    let url = if persistent {
+        tiers::persistent_endpoint(&provider, &input.model)
+    } else {
+        tiers::endpoint(&provider, &input.model)
+    };
+    let Some(url) = url else {
         return unsupported_target();
     };
     // A single explicitly requested probe uses the first configured credential.
@@ -171,10 +177,10 @@ pub(crate) async fn handle(state: &AppState, request: Request) -> Response<Body>
             json!({"status":"ready","binding":binding,"scope":scope,"compatibility":compatibility,"upstream_model":upstream_model}),
         );
     }
-    let stream =
-        crate::providers::stream_mode::stream_only(&provider, &input.model, upstream_model)
-            || crate::providers::responses::provider_stream_override(&provider)
-                .unwrap_or(provider.engine.as_ref() == "codex");
+    let stream = persistent
+        || crate::providers::stream_mode::stream_only(&provider, &input.model, upstream_model)
+        || crate::providers::responses::provider_stream_override(&provider)
+            .unwrap_or(provider.engine.as_ref() == "codex");
     let request_id = crate::observability::context::request_id(&HeaderMap::new());
     let Ok(headers) = crate::providers::responses::build_headers(
         &HeaderMap::new(),
@@ -193,8 +199,14 @@ pub(crate) async fn handle(state: &AppState, request: Request) -> Response<Body>
         "model":upstream_model,"input":"Reply OK.","service_tier":input.tier.wire(),
         "store":false,"stream":stream,
     });
-    if provider.engine.as_ref() == "codex" {
-        body["instructions"] = json!("");
+    if persistent {
+        body.as_object_mut()
+            .expect("probe body is an object")
+            .remove("service_tier");
+        body["reasoning"] = json!({"effort":tiers::PERSISTENT_EFFORT});
+    }
+    if persistent || provider.engine.as_ref() == "codex" {
+        body["instructions"] = json!(if persistent { "Answer briefly." } else { "" });
         body["input"] =
             json!([{"role":"user","content":[{"type":"input_text","text":"Reply OK."}]}]);
     }
@@ -261,7 +273,7 @@ async fn evaluate(
         .await
         {
             Ok(value) => completed(&value.payload, model, tier),
-            Err(error) => rejected(&error.outcome["payload"], error.status),
+            Err(error) => rejected(&error.outcome["payload"], error.status, tier),
         };
     }
     let mut body = Vec::new();
@@ -280,7 +292,7 @@ async fn evaluate(
     if status == StatusCode::OK {
         completed(&value, model, tier)
     } else {
-        rejected(&value, status.as_u16())
+        rejected(&value, status.as_u16(), tier)
     }
 }
 
@@ -292,6 +304,22 @@ fn completed(value: &Value, model: &str, tier: Tier) -> (&'static str, Option<&'
         || value["id"].as_str().is_none_or(str::is_empty)
     {
         return ("inconclusive", None);
+    }
+    if tier == Tier::Persistent {
+        return match value.pointer("/reasoning/effort").and_then(Value::as_str) {
+            Some(tiers::PERSISTENT_EFFORT) => ("supported", Some(tiers::PERSISTENT_EFFORT)),
+            Some("none") => ("not_honored", Some("none")),
+            Some("minimal") => ("not_honored", Some("minimal")),
+            Some("low") => ("not_honored", Some("low")),
+            Some("medium") => ("not_honored", Some("medium")),
+            Some("high") => ("not_honored", Some("high")),
+            Some("xhigh") => ("not_honored", Some("xhigh")),
+            Some("max") => ("not_honored", Some("max")),
+            Some("ultra") => ("not_honored", Some("ultra")),
+            Some("persistent") => ("not_honored", Some("persistent")),
+            Some(_) => ("not_honored", None),
+            None => ("inconclusive", None),
+        };
     }
     let observed = match value.get("service_tier").and_then(Value::as_str) {
         Some("fast") => "fast",
@@ -312,11 +340,41 @@ fn completed(value: &Value, model: &str, tier: Tier) -> (&'static str, Option<&'
     )
 }
 
-fn rejected(value: &Value, status: u16) -> (&'static str, Option<&'static str>) {
+fn rejected(value: &Value, status: u16, tier: Tier) -> (&'static str, Option<&'static str>) {
     let err = value
         .get("error")
         .or_else(|| value.pointer("/response/error"))
         .unwrap_or(value);
+    if tier == Tier::Persistent {
+        let message = err["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let effort_field = matches!(
+            err["param"].as_str(),
+            Some("reasoning.effort" | "reasoning_effort" | "reasoning")
+        );
+        let denied = matches!(
+            err["code"].as_str(),
+            Some("unsupported_value" | "invalid_value")
+        ) || [
+            "not supported",
+            "unsupported",
+            "not allowed",
+            "invalid value",
+        ]
+        .iter()
+        .any(|phrase| message.contains(phrase));
+        return if matches!(status, 400 | 422)
+            && effort_field
+            && message.contains(tiers::PERSISTENT_EFFORT)
+            && denied
+        {
+            ("unsupported", None)
+        } else {
+            ("inconclusive", None)
+        };
+    }
     let explicitly_denied = err["param"] == "service_tier"
         && (matches!(
             err["code"].as_str(),
@@ -338,6 +396,30 @@ fn rejected(value: &Value, status: u16) -> (&'static str, Option<&'static str>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_requires_completion_and_the_disabled_effort() {
+        let mut value = json!({"id":"resp_test","output":[],"status":"completed",
+            "model":tiers::PERSISTENT_MODEL,"reasoning":{"effort":"disabled"}});
+        assert_eq!(
+            completed(&value, tiers::PERSISTENT_MODEL, Tier::Persistent).0,
+            "supported"
+        );
+        value["reasoning"]["effort"] = json!("high");
+        assert_eq!(
+            completed(&value, tiers::PERSISTENT_MODEL, Tier::Persistent).0,
+            "not_honored"
+        );
+        value["reasoning"] = Value::Null;
+        assert_eq!(
+            completed(&value, tiers::PERSISTENT_MODEL, Tier::Persistent).0,
+            "inconclusive"
+        );
+        let err = json!({"error":{"param":"reasoning.effort","code":"unsupported_value",
+            "message":"Unsupported value: disabled"}});
+        assert_eq!(rejected(&err, 400, Tier::Persistent).0, "unsupported");
+        assert_eq!(rejected(&err, 403, Tier::Persistent).0, "inconclusive");
+    }
 
     #[test]
     fn only_completed_matching_model_and_explicit_served_tier_can_verify_support() {

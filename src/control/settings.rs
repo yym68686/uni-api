@@ -493,7 +493,10 @@ fn validate_paths(c: &Change) -> Result<(), Failure> {
         if let Some(path) = p.strip_prefix("/preferences/service_tier_evidence/") {
             if path.split_once('/').is_some_and(|(binding, tier)| {
                 crate::routing::service_tier::is_digest(binding)
-                    && matches!(tier, "fast" | "ultrafast")
+                    && matches!(
+                        tier,
+                        "fast" | "ultrafast" | crate::routing::service_tier::PERSISTENT
+                    )
             }) {
                 continue;
             }

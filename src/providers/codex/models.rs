@@ -447,14 +447,15 @@ fn catalog(models: &BTreeMap<String, Capabilities>) -> Value {
         if !tiers.is_empty() {
             card["service_tiers"] = json!(tiers
                 .iter()
-                .map(|tier| match tier {
+                .filter_map(|tier| Some(match tier {
                     Tier::Fast => json!({
                         "id": "priority", "name": "Fast", "description": "Priority processing."
                     }),
                     Tier::Ultrafast => json!({
                         "id": "ultrafast", "name": "Ultra Fast", "description": "Ultra Fast processing."
                     }),
-                })
+                    Tier::Persistent => return None,
+                }))
                 .collect::<Vec<_>>());
         }
         if tiers.contains(&Tier::Fast) {
