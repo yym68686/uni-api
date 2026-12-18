@@ -2513,8 +2513,10 @@ async fn prepare_upstream_attempt(
         response: None,
         refusal: None,
     })?;
+    let gaps = crate::observability::stream_gaps::StreamGaps::default();
+    gaps.configure(prepared.passive);
     Ok(ReadyUpstreamAttempt {
-        gaps: Default::default(),
+        gaps,
         attempt: prepared,
         wire_body,
         client,

@@ -61,6 +61,8 @@ type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Sen
 #[derive(Clone, Debug, Deserialize)]
 pub(crate) struct Plan {
     #[serde(skip)]
+    pub(crate) passive: crate::observability::passive::Policy,
+    #[serde(skip)]
     pub(crate) dispatch: Option<crate::observability::timing::AttemptDispatch>,
     #[serde(skip)]
     pub(crate) provider_rate: Option<crate::runtime::scheduling::ProviderRateReservation>,
@@ -993,6 +995,7 @@ async fn preflight_attempt_with_trigger(
     };
     let headers_received_ms = started_at.elapsed().as_secs_f64() * 1000.0;
     let mut stats = StreamStats::new(&plan.attempt_id);
+    stats.gaps.configure(plan.passive);
     stats.retry_agent_task_unavailable = plan.retry_agent_task_unavailable && !plan.compaction;
     stats.started_at = started_at;
     stats.headers_received_ms = Some(headers_received_ms);
@@ -2995,6 +2998,7 @@ mod tests {
 
     fn test_active(engine: &str) -> ActiveAttempt {
         let plan = Plan {
+            passive: Default::default(),
             dispatch: None,
             provider_rate: None,
             attempt_id: "attempt-1".into(),
@@ -3341,6 +3345,13 @@ mod tests {
         let next = b"event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"access_programs\":{\"cyber\":\"standard\"}}}\n\n";
         let mut guarded = test_active("codex");
         guarded.processor.require_access_programs = true;
+        guarded
+            .stats
+            .gaps
+            .configure(crate::observability::passive::Policy::Stream {
+                requested_098: false,
+                sent_098: false,
+            });
         let comments = guarded.decoder.feed(b": heartbeat\n\n").unwrap();
         assert!(process_preflight_frames(&mut guarded, comments)
             .unwrap()
@@ -3354,6 +3365,7 @@ mod tests {
             panic!("later SSE data must not override the first event");
         };
         assert_eq!(outcome["failure_reason"], EMPTY_ACCESS_PROGRAMS);
+        assert_eq!(outcome["transport_timing"]["passive"]["access"], "empty");
         assert!(!guarded.business_committed);
 
         let mut disabled = test_active("codex");

@@ -1,6 +1,7 @@
 //! Attempt-local silence, measured at the upstream HTTP body boundary.
 //! Accumulate pending reads only. Time spent decoding, forwarding or waiting
 //! for downstream capacity must not be charged to the provider.
+use super::passive::{Policy, Receipt, Tracker};
 use super::stream::TransportTiming;
 use bytes::Bytes;
 use futures_util::{stream::poll_fn, Stream};
@@ -17,6 +18,7 @@ pub(crate) struct StreamGaps(Arc<Mutex<Clock>>);
 
 #[derive(Debug, Default)]
 struct Clock {
+    tracker: Tracker,
     started: bool,
     pending: Option<Instant>,
     transport: Duration,
@@ -56,6 +58,32 @@ impl Clock {
 }
 
 impl StreamGaps {
+    pub(crate) fn configure(&self, policy: Policy) {
+        self.0.lock().unwrap().tracker = Tracker::new(policy);
+    }
+    pub(crate) fn observe_response(&self, kind: &str, payload: &serde_json::Value) {
+        if matches!(
+            kind,
+            "response.created"
+                | "response.in_progress"
+                | "response.completed"
+                | "response.done"
+                | "response.failed"
+                | "response.incomplete"
+                | "response.cancelled"
+                | "response.error"
+                | "error"
+        ) {
+            self.0.lock().unwrap().tracker.observe(kind, payload);
+        }
+    }
+    pub(crate) fn labels(&self) -> (Option<Receipt>, bool) {
+        let clock = self.0.lock().unwrap();
+        (
+            clock.tracker.receipt(),
+            matches!(clock.tracker.policy, Policy::Probe),
+        )
+    }
     pub(crate) fn from_response(response: &reqwest::Response) -> Self {
         response
             .extensions()
@@ -99,8 +127,13 @@ impl StreamGaps {
 
     pub(crate) fn timing(&self) -> Option<TransportTiming> {
         let (max_transport_gap_ms, max_output_gap_ms) = self.maxima();
-        max_transport_gap_ms?;
+        let (passive, probe) = self.labels();
+        if passive.is_none() {
+            max_transport_gap_ms?;
+        }
         Some(TransportTiming {
+            passive,
+            probe,
             schema: 1,
             origin: "upstream_stream_read".into(),
             max_transport_gap_ms,

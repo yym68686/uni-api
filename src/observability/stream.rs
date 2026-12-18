@@ -43,6 +43,10 @@ pub(crate) struct StreamStats {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, Default)]
 pub struct TransportTiming {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) passive: Option<super::passive::Receipt>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) probe: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_transport_gap_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_gap_ms: Option<u64>,
@@ -166,6 +170,7 @@ impl StreamStats {
     }
 
     pub(crate) fn observe_semantic_output(&mut self, event_type: &str, payload: &Value) {
+        self.gaps.observe_response(event_type, payload);
         let elapsed = self.started_at.elapsed().as_secs_f64() * 1000.0;
         if self.retry_agent_task_unavailable {
             let unsafe_item = matches!(
@@ -306,7 +311,10 @@ impl StreamStats {
 
     pub(crate) fn transport_timing(&self) -> TransportTiming {
         let (max_transport_gap_ms, max_output_gap_ms) = self.gaps.maxima();
+        let (passive, probe) = self.gaps.labels();
         TransportTiming {
+            passive,
+            probe,
             max_transport_gap_ms,
             max_output_gap_ms,
             schema: 1,

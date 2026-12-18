@@ -291,6 +291,7 @@ pub(crate) fn build_attempt(
             AttemptBody::Replay(storage.clone_for_replay(), observation.clone())
         };
         return Ok(PreparedAttempt {
+            passive: Default::default(),
             tool_schema_repairs: Default::default(),
             dispatch: None,
             provider_rate: None,
@@ -1005,6 +1006,14 @@ pub(crate) fn build_attempt(
         AttemptBody::Json(body)
     };
     Ok(PreparedAttempt {
+        passive: crate::observability::passive::Policy::new(
+            path,
+            downstream_stream,
+            request_type == Some("compaction"),
+            incoming_headers,
+            input.payload.as_ref().unwrap_or(&Value::Null),
+            &payload,
+        ),
         tool_schema_repairs,
         dispatch: None,
         provider_rate: None,

@@ -663,6 +663,14 @@ impl ResponsesRoute {
                 self.stream,
             );
             return Ok(Some(Plan {
+                passive: crate::observability::passive::Policy::new(
+                    &self.endpoint,
+                    self.stream,
+                    self.request_type.as_deref() == Some("compaction"),
+                    &self.request_headers,
+                    &self.base_payload,
+                    &payload,
+                ),
                 provider_rate,
                 dispatch: self.arrival.map(|arrival| {
                     arrival.attempt(

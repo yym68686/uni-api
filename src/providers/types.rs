@@ -27,6 +27,7 @@ pub(crate) enum DownstreamProtocol {
 }
 
 pub(crate) struct PreparedAttempt {
+    pub(crate) passive: crate::observability::passive::Policy,
     pub(crate) tool_schema_repairs: super::tool_schema::Repairs,
     pub(crate) dispatch: Option<crate::observability::timing::AttemptDispatch>,
     pub(crate) provider_rate: Option<crate::runtime::scheduling::ProviderRateReservation>,
