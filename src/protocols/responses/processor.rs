@@ -2,6 +2,7 @@ use crate::observability::stream::StreamStats;
 use crate::protocols::responses::events::encode_event;
 use crate::protocols::responses::events::extract_usage;
 use crate::protocols::responses::events::has_real_output;
+use crate::protocols::responses::events::incomplete_terminal;
 use crate::protocols::responses::events::is_canonical_keepalive;
 use crate::protocols::responses::events::is_reasoning_progress;
 use crate::protocols::responses::events::semantic_failure;
@@ -179,6 +180,7 @@ impl ResponsesProcessor {
             stats.usage = Some(usage.clone());
         }
 
+        stats.observe_semantic_output(&event_type, &payload);
         let terminal = if semantic_failure(&event_type, &payload) {
             Some(Terminal::SemanticFailure {
                 event_type: event_type.clone(),
@@ -187,7 +189,7 @@ impl ResponsesProcessor {
         } else if event_type == "response.completed" {
             Some(Terminal::Completed)
         } else if event_type == "response.incomplete" {
-            Some(Terminal::Incomplete)
+            Some(incomplete_terminal(&payload, stats)?)
         } else {
             None
         };
@@ -202,7 +204,6 @@ impl ResponsesProcessor {
         } else {
             false
         };
-        stats.observe_semantic_output(&event_type, &payload);
         if self.compaction.is_none()
             && matches!(terminal, Some(Terminal::Completed | Terminal::Incomplete))
             && stats.first_output_ms.is_none()
@@ -356,8 +357,12 @@ pub(crate) fn inspect_terminal_frame(
                         .and_then(Value::as_str)
                         .unwrap_or_default();
                     stats.observe_semantic_output(kind, &payload);
+                } else {
+                    stats.retry_agent_task_unavailable = false;
                 }
             }
+        } else {
+            stats.retry_agent_task_unavailable = false;
         }
         return Ok(None);
     }
@@ -397,7 +402,7 @@ pub(crate) fn inspect_terminal_frame(
     }
     Ok(match event_type {
         "response.completed" => Some(Terminal::Completed),
-        "response.incomplete" => Some(Terminal::Incomplete),
+        "response.incomplete" => Some(incomplete_terminal(&payload, stats)?),
         _ => None,
     })
 }

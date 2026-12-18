@@ -408,6 +408,11 @@ fn supported_paths() -> Vec<(&'static str, &'static str, &'static str)> {
             "number",
         ),
         ("AUTO_RETRY", "超时与冷却", "boolean"),
+        (
+            "preferences/responses_retry_agent_task_unavailable",
+            "超时与冷却",
+            "boolean",
+        ),
         ("exclude_endpoints", "请求规则", "json"),
         ("only_request_types", "请求规则", "json"),
         ("exclude_request_types", "请求规则", "json"),
@@ -558,6 +563,7 @@ pub(crate) fn compile(raw: &Value, previous: &Arc<Provider>) -> Result<Arc<Provi
         let p = p.as_object().ok_or(field_error("/preferences"))?;
         for key in [
             "explicit_cache_guard",
+            "responses_retry_agent_task_unavailable",
             crate::routing::filters::ULTRAFAST_ONLY,
             crate::routing::filters::ULTRAFAST_COMPACTION_ONLY,
             crate::providers::interactions::THINKING_SUMMARIES,

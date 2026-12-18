@@ -691,6 +691,7 @@ impl ResponsesRoute {
                 http1_only: policy.http1_only,
                 commit_policy: policy.responses.commit_policy,
                 normalize_custom_tool_call_ids: policy.responses.normalize_ids,
+                retry_agent_task_unavailable: policy.responses.retry_agent_task_unavailable,
                 connect_timeout_seconds: timeout.connect,
                 write_timeout_seconds: timeout.write,
                 pool_timeout_seconds: timeout.pool,
@@ -844,10 +845,12 @@ impl ResponsesRoute {
         let accepted = matches!(kind, "completed" | "incomplete");
         let success = kind == "completed";
         let status = outcome_status(outcome, if accepted { 200 } else { 502 });
-        if matches!(
-            kind,
-            "semantic_failure" | "semantic_error" | "protocol_error" | "transport_error"
-        ) {
+        if outcome["failure_reason"] == super::RETRYABLE_INCOMPLETE
+            || matches!(
+                kind,
+                "semantic_failure" | "semantic_error" | "protocol_error" | "transport_error"
+            )
+        {
             // Apply the normal failure accounting and cooldown policy, but
             // never dispatch a retry after output has been committed.
             let _ = self.record_failure(outcome).await;
@@ -1212,6 +1215,8 @@ impl ResponsesRoute {
             "upstream_stream": outcome.get("upstream_stream").and_then(Value::as_bool)
                 .or_else(|| self.upstream_ledger.last().and_then(|v| v["upstream_stream"].as_bool())).unwrap_or(self.stream),
             "terminal_kind": kind,
+            "downstream_terminal_type": outcome.get("downstream_terminal_type"),
+            "incomplete_reason": outcome.get("incomplete_reason"),
             "model": self.request_model,
             "provider": final_provider,
             "channel": final_provider,
@@ -1456,6 +1461,7 @@ pub(crate) fn metric_failure_reason(kind: &str, outcome: &Value) -> Option<Strin
         | "compaction_stream_failed"
         | "compaction_unsupported"
         | "empty_output"
+        | super::RETRYABLE_INCOMPLETE
         | super::EMPTY_ACCESS_PROGRAMS
         | "invalid_responses_body"),
     ) = outcome["failure_reason"].as_str()

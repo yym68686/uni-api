@@ -49,3 +49,11 @@ Validation: `tests/http/verify_stream_only.py` exercises native and mixed routes
 Chat conversion, fragmented UTF-8/SSE, tools/reasoning/cache usage, explicit false
 and absent stream, streaming calls, incomplete/failed/truncated events, byte and
 time limits, retry boundaries, preview, hot changes and startup restoration.
+
+For a channel where `agent_task_unavailable` has been verified as transient, set
+the channel preference `responses_retry_agent_task_unavailable: true`. On a
+native Responses stream with text already committed, it replaces that exact
+incomplete terminal with a retryable `response.failed` after normal channel
+failure accounting. The client owns the next request. Signed settlement
+receipts, tool events, and channels using `completed_usage` keep their existing
+terminal behavior. The preference defaults to false.

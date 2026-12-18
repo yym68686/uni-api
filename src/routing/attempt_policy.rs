@@ -13,18 +13,26 @@ pub(crate) const MAX_PRECOMMIT_BYTES: usize = 8 * 1024 * 1024 + 128 * 266;
 pub(crate) struct ResponseStreamPolicy {
     pub commit_policy: String,
     pub normalize_ids: bool,
+    pub retry_agent_task_unavailable: bool,
     pub max_precommit_items: usize,
     pub max_precommit_bytes: usize,
 }
 
 impl ResponseStreamPolicy {
     pub fn resolve(provider: &Provider, model: &str, original_model: &str) -> Self {
+        let commit_policy = crate::routing::access::preference_string(
+            &provider.preferences,
+            "responses_stream_commit_policy",
+        )
+        .unwrap_or_else(|| "real_output".into());
         Self {
-            commit_policy: crate::routing::access::preference_string(
-                &provider.preferences,
-                "responses_stream_commit_policy",
-            )
-            .unwrap_or_else(|| "real_output".into()),
+            retry_agent_task_unavailable: !commit_policy.eq_ignore_ascii_case("completed_usage")
+                && provider
+                    .preferences
+                    .get("responses_retry_agent_task_unavailable")
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true),
+            commit_policy,
             normalize_ids: crate::providers::responses::normalization_enabled(
                 provider,
                 model,

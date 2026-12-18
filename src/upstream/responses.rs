@@ -3,6 +3,7 @@ use crate::protocols::responses::events::encode_event;
 use crate::protocols::responses::events::item_has_output;
 use crate::protocols::responses::events::responses_semantic_error;
 use crate::protocols::responses::events::Terminal;
+use crate::protocols::responses::events::{RETRYABLE_INCOMPLETE, RETRYABLE_INCOMPLETE_DETAIL};
 use crate::protocols::responses::processor::frame_is_comment_only;
 use crate::protocols::responses::processor::inspect_terminal_frame;
 use crate::protocols::responses::processor::selective_rewrite_candidate;
@@ -83,6 +84,8 @@ pub(crate) struct Plan {
     pub(crate) commit_policy: String,
     #[serde(default)]
     pub(crate) normalize_custom_tool_call_ids: bool,
+    #[serde(default)]
+    pub(crate) retry_agent_task_unavailable: bool,
     #[serde(default)]
     pub(crate) connect_timeout_seconds: Option<f64>,
     #[serde(default)]
@@ -990,6 +993,7 @@ async fn preflight_attempt_with_trigger(
     };
     let headers_received_ms = started_at.elapsed().as_secs_f64() * 1000.0;
     let mut stats = StreamStats::new(&plan.attempt_id);
+    stats.retry_agent_task_unavailable = plan.retry_agent_task_unavailable && !plan.compaction;
     stats.started_at = started_at;
     stats.headers_received_ms = Some(headers_received_ms);
     stats.observe_response_connection(&response);
@@ -1212,6 +1216,12 @@ fn process_preflight_frames_inner(
                     active, event_type, payload, false,
                 ))));
             }
+            active.terminal = processed.terminal;
+            return Ok(Some(PreflightResult::Started(take_active(active)?)));
+        }
+        if matches!(processed.terminal, Some(Terminal::RetryableIncomplete(_)))
+            && active.business_committed
+        {
             active.terminal = processed.terminal;
             return Ok(Some(PreflightResult::Started(take_active(active)?)));
         }
@@ -1994,7 +2004,10 @@ fn raw_terminal_prefix(
         let terminal = inspect_terminal_frame(&frame, stats)?;
         if let Some(terminal) = terminal {
             // Never forward the provider's raw error to the SSE client.
-            if !matches!(terminal, Terminal::SemanticFailure { .. }) {
+            if !matches!(
+                terminal,
+                Terminal::SemanticFailure { .. } | Terminal::RetryableIncomplete(_)
+            ) {
                 prefix.extend_from_slice(&wire);
             }
             return Ok((prefix.freeze(), Some(terminal)));
@@ -2011,6 +2024,22 @@ async fn finish_observed_terminal(
     output: &mut OutputSink,
     terminal: Terminal,
 ) -> bool {
+    if let Terminal::RetryableIncomplete(wire) = terminal {
+        active.stats.normalized_events += 1;
+        active.stats.observe_wire(&wire);
+        let mut outcome = active.stats.report();
+        outcome["attempt_id"] = json!(active.plan.attempt_id);
+        outcome["kind"] = json!("incomplete");
+        outcome["status_code"] = json!(503);
+        outcome["upstream_status_code"] = json!(active.status.as_u16());
+        outcome["downstream_http_status"] = json!(active.status.as_u16());
+        outcome["downstream_terminal_type"] = json!("response.failed");
+        outcome["committed"] = json!(true);
+        outcome["failure_reason"] = json!(RETRYABLE_INCOMPLETE);
+        outcome["detail"] = json!(RETRYABLE_INCOMPLETE_DETAIL);
+        relay_committed_failure(state, coordinator, output, &outcome, wire).await;
+        return false;
+    }
     if let Terminal::SemanticFailure {
         event_type,
         payload,
@@ -2039,7 +2068,6 @@ async fn finish_committed_semantic_failure(
     output: &mut OutputSink,
     outcome: &Value,
 ) {
-    let _ = coordinator.complete(state, outcome).await;
     // Real output is already public. Preserve it, without replaying the
     // request or leaking the provider's raw error to the downstream client.
     let error = public_outcome_error(outcome);
@@ -2052,8 +2080,19 @@ async fn finish_committed_semantic_failure(
         ("error", json!({"type":"error","error":error}))
     };
     if let Ok(wire) = encode_event(kind, &payload) {
-        let _ = output.send_wire(wire).await;
+        relay_committed_failure(state, coordinator, output, outcome, wire).await;
     }
+}
+
+async fn relay_committed_failure(
+    state: &AppState,
+    coordinator: &mut Coordinator,
+    output: &mut OutputSink,
+    outcome: &Value,
+    wire: Bytes,
+) {
+    let _ = coordinator.complete(state, outcome).await;
+    let _ = output.send_wire(wire).await;
 }
 
 async fn run_selective_committed(
@@ -2550,6 +2589,14 @@ async fn process_active_frames(
             finish_committed_semantic_failure(state, coordinator, output, &outcome).await;
             return ActiveFrameResult::Done(false);
         }
+        if active.business_committed
+            && matches!(processed.terminal, Some(Terminal::RetryableIncomplete(_)))
+        {
+            let terminal = processed.terminal.expect("matched retryable terminal");
+            return ActiveFrameResult::Done(
+                finish_observed_terminal(state, coordinator, active, output, terminal).await,
+            );
+        }
 
         let suppress_repeated_keepalive = !active.business_committed
             && active.precommit_keepalive_sent
@@ -2632,7 +2679,7 @@ async fn finish_terminal(
 ) {
     let (kind, semantic_failure) = match terminal {
         Terminal::Completed => ("completed", None),
-        Terminal::Incomplete => ("incomplete", None),
+        Terminal::Incomplete | Terminal::RetryableIncomplete(_) => ("incomplete", None),
         Terminal::SemanticFailure {
             event_type,
             payload,
@@ -2963,6 +3010,7 @@ mod tests {
             http1_only: false,
             commit_policy: "real_output".into(),
             normalize_custom_tool_call_ids: false,
+            retry_agent_task_unavailable: false,
             connect_timeout_seconds: None,
             write_timeout_seconds: None,
             pool_timeout_seconds: None,

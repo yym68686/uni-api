@@ -1,13 +1,56 @@
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
 use bytes::Bytes;
-use serde_json::Value;
+use serde_json::{json, Value};
+
+pub(crate) const RETRYABLE_INCOMPLETE: &str = "responses_retryable_incomplete";
+pub(crate) const RETRYABLE_INCOMPLETE_DETAIL: &str =
+    "The upstream service is temporarily unable to complete the agent task";
 
 #[derive(Debug)]
 pub(crate) enum Terminal {
     Completed,
     Incomplete,
+    RetryableIncomplete(Bytes),
     SemanticFailure { event_type: String, payload: Value },
+}
+
+pub(crate) fn incomplete_terminal(
+    payload: &Value,
+    stats: &crate::observability::stream::StreamStats,
+) -> Result<Terminal, String> {
+    let response = &payload["response"];
+    if !stats.retry_agent_task_unavailable
+        || stats.first_text_ms.is_none()
+        || stats.incomplete_reason != Some("agent_task_unavailable")
+        || response["status"] != "incomplete"
+        || !response["error"].is_null()
+        || extract_usage(payload)
+            .is_some_and(|usage| usage.get("oaix_settlement_receipt").is_some())
+        || response.get("output").is_some_and(|output| {
+            output.as_array().is_none_or(|items| {
+                items
+                    .iter()
+                    .any(|item| !matches!(item["type"].as_str(), Some("message" | "reasoning")))
+            })
+        })
+    {
+        return Ok(Terminal::Incomplete);
+    }
+    let mut failed = json!({
+        "type": "response.failed",
+        "response": {
+            "status": "failed",
+            "error": {"code": "server_error", "message": RETRYABLE_INCOMPLETE_DETAIL, "status_code": 503}
+        }
+    });
+    if let Some(sequence) = payload["sequence_number"].as_u64() {
+        failed["sequence_number"] = json!(sequence);
+    }
+    if let Some(usage) = extract_usage(payload) {
+        failed["response"]["usage"] = usage.clone();
+    }
+    encode_event("response.failed", &failed).map(Terminal::RetryableIncomplete)
 }
 
 pub(crate) fn responses_semantic_error(payload: &Value, event_type: &str) -> (u16, String) {

@@ -20,9 +20,11 @@ RETRY = {"failed", "coalesced", "eof", "whitespace-failed", "empty-completed",
          "audio-marker-eof", "audio-marker-completed"}
 NO_RETRY = {"text-failed", "tool-failed", "custom-tool-failed", "partial-incomplete", "flat-error-after-output",
             "reasoning-then-text-failed", "reasoning-then-tool-failed", "real-audio-failed"}
+RETRYABLE_TERMINALS = {"agent-unavailable-split", "agent-unavailable-coalesced"}
+PRESERVED_TERMINALS = {"agent-unavailable-tool", "agent-unavailable-disabled", "agent-unavailable-receipt"}
 SUCCESS = {"completed-prefix", "tool-only", "terminal-only", "whitespace-success", "opaque-reasoning", "refusal", "long-reasoning-success"}
 SEMANTIC_400 = {"semantic-400", "flat-400", "audio-marker-400", "audio-marker-coalesced-400"}
-CASES = sorted(RETRY | NO_RETRY | SUCCESS | SEMANTIC_400 | {"exhausted"})
+CASES = sorted(RETRY | NO_RETRY | SUCCESS | SEMANTIC_400 | RETRYABLE_TERMINALS | PRESERVED_TERMINALS | {"exhausted"})
 VARIANTS = [("gpt", False, 0, False), ("codex", False, 0, True),
             ("gpt", True, 0, False), ("gpt", True, 3, False), ("codex", True, 3, False)]
 
@@ -125,6 +127,19 @@ def fixture(case, role):
     if case == "done-only": return [created, b"data: [DONE]\n\n"]
     if case == "overflow": return [created, event("response.in_progress", response={"status": "in_progress"}) * 140]
     if case == "text-failed": return [created + event("response.output_text.delta", delta="OK") + failure]
+    if case in RETRYABLE_TERMINALS | PRESERVED_TERMINALS:
+        prefix = created + event("response.output_text.delta", delta="OK")
+        if case == "agent-unavailable-tool":
+            prefix += event("response.output_item.done", item=tool)
+        usage = {"input_tokens": 11, "output_tokens": 2, "total_tokens": 13, "vendor_note": "private fixture"}
+        if case == "agent-unavailable-receipt":
+            usage["oaix_settlement_receipt"] = "fixture"
+        terminal = event("response.incomplete", sequence_number=9, response={
+            "id": rid, "status": "incomplete", "output": [text], "usage": usage,
+            "incomplete_details": {"reason": "agent_task_unavailable"}})
+        if case == "agent-unavailable-coalesced":
+            return [prefix + terminal]
+        return [prefix + terminal[:17], terminal[17:]]
     if case == "partial-incomplete": return [created + event("response.output_text.delta", delta="OK"),
         event("response.incomplete", response={"id": rid, "status": "incomplete", "output": [text],
               "incomplete_details": {"reason": "max_output_tokens"}})]
@@ -204,6 +219,15 @@ def verify(binary, engine, mixed, budget, hedging, converted=False):
                     "preferences": {"cooldown_period": 0, "api_key_cooldown_period": 0,
                         "keepalive_interval": .02,
                         "timeout_policy": {"default": {"first_byte": .3, "total": 2}}}})
+            if not converted:
+                # Give enabled cases their own channel so cooldown does not affect the baseline cases.
+                enabled = sorted(RETRYABLE_TERMINALS | (PRESERVED_TERMINALS - {"agent-unavailable-disabled"}))
+                first = providers[0]
+                canary = {**first, "provider": "first-canary", "model": enabled,
+                    "preferences": {**first["preferences"], "cooldown_period": 30,
+                                    "responses_retry_agent_task_unavailable": True}}
+                first["model"] = [case for case in cases if case not in enabled]
+                providers.insert(0, canary)
             if mixed:
                 providers.append({"provider": "unused-chat", "engine": "gpt", "api": "fixture", "model": CASES,
                     "base_url": f"http://127.0.0.1:{server.server_port}/unused/v1/chat/completions"})
@@ -249,6 +273,23 @@ def verify(binary, engine, mixed, budget, hedging, converted=False):
                         if not converted and case in {"text-failed", "tool-failed", "custom-tool-failed", "real-audio-failed"}:
                             assert wire.count(b"event: response.failed\n") == 1 and b"synthetic failure" not in wire, (label, case, wire)
                             assert b"[DONE]" not in wire, (label, case, wire)
+                        if case in RETRYABLE_TERMINALS:
+                            assert response.status == 200 and wire.count(b"event: response.failed\n") == 1, (label, wire)
+                            assert b"response.output_text.delta" in wire and b"response.incomplete" not in wire, (label, wire)
+                            values = [json.loads(line[5:]) for line in wire.splitlines() if line.startswith(b"data:")]
+                            terminal = values[-1]
+                            assert terminal["sequence_number"] == 9, (label, wire)
+                            assert terminal["response"]["error"]["code"] == "server_error", (label, wire)
+                            assert terminal["response"]["usage"] == {"input_tokens": 11, "output_tokens": 2, "total_tokens": 13}, (label, wire)
+                            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=4)
+                            conn.request("POST", "/v1/responses", json.dumps({"model": case, "stream": True, "input": payload}),
+                                {"Authorization": "Bearer fixture-key", "Content-Type": "application/json", "X-Request-ID": case + "-client-retry"})
+                            retry = conn.getresponse()
+                            assert retry.status == 200 and b"response.completed" in retry.read(), label
+                            conn.close()
+                            assert [role for model, role, _ in server.hits if model == case] == ["first", "fallback"], label
+                        if case in PRESERVED_TERMINALS:
+                            assert b"event: response.incomplete\n" in wire and b"event: response.failed\n" not in wire, (label, wire)
                         if case == "long-reasoning-success":
                             assert wire.count(b"fixture-private-reasoning") == 257, (label, case)
                             assert wire.index(b"fixture-private-reasoning") < wire.index(b"response.output_text.delta")

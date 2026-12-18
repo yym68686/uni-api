@@ -19,6 +19,8 @@ pub(crate) struct StreamStats {
     pub(crate) normalized_events: u64,
     pub(crate) usage: Option<Value>,
     pub(crate) incomplete_reason: Option<&'static str>,
+    // Once a stream may have exposed a tool invocation, keep incomplete terminal.
+    pub(crate) retry_agent_task_unavailable: bool,
     pub(crate) wire_hash: Option<Sha256>,
     pub(crate) started_at: tokio::time::Instant,
     pub(crate) first_output_ms: Option<f64>,
@@ -117,6 +119,7 @@ impl StreamStats {
             normalized_events: 0,
             usage: None,
             incomplete_reason: None,
+            retry_agent_task_unavailable: false,
             wire_hash: sampled.then(Sha256::new),
             started_at: tokio::time::Instant::now(),
             first_output_ms: None,
@@ -164,6 +167,19 @@ impl StreamStats {
 
     pub(crate) fn observe_semantic_output(&mut self, event_type: &str, payload: &Value) {
         let elapsed = self.started_at.elapsed().as_secs_f64() * 1000.0;
+        if self.retry_agent_task_unavailable {
+            let unsafe_item = matches!(
+                event_type,
+                "response.output_item.added" | "response.output_item.done"
+            ) && !matches!(
+                payload.pointer("/item/type").and_then(Value::as_str),
+                Some("message" | "reasoning")
+            );
+            if unsafe_item || (event_type.starts_with("response.") && event_type.contains("_call"))
+            {
+                self.retry_agent_task_unavailable = false;
+            }
+        }
         if event_type == "response.incomplete" {
             self.incomplete_reason = Some(
                 match payload
@@ -172,6 +188,7 @@ impl StreamStats {
                 {
                     Some("max_output_tokens") => "max_output_tokens",
                     Some("content_filter") => "content_filter",
+                    Some("agent_task_unavailable") => "agent_task_unavailable",
                     _ => "unknown",
                 },
             );

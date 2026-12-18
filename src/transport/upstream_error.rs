@@ -192,10 +192,79 @@ fn safe_payload(
         || value.get("response").is_some_and(failed)
         || value["object"] == "response"
     {
-        (
-            Some("response.failed"),
-            json!({"type":"response.failed","response":{"status":"failed","error":err.object()}}),
-        )
+        let mut safe =
+            json!({"type":"response.failed","response":{"status":"failed","error":err.object()}});
+        if declared == Some("response.failed")
+            && value
+                .pointer("/response/error/code")
+                .and_then(Value::as_str)
+                == Some("server_error")
+            && value
+                .pointer("/response/error/message")
+                .and_then(Value::as_str)
+                == Some(crate::protocols::responses::events::RETRYABLE_INCOMPLETE_DETAIL)
+        {
+            safe["response"]["error"]["code"] = json!("server_error");
+            safe["response"]["error"]["message"] =
+                json!(crate::protocols::responses::events::RETRYABLE_INCOMPLETE_DETAIL);
+            if let Some(usage) = value.pointer("/response/usage").and_then(Value::as_object) {
+                // The downstream billing proxy reads failure terminal usage as well.
+                // Keep schema counters only, with no arbitrary provider data.
+                let mut counters = serde_json::Map::new();
+                for field in [
+                    "input_tokens",
+                    "output_tokens",
+                    "total_tokens",
+                    "prompt_tokens",
+                    "completion_tokens",
+                    "reasoning_tokens",
+                    "cache_read_input_tokens",
+                    "cache_creation_input_tokens",
+                    "image_input_tokens",
+                    "image_output_tokens",
+                    "image_total_tokens",
+                ] {
+                    if let Some(count) = usage.get(field).and_then(Value::as_u64) {
+                        counters.insert(field.into(), count.into());
+                    }
+                }
+                for group in [
+                    "input_tokens_details",
+                    "prompt_tokens_details",
+                    "output_tokens_details",
+                    "completion_tokens_details",
+                    "cache_creation",
+                ] {
+                    let mut details = serde_json::Map::new();
+                    for field in [
+                        "cached_tokens",
+                        "cache_write_tokens",
+                        "reasoning_tokens",
+                        "thinking_tokens",
+                        "ephemeral_5m_input_tokens",
+                        "ephemeral_1h_input_tokens",
+                    ] {
+                        if let Some(count) = usage
+                            .get(group)
+                            .and_then(|value| value.get(field))
+                            .and_then(Value::as_u64)
+                        {
+                            details.insert(field.into(), count.into());
+                        }
+                    }
+                    if !details.is_empty() {
+                        counters.insert(group.into(), Value::Object(details));
+                    }
+                }
+                if !counters.is_empty() {
+                    safe["response"]["usage"] = Value::Object(counters);
+                }
+            }
+            if let Some(sequence) = value["sequence_number"].as_u64() {
+                safe["sequence_number"] = sequence.into();
+            }
+        }
+        (Some("response.failed"), safe)
     } else if declared == Some("error")
         || kind == Some("error")
         || declared.is_some_and(error_event)

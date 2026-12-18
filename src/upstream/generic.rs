@@ -1305,6 +1305,12 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         if payload_413.active() && downstream_started.load(std::sync::atomic::Ordering::Acquire) {
             break;
         }
+        let retry_recorded = (ready.attempt.downstream_stream
+            && path == "/v1/responses"
+            && ready.responses_policy.retry_agent_task_unavailable
+            && !fingerprint_probe)
+            .then(|| Arc::new(tokio::sync::Notify::new()));
+        ready.responses_retry_recorded = retry_recorded.clone();
         let prepared = &mut ready.attempt;
         let attempt_started = Instant::now();
         if compaction_request {
@@ -1565,6 +1571,8 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                         request_stat.failure_reason = outcome.failure_reason.map(str::to_owned);
                         request_stat.terminal_kind = Some(final_facts.terminal.label().to_owned());
                         request_stat.response_completed = final_facts.response_completed;
+                        let retryable_incomplete = outcome.failure_reason
+                            == Some(crate::protocols::responses::events::RETRYABLE_INCOMPLETE);
                         request_stat.timing_spans = json!({
                             "runtime": "rust",
                             "snapshot_revision": snapshot_revision,
@@ -1576,6 +1584,8 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                             "interactions_omitted": interactions_omitted,
                             "upstream_ms": attempt_started.elapsed().as_millis(),
                             "terminal": if outcome.success { "stream_completed" } else { "stream_failed" },
+                            "downstream_terminal_type": retryable_incomplete.then_some("response.failed"),
+                            "incomplete_reason": retryable_incomplete.then_some("agent_task_unavailable"),
                             "status_code": outcome.status_code,
                             "first_output_ms": outcome.first_output_ms,
                         })
@@ -1589,7 +1599,11 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                             first_output_ms: outcome.first_output_ms,
                             response_created_ms: outcome.response_created_ms,
                             first_text_ms: outcome.first_text_ms,
-                            status: Some(outcome.status_code),
+                            status: Some(if retryable_incomplete {
+                                status.as_u16()
+                            } else {
+                                outcome.status_code
+                            }),
                             fact_usage: outcome.fact_usage.clone(),
                             request_id: outcome_request_id.clone(),
                             attempt_id: format!("{}-r{}", outcome_request_id, attempt_index + 1),
@@ -1652,6 +1666,9 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                             policy.status
                         };
                         outcome_state.persistence.record_request(request_stat);
+                        if let Some(recorded) = retry_recorded {
+                            recorded.notify_one();
+                        }
                         crate::observability::metrics::global().response_timings(
                             &outcome_provider.name,
                             &outcome_model,
@@ -2271,6 +2288,7 @@ struct ReadyUpstreamAttempt {
     request: reqwest::Request,
     timeouts: crate::routing::timeouts::Timeouts,
     responses_policy: crate::routing::attempt_policy::ResponseStreamPolicy,
+    responses_retry_recorded: Option<Arc<tokio::sync::Notify>>,
 }
 
 #[derive(Clone)]
@@ -2503,6 +2521,7 @@ async fn prepare_upstream_attempt(
         request,
         timeouts,
         responses_policy: policy.responses,
+        responses_retry_recorded: None,
     })
 }
 
@@ -2521,6 +2540,7 @@ async fn dispatch_upstream_attempt(
         request,
         timeouts,
         responses_policy,
+        responses_retry_recorded,
         ..
     } = ready;
     let required_tool = prepared.required_chat_tool.as_ref();
@@ -2838,8 +2858,11 @@ async fn dispatch_upstream_attempt(
             positive_duration(timeouts.first_byte).map(|duration| started + duration),
             positive_duration(timeouts.idle),
             responses_policy.clone(),
-            require_access_programs,
-            provider.engine.eq_ignore_ascii_case("codex"),
+            crate::protocols::responses::passthrough::RelayOptions {
+                require_access_programs,
+                codex: provider.engine.eq_ignore_ascii_case("codex"),
+                retry_recorded: responses_retry_recorded,
+            },
         )
         .await
         .map_err(|failure| AttemptFailure {

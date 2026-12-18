@@ -1,6 +1,8 @@
 //! Keep candidate-specific metadata private until substantive Responses output.
 //! The winning stream retains its original bytes, headers and observation clock.
-use super::events::{responses_semantic_error, Terminal};
+use super::events::{
+    responses_semantic_error, Terminal, RETRYABLE_INCOMPLETE, RETRYABLE_INCOMPLETE_DETAIL,
+};
 use super::processor::ResponsesProcessor;
 use crate::observability::{stream::StreamStats, usage::FactUsage};
 use crate::protocols::provider_stream::{PrecommitFailure, StreamOutcome, Translation};
@@ -10,8 +12,11 @@ use crate::transport::{body::upstream_chunks, http::filtered_response_headers};
 use axum::{body::Body, http::Response};
 use bytes::{Bytes, BytesMut};
 use futures_util::{stream, StreamExt};
-use std::{io, time::Duration};
-use tokio::{sync::oneshot, time::Instant};
+use std::{io, sync::Arc, time::Duration};
+use tokio::{
+    sync::{oneshot, Notify},
+    time::Instant,
+};
 
 fn failure(reason: &'static str, status: u16, detail: impl Into<String>) -> PrecommitFailure {
     PrecommitFailure {
@@ -58,6 +63,7 @@ struct Observer {
     ended: bool,
     failure: Option<PrecommitFailure>,
     sender: Option<oneshot::Sender<StreamOutcome>>,
+    retry_wire: Option<Bytes>,
 }
 
 impl Observer {
@@ -80,11 +86,14 @@ impl Observer {
             ended: false,
             failure: None,
             sender: None,
+            retry_wire: None,
         }
     }
 
     fn rewriting(&self) -> bool {
-        self.policy.normalize_ids || self.processor.priming.matched()
+        self.policy.normalize_ids
+            || self.processor.priming.matched()
+            || self.policy.retry_agent_task_unavailable
     }
 
     fn frames(&mut self, frames: Vec<SseFrame>) -> Result<(), PrecommitFailure> {
@@ -104,6 +113,17 @@ impl Observer {
                     super::processor::EMPTY_ACCESS_PROGRAMS,
                     502,
                     super::processor::EMPTY_ACCESS_PROGRAMS_DETAIL,
+                ));
+            }
+            if let Some(Terminal::RetryableIncomplete(wire)) = &event.terminal {
+                self.retry_wire = Some(wire.clone());
+                self.terminal = true;
+                self.terminal_kind = Some("incomplete");
+                self.ended = true;
+                return Err(failure(
+                    RETRYABLE_INCOMPLETE,
+                    503,
+                    RETRYABLE_INCOMPLETE_DETAIL,
                 ));
             }
             // Only hold individual frames while the prefix is ambiguous. An
@@ -134,7 +154,7 @@ impl Observer {
                 self.terminal = true;
                 self.terminal_kind = Some(match terminal {
                     Terminal::Completed => "completed",
-                    Terminal::Incomplete => "incomplete",
+                    Terminal::Incomplete | Terminal::RetryableIncomplete(_) => "incomplete",
                     Terminal::SemanticFailure { .. } => "semantic_failure",
                 });
                 // A validated Responses terminal ends the logical stream.
@@ -230,14 +250,42 @@ impl Observer {
     }
 }
 
-impl Drop for Observer {
-    fn drop(&mut self) {
+impl Observer {
+    fn report(&mut self) {
         let Some(sender) = self.sender.take() else {
             return;
         };
         let success = self.ended && self.terminal && self.failure.is_none();
+        let usage = if self
+            .failure
+            .as_ref()
+            .and_then(|failure| failure.failure_reason)
+            == Some(RETRYABLE_INCOMPLETE)
+        {
+            let read = |native, alias| {
+                self.stats
+                    .usage
+                    .as_ref()
+                    .and_then(|usage| {
+                        usage
+                            .get(native)
+                            .and_then(serde_json::Value::as_i64)
+                            .or_else(|| usage.get(alias).and_then(serde_json::Value::as_i64))
+                    })
+                    .unwrap_or_default()
+            };
+            let input = read("input_tokens", "prompt_tokens");
+            let output = read("output_tokens", "completion_tokens");
+            (
+                input,
+                output,
+                read("total_tokens", "total_tokens").max(input.saturating_add(output)),
+            )
+        } else {
+            (0, 0, 0)
+        };
         let _ = sender.send(StreamOutcome {
-            usage: (0, 0, 0),
+            usage,
             fact_usage: FactUsage::from_usage(self.stats.usage.as_ref()),
             success,
             observational_only: false,
@@ -279,15 +327,31 @@ impl Drop for Observer {
     }
 }
 
+impl Drop for Observer {
+    fn drop(&mut self) {
+        self.report();
+    }
+}
+
+pub(crate) struct RelayOptions {
+    pub(crate) require_access_programs: bool,
+    pub(crate) codex: bool,
+    pub(crate) retry_recorded: Option<Arc<Notify>>,
+}
+
 pub(crate) async fn prepare(
     response: reqwest::Response,
     started: Instant,
     deadline: Option<Instant>,
     idle: Option<Duration>,
     policy: ResponseStreamPolicy,
-    require_access_programs: bool,
-    codex: bool,
+    options: RelayOptions,
 ) -> Result<Translation, PrecommitFailure> {
+    let RelayOptions {
+        require_access_programs,
+        codex,
+        retry_recorded,
+    } = options;
     if !response
         .headers()
         .get("content-type")
@@ -313,7 +377,10 @@ pub(crate) async fn prepare(
     let gaps = crate::observability::stream_gaps::StreamGaps::from_response(&response);
     let mut upstream = Box::pin(upstream_chunks(response, idle));
     let max_precommit_bytes = policy.max_precommit_bytes;
+    let mut policy = policy;
+    policy.retry_agent_task_unavailable &= retry_recorded.is_some();
     let mut observer = Observer::new(started, policy);
+    observer.stats.retry_agent_task_unavailable = observer.policy.retry_agent_task_unavailable;
     observer.prefix = codex.then(Vec::new);
     observer.stats.gaps = gaps;
     observer.processor.require_access_programs = require_access_programs;
@@ -362,8 +429,15 @@ pub(crate) async fn prepare(
     let (sender, outcome) = oneshot::channel();
     observer.sender = Some(sender);
     let tail = stream::unfold(
-        (upstream, observer),
-        |(mut upstream, mut observer)| async move {
+        (upstream, observer, retry_recorded),
+        |(mut upstream, mut observer, retry_recorded)| async move {
+            if let Some(wire) = observer.retry_wire.take() {
+                observer.report();
+                if let Some(recorded) = &retry_recorded {
+                    recorded.notified().await;
+                }
+                return Some((Ok(wire), (upstream, observer, retry_recorded)));
+            }
             if observer.terminal || observer.failure.is_some() {
                 return None;
             }
@@ -385,16 +459,19 @@ pub(crate) async fn prepare(
                     } else {
                         result
                     };
-                    Some((result, (upstream, observer)))
+                    Some((result, (upstream, observer, retry_recorded)))
                 }
                 None => {
                     if let Err(error) = observer.finish() {
                         observer.failure = Some(error);
                     }
-                    if observer.wire.is_empty() {
+                    if observer.wire.is_empty() && observer.retry_wire.is_none() {
                         None
                     } else {
-                        Some((Ok(observer.wire.split().freeze()), (upstream, observer)))
+                        Some((
+                            Ok(observer.wire.split().freeze()),
+                            (upstream, observer, retry_recorded),
+                        ))
                     }
                 }
             }
@@ -420,6 +497,7 @@ pub(crate) async fn preflight_translation(
     let mut body = body.into_data_stream();
     // The translator owns IDs and bytes; this layer only controls commitment.
     policy.normalize_ids = false;
+    policy.retry_agent_task_unavailable = false;
     let max_precommit_bytes = policy.max_precommit_bytes;
     let mut observer = Observer::new(started, policy);
     let mut retained = BytesMut::new();
