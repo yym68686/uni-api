@@ -2337,6 +2337,7 @@ async fn prepare_upstream_attempt(
         endpoint: endpoint.into(),
         body_bytes: 0,
         request_type: prepared.request_type,
+        tool_use: false,
         reasoning_effort: None,
         stream: prepared.downstream_stream,
         media: Default::default(),

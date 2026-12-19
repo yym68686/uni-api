@@ -4,6 +4,51 @@ use serde_json::{Map, Value};
 pub(crate) const ULTRAFAST_COMPACTION_ONLY: &str = "compaction_ultrafast_only";
 pub(crate) const ULTRAFAST_ONLY: &str = "ultrafast_only";
 
+pub(crate) const ALLOW_TOOL_USE: &str = "allow_tool_use";
+pub(crate) const ALLOW_PERSISTENT: &str = "allow_persistent";
+
+pub(crate) fn tool_use_requested(endpoint: &str, payload: &Value) -> bool {
+    if !(matches!(
+        endpoint,
+        "/v1/responses" | "/v1/chat/completions" | "/v1/messages"
+    ) || crate::protocols::gemini::route(endpoint).is_some()
+        || crate::protocols::interactions::is_route(endpoint))
+        || payload["tool_choice"] == "none"
+        || payload["tool_choice"]["type"] == "none"
+    {
+        return false;
+    }
+    payload["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty())
+        || (endpoint == "/v1/chat/completions"
+            && payload["function_call"] != "none"
+            && payload["functions"]
+                .as_array()
+                .is_some_and(|functions| !functions.is_empty()))
+}
+
+pub(crate) fn capability_enabled(provider: &Provider, key: &str) -> bool {
+    provider.preferences.get(key).and_then(Value::as_bool) != Some(false)
+}
+
+pub(crate) fn request_capabilities(provider: &Provider) -> Value {
+    serde_json::json!({
+        "tool": capability_enabled(provider, ALLOW_TOOL_USE),
+        "persistent": capability_enabled(provider, ALLOW_PERSISTENT),
+        "compaction": provider_accepts_request_type(provider, Some("compaction")),
+    })
+}
+
+pub(crate) fn provider_accepts_capabilities(
+    provider: &Provider,
+    facts: &crate::routing::context::RequestFacts,
+    persistent: bool,
+) -> bool {
+    (!facts.tool_use || capability_enabled(provider, ALLOW_TOOL_USE))
+        && (!persistent || capability_enabled(provider, ALLOW_PERSISTENT))
+}
+
 pub(crate) fn accelerated_only(provider: &Provider) -> bool {
     provider
         .preferences

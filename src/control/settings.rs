@@ -422,6 +422,8 @@ fn supported_paths() -> Vec<(&'static str, &'static str, &'static str)> {
             "请求规则",
             "boolean",
         ),
+        ("preferences/allow_tool_use", "请求规则", "boolean"),
+        ("preferences/allow_persistent", "请求规则", "boolean"),
         ("exclude_request_rules", "请求规则", "json"),
         ("preferences/max_request_body_bytes", "请求规则", "json"),
         ("preferences/headers", "请求改写", "json"),
@@ -567,6 +569,8 @@ pub(crate) fn compile(raw: &Value, previous: &Arc<Provider>) -> Result<Arc<Provi
         for key in [
             "explicit_cache_guard",
             "responses_retry_agent_task_unavailable",
+            crate::routing::filters::ALLOW_TOOL_USE,
+            crate::routing::filters::ALLOW_PERSISTENT,
             crate::routing::filters::ULTRAFAST_ONLY,
             crate::routing::filters::ULTRAFAST_COMPACTION_ONLY,
             crate::providers::interactions::THINKING_SUMMARIES,
@@ -973,6 +977,9 @@ impl GatewayRuntime {
                 if let Some(models) = crate::config::model_protocol::export(p) {
                     row["model_endpoints"] = models;
                 }
+                row["request_capabilities"] = crate::routing::filters::request_capabilities(p);
+                row["excluded_request_types"] = json!(p.excluded_request_types.as_ref());
+                row["only_request_types"] = json!(p.only_request_types.as_ref());
                 row["service_tier_scope"] = json!(crate::routing::service_tier::inventory_scope(&effective, p));
                 row["service_tier_routing"] = crate::routing::service_tier::routing_state(&effective, p, crate::runtime::clock::unix_seconds());
                 row
@@ -1316,13 +1323,18 @@ impl GatewayRuntime {
             let request_type = facts
                 .request_type
                 .or_else(|| input.sample.get("request_type").and_then(Value::as_str));
-            let excluded_type =
-                !crate::routing::filters::provider_accepts_request_type(compiled, request_type)
-                    || !crate::routing::filters::provider_accepts_requested_tier(
-                        compiled,
-                        request_type,
-                        facts.requested_service_tier,
-                    );
+            let excluded_type = !crate::routing::filters::provider_accepts_capabilities(
+                compiled,
+                &facts,
+                crate::routing::service_tier::persistent_request(&facts, compiled),
+            ) || !crate::routing::filters::provider_accepts_request_type(
+                compiled,
+                request_type,
+            ) || !crate::routing::filters::provider_accepts_requested_tier(
+                compiled,
+                request_type,
+                facts.requested_service_tier,
+            );
             let timeout = crate::routing::timeouts::resolve_timeouts(
                 &effective,
                 compiled,

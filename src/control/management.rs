@@ -164,6 +164,9 @@ impl GatewayRuntime {
         // fields private and never forwards them to a browser.
         let providers: Vec<Value> = effective.providers.iter().map(|p| json!({
             "provider":p.name.as_ref(),"base_url":p.base_url.as_ref(),"api":p.api_keys.as_ref(),
+            "request_capabilities":crate::routing::filters::request_capabilities(p),
+            "only_request_types":p.only_request_types.as_ref(),
+            "excluded_request_types":p.excluded_request_types.as_ref(),
             "service_tier_scope":crate::routing::service_tier::inventory_scope(&effective,p),
             "service_tier_routing":crate::routing::service_tier::routing_state(&effective,p,crate::runtime::clock::unix_seconds()),
             "temporary":controls.temporary.contains_key(p.name.as_ref()),

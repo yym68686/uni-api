@@ -1988,3 +1988,48 @@ fn non_400_failures_keep_the_existing_retry_policy() {
     assert_eq!(p.status, 413);
     assert!(!p.retryable && p.request_scoped);
 }
+
+#[test]
+fn request_capability_switches_are_default_open_and_independent() {
+    use crate::routing::{context::RequestFacts, filters, service_tier};
+    let mut p = provider();
+    Arc::make_mut(&mut p.models).insert("alias".into(), service_tier::PERSISTENT_MODEL.into());
+    let facts = |body| RequestFacts::new("alias", "/v1/responses", 0, Some(&body));
+    let accepts = |p: &Provider, facts: &RequestFacts| {
+        filters::provider_accepts_capabilities(p, facts, service_tier::persistent_request(facts, p))
+    };
+    let tools = facts(json!({"tools":[{"type":"function","name":"test"}]}));
+    let persistent = facts(json!({"reasoning":{"effort":"disabled"}}));
+    let ordinary = facts(json!({"input":"test"}));
+    assert!(tools.tool_use);
+    assert!(service_tier::persistent_request(&persistent, &p));
+    assert!(accepts(&p, &tools));
+    assert!(accepts(&p, &persistent));
+    Arc::make_mut(&mut p.preferences).insert(filters::ALLOW_TOOL_USE.into(), json!(false));
+    assert!(!accepts(&p, &tools));
+    assert!(accepts(&p, &persistent));
+    assert!(accepts(
+        &p,
+        &facts(json!({"tools":[{"type":"function"}],"tool_choice":"none"}))
+    ));
+    Arc::make_mut(&mut p.preferences).insert(filters::ALLOW_PERSISTENT.into(), json!(false));
+    assert!(!accepts(&p, &persistent));
+    assert!(accepts(&p, &ordinary));
+    assert!(accepts(
+        &p,
+        &RequestFacts::new(
+            "alias",
+            "/v1/responses/compact",
+            0,
+            Some(&json!({"reasoning":{"effort":"disabled"}}))
+        )
+    ));
+    let unaliased = RequestFacts::new(
+        "other",
+        "/v1/responses",
+        0,
+        Some(&json!({"reasoning":{"effort":"disabled"}})),
+    );
+    assert!(!service_tier::persistent_request(&unaliased, &p));
+    assert!(accepts(&p, &unaliased));
+}

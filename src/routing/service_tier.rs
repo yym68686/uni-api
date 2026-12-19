@@ -309,6 +309,20 @@ pub(crate) fn restrict(
     Some(provider)
 }
 
+pub(crate) fn persistent_request(
+    facts: &crate::routing::context::RequestFacts,
+    provider: &Provider,
+) -> bool {
+    facts.endpoint == ENDPOINT
+        && facts.request_type != Some("compaction")
+        && facts.reasoning_effort.as_deref() == Some(PERSISTENT_EFFORT)
+        && (facts.model == PERSISTENT_MODEL
+            || provider
+                .models
+                .get(&facts.model)
+                .is_some_and(|model| model == PERSISTENT_MODEL))
+}
+
 pub(crate) fn persistent_endpoint(provider: &Provider, model: &str) -> Option<String> {
     if provider.models.get(model)?.as_str() != PERSISTENT_MODEL {
         return None;

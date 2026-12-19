@@ -120,16 +120,22 @@ impl GatewayRuntime {
                 "Nested runtime provider is not available",
             )
         })?;
+        let persistent = providers
+            .iter()
+            .any(|provider| service_tier::persistent_request(&facts, provider));
         let requested_tier = facts.requested_service_tier.and_then(Tier::from_wire);
         let mut providers: Vec<_> = providers
             .into_iter()
             .filter(|provider| {
-                crate::routing::filters::provider_accepts_requested_tier(
-                    provider,
-                    facts.request_type,
-                    facts.requested_service_tier,
-                ) && (!crate::routing::filters::accelerated_only(provider)
-                    || requested_tier.is_some_and(|tier| !service_tier::disabled(provider, tier)))
+                crate::routing::filters::provider_accepts_capabilities(provider, &facts, persistent)
+                    && crate::routing::filters::provider_accepts_requested_tier(
+                        provider,
+                        facts.request_type,
+                        facts.requested_service_tier,
+                    )
+                    && (!crate::routing::filters::accelerated_only(provider)
+                        || requested_tier
+                            .is_some_and(|tier| !service_tier::disabled(provider, tier)))
             })
             .collect();
         if providers.is_empty() {
@@ -184,16 +190,7 @@ impl GatewayRuntime {
                 }
             }
         }
-        if facts.endpoint == service_tier::ENDPOINT
-            && facts.request_type != Some("compaction")
-            && facts.reasoning_effort.as_deref() == Some(service_tier::PERSISTENT_EFFORT)
-            && (facts.model == service_tier::PERSISTENT_MODEL
-                || providers.iter().any(|provider| {
-                    provider
-                        .models
-                        .get(&facts.model)
-                        .is_some_and(|model| model == service_tier::PERSISTENT_MODEL)
-                }))
+        if persistent
             && !headers.contains_key(TARGET_PROVIDER_HEADER)
             && snapshot
                 .preferences
