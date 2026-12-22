@@ -1,6 +1,7 @@
 use crate::config::snapshot::ApiKey;
 use crate::config::snapshot::Provider;
 use crate::config::snapshot::Snapshot;
+use crate::observability::metrics::{LiveAttempt, MetricKey};
 use crate::protocols::sse::max_event_bytes;
 use crate::providers::codex::oauth::CodexOAuthManager;
 use crate::routing::access::model_prices;
@@ -38,6 +39,11 @@ pub(crate) struct NativeAttemptObservation {
     pub(crate) stream: bool,
     pub(crate) snapshot_revision: String,
     pub(crate) started_at: tokio::time::Instant,
+}
+
+pub(crate) struct NativeAttemptContext {
+    observation: NativeAttemptObservation,
+    live: Option<LiveAttempt>,
 }
 
 pub(crate) struct RoutingAttemptEvent<'a> {
@@ -85,9 +91,9 @@ pub struct ResponsesRoute {
     pub(crate) max_attempts: usize,
     pub(crate) hedging: HedgingConfig,
     pub(crate) access_programs_rejected: HashSet<String>,
-    pub(crate) attempt_contexts: HashMap<String, NativeAttemptObservation>,
+    pub(crate) attempt_contexts: HashMap<String, NativeAttemptContext>,
     pub(crate) history_repair_attempted: bool,
-    pub(crate) pending_history_repair: Option<Plan>,
+    pub(crate) pending_history_repair: Option<(Plan, NativeAttemptObservation)>,
     pub(crate) missing_item_repair_attempt_id: Option<String>,
     pub(crate) hedge_trigger_count: usize,
     pub(crate) hedge_cancelled_attempt_count: usize,
@@ -143,16 +149,45 @@ impl ResponsesRoute {
         self.hedge_trigger_count = self.hedge_trigger_count.saturating_add(1);
     }
 
-    pub(crate) fn record_hedge_cancellations(&mut self, count: usize) {
+    fn start_attempt(&mut self, observation: NativeAttemptObservation) {
+        let live = crate::observability::metrics::global().start(
+            &observation.provider,
+            &observation.request_model,
+            &observation.actual_model,
+            &self.endpoint,
+            observation.stream,
+        );
+        self.attempt_contexts.insert(
+            observation.attempt_id.clone(),
+            NativeAttemptContext {
+                observation,
+                live: Some(live),
+            },
+        );
+    }
+
+    fn take_live_attempt(&mut self, id: &str) -> Option<LiveAttempt> {
+        self.attempt_contexts.get_mut(id)?.live.take()
+    }
+
+    pub(crate) fn record_hedge_cancellations(&mut self, ids: Vec<String>) {
         self.hedge_cancelled_attempt_count =
-            self.hedge_cancelled_attempt_count.saturating_add(count);
+            self.hedge_cancelled_attempt_count.saturating_add(ids.len());
+        for id in ids {
+            if let Some(live) = self.take_live_attempt(&id) {
+                live.finish("hedge_cancelled", None, None);
+            }
+        }
     }
 
     pub(crate) fn set_current_plan(&mut self, plan: &Plan) {
         let Some(provider_name) = plan.provider_name.as_deref() else {
             return;
         };
-        let observation = self.attempt_contexts.get(&plan.attempt_id);
+        let observation = self
+            .attempt_contexts
+            .get(&plan.attempt_id)
+            .map(|ctx| &ctx.observation);
         let Some(provider) = observation
             .and_then(|attempt| self.providers.get(attempt.provider_index))
             .or_else(|| {
@@ -315,11 +350,9 @@ impl ResponsesRoute {
         observation.attempt_id = plan.attempt_id.clone();
         observation.attempt_index = self.routing_attempts;
         observation.started_at = tokio::time::Instant::now();
-        self.attempt_contexts
-            .insert(plan.attempt_id.clone(), observation.clone());
         plan.dispatch = self.arrival.map(|arrival| {
             arrival.attempt(
-                crate::observability::metrics::MetricKey::new(
+                MetricKey::new(
                     &observation.provider,
                     &self.request_model,
                     &observation.actual_model,
@@ -331,13 +364,6 @@ impl ResponsesRoute {
                 &self.api_key.token,
             )
         });
-        crate::observability::metrics::global().start(
-            &observation.provider,
-            &self.request_model,
-            &observation.actual_model,
-            &self.endpoint,
-            self.stream,
-        );
         crate::observability::request_trace::log(json!({
             "kind":"log", "event":"responses_missing_item_repair",
             "event_type":"responses_missing_item_repair", "severity":"info",
@@ -346,7 +372,7 @@ impl ResponsesRoute {
             "attempt_id":plan.attempt_id, "provider":observation.provider,
             "model":self.request_model, "reasoning_items_converted":changed,
         }));
-        self.pending_history_repair = Some(plan);
+        self.pending_history_repair = Some((plan, observation));
         true
     }
 
@@ -380,8 +406,9 @@ impl ResponsesRoute {
             self.context.admission,
             crate::routing::context::AdmissionReceipt::Request
         );
-        if let Some(plan) = self.pending_history_repair.take() {
+        if let Some((plan, observation)) = self.pending_history_repair.take() {
             if !self.payload_413.active() {
+                self.start_attempt(observation);
                 self.set_current_plan(&plan);
                 return Ok(Some(plan));
             }
@@ -428,7 +455,7 @@ impl ResponsesRoute {
                 && self
                     .attempt_contexts
                     .values()
-                    .any(|attempt| attempt.provider == provider.name.as_ref())
+                    .any(|ctx| ctx.observation.provider == provider.name.as_ref())
             {
                 self.skip_candidate(
                     attempt_number,
@@ -653,15 +680,7 @@ impl ResponsesRoute {
             self.last_provider_key = Some(provider_key_raw.clone());
             self.last_original_model = Some(original_model.clone());
             self.last_attempt = Some(observation.clone());
-            self.attempt_contexts
-                .insert(attempt_id.clone(), observation);
-            crate::observability::metrics::global().start(
-                provider.name.as_ref(),
-                self.request_model.as_str(),
-                original_model.as_str(),
-                self.endpoint.as_str(),
-                self.stream,
-            );
+            self.start_attempt(observation);
             return Ok(Some(Plan {
                 passive: crate::observability::passive::Policy::new(
                     &self.endpoint,
@@ -674,7 +693,7 @@ impl ResponsesRoute {
                 provider_rate,
                 dispatch: self.arrival.map(|arrival| {
                     arrival.attempt(
-                        crate::observability::metrics::MetricKey::new(
+                        MetricKey::new(
                             provider.name.as_ref(),
                             &self.request_model,
                             original_model.as_str(),
@@ -953,7 +972,7 @@ impl ResponsesRoute {
             return;
         }
         let fact = crate::observability::token_verification::fact(
-            &crate::observability::metrics::MetricKey::new(
+            &MetricKey::new(
                 &attempt.provider,
                 &self.request_model,
                 &attempt.actual_model,
@@ -1000,32 +1019,15 @@ impl ResponsesRoute {
 
     pub(crate) fn emit_routing_attempt(&mut self, event: RoutingAttemptEvent<'_>) {
         let status = event.status.unwrap_or_default();
-        let metrics = crate::observability::metrics::global();
-        let upstream_model = event
-            .provider
-            .models
-            .get(event.original_model)
-            .map(String::as_str)
-            .unwrap_or(event.original_model);
-        if event.outcome == "started" {
-            metrics.start(
-                event.provider.name.as_ref(),
-                self.request_model.as_str(),
-                upstream_model,
-                self.endpoint.as_str(),
+        if event.outcome == "skipped" {
+            // No upstream attempt was started for a skipped candidate.
+            crate::observability::metrics::global().skip(&MetricKey::new(
+                &event.provider.name,
+                &self.request_model,
+                event.original_model,
+                &self.endpoint,
                 self.stream,
-            );
-        } else if event.outcome == "skipped" {
-            metrics.finish(
-                event.provider.name.as_ref(),
-                self.request_model.as_str(),
-                upstream_model,
-                self.endpoint.as_str(),
-                self.stream,
-                "skipped",
-                None,
-                None,
-            );
+            ));
         }
         if self.routing_ledger.len() < 64 {
             self.routing_ledger.push(json!({
@@ -1089,16 +1091,13 @@ impl ResponsesRoute {
             .elapsed()
             .as_millis()
             .min(u128::from(u64::MAX)) as u64;
-        crate::observability::metrics::global().finish(
-            &attempt.provider,
-            &attempt.request_model,
-            &attempt.actual_model,
-            &self.endpoint,
-            attempt.stream,
-            if success { "success" } else { "failed" },
-            Some(duration_ms as f64),
-            outcome.get("first_output_ms").and_then(Value::as_f64),
-        );
+        if let Some(live) = self.take_live_attempt(&attempt.attempt_id) {
+            live.finish(
+                if success { "success" } else { "failed" },
+                Some(duration_ms as f64),
+                outcome.get("first_output_ms").and_then(Value::as_f64),
+            );
+        }
         crate::observability::metrics::global().response_timings(
             &attempt.provider,
             &attempt.request_model,

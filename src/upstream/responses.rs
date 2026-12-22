@@ -326,7 +326,7 @@ async fn preflight_native_hedged(
                 key: _,
                 output: (plan, active),
             } => {
-                route.record_hedge_cancellations(scheduler.cancel_remaining().len());
+                route.record_hedge_cancellations(scheduler.cancel_remaining());
                 route.set_current_plan(&plan);
                 return Ok(Some(active));
             }

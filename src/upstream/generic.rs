@@ -1,4 +1,5 @@
 use crate::config::snapshot::Provider;
+use crate::observability::metrics::LiveAttempt;
 use crate::protocols::conversion::chat_to_responses_response;
 use crate::protocols::conversion::cloudflare_to_chat;
 use crate::protocols::conversion::cohere_to_chat;
@@ -480,7 +481,8 @@ impl<'a> RoutingTrace<'a> {
     }
 }
 
-pub(crate) fn spawn_generic_hedge_attempt(
+fn spawn_generic_hedge_attempt(
+    pending: &mut HashMap<usize, (GenericHedgeContext, LiveAttempt)>,
     scheduler: &mut HedgeScheduler<usize, GenericHedgeSuccess, GenericHedgeFailure>,
     execution: &AttemptLoop,
     plan: GenericHedgePlan,
@@ -489,6 +491,14 @@ pub(crate) fn spawn_generic_hedge_attempt(
     let endpoint = execution.path.clone();
     let context = plan.context;
     let key = context.attempt_index;
+    let live = state.channel_metrics.start(
+        &context.provider.name,
+        &execution.request_model,
+        &context.original_model,
+        &endpoint,
+        context.downstream_stream,
+    );
+    pending.insert(key, (context.clone(), live));
     scheduler.spawn(key, move |trigger| async move {
         match dispatch_upstream_attempt(
             &state,
@@ -513,7 +523,7 @@ pub(crate) async fn run_hedged_attempt_loop(
     let mut unknown_400 = std::mem::take(&mut execution.unknown_400);
     let mut payload_413 = payload_413::Retry::default();
     let mut scheduler = HedgeScheduler::new(hedging.max_inflight_attempts);
-    let mut pending = HashMap::<usize, GenericHedgeContext>::new();
+    let mut pending = HashMap::new();
     let mut cursor = 0usize;
     let mut trigger_count = 0usize;
     let mut cancelled_count = 0usize;
@@ -532,8 +542,7 @@ pub(crate) async fn run_hedged_attempt_loop(
     )
     .await
     {
-        pending.insert(plan.context.attempt_index, plan.context.clone());
-        spawn_generic_hedge_attempt(&mut scheduler, &execution, plan);
+        spawn_generic_hedge_attempt(&mut pending, &mut scheduler, &execution, plan);
     }
 
     while !scheduler.is_empty() {
@@ -552,17 +561,19 @@ pub(crate) async fn run_hedged_attempt_loop(
                     )
                     .await
                     {
-                        pending.insert(plan.context.attempt_index, plan.context.clone());
-                        spawn_generic_hedge_attempt(&mut scheduler, &execution, plan);
+                        spawn_generic_hedge_attempt(&mut pending, &mut scheduler, &execution, plan);
                     }
                 }
             }
             HedgeEvent::Succeeded { key, output } => {
-                pending.remove(&key);
+                if let Some((_, live)) = pending.remove(&key) {
+                    live.finish("completed", None, None);
+                }
                 let cancelled = scheduler.cancel_remaining();
                 cancelled_count = cancelled_count.saturating_add(cancelled.len());
                 for cancelled_key in cancelled {
-                    if let Some(context) = pending.remove(&cancelled_key) {
+                    if let Some((context, live)) = pending.remove(&cancelled_key) {
+                        live.finish("hedge_cancelled", None, None);
                         emit_attempt(
                             &execution.request_id,
                             &execution.trace_id,
@@ -699,7 +710,9 @@ pub(crate) async fn run_hedged_attempt_loop(
                 return response;
             }
             HedgeEvent::Failed { key, failure } => {
-                pending.remove(&key);
+                if let Some((_, live)) = pending.remove(&key) {
+                    live.finish("failed", None, None);
+                }
                 let GenericHedgeFailure {
                     context,
                     mut failure,
@@ -840,8 +853,7 @@ pub(crate) async fn run_hedged_attempt_loop(
                     )
                     .await
                     {
-                        pending.insert(plan.context.attempt_index, plan.context.clone());
-                        spawn_generic_hedge_attempt(&mut scheduler, &execution, plan);
+                        spawn_generic_hedge_attempt(&mut pending, &mut scheduler, &execution, plan);
                     }
                 }
             }
@@ -1389,6 +1401,13 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
             "started",
             None,
         );
+        let live = state.channel_metrics.start(
+            &provider.name,
+            &request_model,
+            &original_model,
+            &path,
+            downstream_stream,
+        );
         let stream_gaps = ready.gaps.clone();
         match dispatch_upstream_attempt(
             &state,
@@ -1517,6 +1536,15 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                                 first_text_ms: None,
                             }
                         });
+                        live.finish(
+                            if outcome.success {
+                                "completed"
+                            } else {
+                                "failed"
+                            },
+                            None,
+                            outcome.first_output_ms,
+                        );
                         if let Some(detail) = outcome_state.runtime.explicit_cache.observe(
                             cache_candidate.as_ref(),
                             &outcome.fact_usage,
@@ -1702,6 +1730,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     });
                     return response;
                 }
+                live.finish("completed", None, None);
                 if let Some(detail) = state.runtime.explicit_cache.observe(
                     cache_candidate.as_ref(),
                     &request_stat.fact_usage,
@@ -1793,6 +1822,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                 return response;
             }
             Err(mut failure) => {
+                live.finish("failed", None, None);
                 upstream_failed = true;
                 if failure.failure_reason
                     == crate::protocols::responses::processor::EMPTY_ACCESS_PROGRAMS
@@ -4018,28 +4048,6 @@ pub(crate) fn emit_attempt_with_first_output(
     first_output_ms: Option<f64>,
     stream_outcome: Option<&provider_stream::StreamOutcome>,
 ) {
-    let metrics = crate::observability::metrics::global();
-    let upstream_model = original_model;
-    if outcome == "started" {
-        metrics.start(
-            provider.name.as_ref(),
-            request_model,
-            upstream_model,
-            endpoint,
-            downstream_stream,
-        );
-    } else {
-        metrics.finish(
-            provider.name.as_ref(),
-            request_model,
-            upstream_model,
-            endpoint,
-            downstream_stream,
-            outcome,
-            None,
-            first_output_ms,
-        );
-    }
     let event = if outcome == "started" {
         "routing_attempt"
     } else {

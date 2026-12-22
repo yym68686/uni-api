@@ -171,6 +171,28 @@ async fn native_route_for_test(provider: Arc<Provider>, max_attempts: usize) -> 
 }
 
 #[tokio::test]
+async fn only_the_winning_hedge_stays_live_until_stream_completion_or_drop() {
+    let provider = named_provider("live-hedge-test");
+    let mut route = native_route_for_test(provider, 2).await;
+    let inflight = || {
+        let rows = vec![json!({"provider":"live-hedge-test", "model":"gpt-public",
+            "upstream_model":"gpt-upstream", "endpoint":"all", "stream":null})];
+        crate::observability::metrics::global().query(rows, "test", 1, false)["data"][0]["stats"]
+            ["inflight"]
+            .as_u64()
+            .unwrap()
+    };
+    let loser = route.next_plan().await.unwrap().unwrap();
+    let winner = route.next_plan().await.unwrap().unwrap();
+    assert_eq!(inflight(), 2);
+    route.record_hedge_cancellations(vec![loser.attempt_id]);
+    route.set_current_plan(&winner);
+    assert_eq!(inflight(), 1);
+    drop(route);
+    assert_eq!(inflight(), 0);
+}
+
+#[tokio::test]
 async fn committed_stream_releases_retry_body_and_reservation() {
     let mut route = native_route_for_test(named_provider("first"), 2).await;
     let mut plan = route.next_plan().await.unwrap().unwrap();
@@ -1196,17 +1218,9 @@ async fn catalog_metrics_keep_selected_order_and_channel_wide_statistics() {
         .await
         .unwrap();
     let metrics = crate::observability::metrics::ChannelMetrics::new();
-    metrics.start("m-third", "shared", "actual-shared", "/v1/responses", true);
-    metrics.finish(
-        "m-third",
-        "shared",
-        "actual-shared",
-        "/v1/responses",
-        true,
-        "success",
-        Some(1000.),
-        Some(200.),
-    );
+    metrics
+        .start("m-third", "shared", "actual-shared", "/v1/responses", true)
+        .finish("success", Some(1000.), Some(200.));
     for timeseries in [false, true] {
         let response = metrics.query(rows.clone(), &revision, 15, timeseries);
         assert_eq!(

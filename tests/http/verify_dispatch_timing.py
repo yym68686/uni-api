@@ -151,6 +151,7 @@ def verify(binary, endpoint, streaming, hedging, idempotent=False):
                 data = get_json(port, query)
                 timings = {row["provider"]: row["stats"]["request_to_dispatch"] for row in data["data"]}
                 assert set(timings) == {"z-first", "a-second"}
+                assert next(row for row in data["data"] if row["provider"] == "a-second")["stats"]["inflight"] == 1
                 first, second = timings["z-first"], timings["a-second"]
                 assert first["sample_count"] == second["sample_count"] == 1, timings
                 assert first["last_ms"] >= 200, timings
@@ -177,8 +178,8 @@ def verify(binary, endpoint, streaming, hedging, idempotent=False):
                     text = stats["a-second"]["first_text"]
                     assert created["sample_count"] == text["sample_count"] == 1, stats
                     assert text["last_ms"] - created["last_ms"] >= 40, stats
-                if not hedging or endpoint == "/v1/chat/completions":
-                    assert stats["z-first"]["failed"] + stats["z-first"]["hedge_cancelled"] == 1, stats
+                assert stats["z-first"]["failed"] + stats["z-first"]["hedge_cancelled"] == 1, stats
+                assert stats["z-first"]["inflight"] == stats["a-second"]["inflight"] == 0, stats
                 other = get_json(port, "/v1/channel-metrics?" + urlencode({"endpoint": endpoint, "stream": str(not streaming).lower(), "window": "15m", "model": "m"}))
                 assert all(row["stats"]["started"] == row["stats"]["success"] == row["stats"]["failed"] == 0 for row in other["data"]), other
                 combined = get_json(port, "/v1/channel-metrics?" + urlencode({"endpoint": "all", "stream": "all", "window": "15m", "model": "m"}))

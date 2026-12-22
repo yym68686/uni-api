@@ -207,6 +207,36 @@ pub(crate) struct ChannelMetrics {
     instance_id: Arc<str>,
 }
 
+/// Owned by one upstream attempt, including while a stream is being consumed.
+/// Dropping an interrupted future must release its slot even without a terminal event.
+#[must_use]
+pub(crate) struct LiveAttempt {
+    metrics: ChannelMetrics,
+    key: Option<MetricKey>,
+}
+
+impl LiveAttempt {
+    pub(crate) fn finish(
+        mut self,
+        outcome: &str,
+        duration_ms: Option<f64>,
+        first_output_ms: Option<f64>,
+    ) {
+        if let Some(key) = self.key.take() {
+            self.metrics
+                .finish(&key, outcome, duration_ms, first_output_ms);
+        }
+    }
+}
+
+impl Drop for LiveAttempt {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            self.metrics.finish(&key, "cancelled_unknown", None, None);
+        }
+    }
+}
+
 impl ChannelMetrics {
     pub(crate) fn new() -> Self {
         let now = SystemTime::now()
@@ -249,12 +279,20 @@ impl ChannelMetrics {
         upstream_model: &str,
         endpoint: &str,
         stream: bool,
-    ) {
+    ) -> LiveAttempt {
         let key = MetricKey::new(provider, model, upstream_model, endpoint, stream);
-        self.mutate(&key, |s, now| {
+        let admitted = self.mutate(&key, |s, now| {
             s.bucket(now / 60).started += 1;
             s.inflight += 1;
         });
+        LiveAttempt {
+            metrics: self.clone(),
+            key: admitted.then_some(key),
+        }
+    }
+
+    pub(crate) fn skip(&self, key: &MetricKey) {
+        self.mutate(key, |s, now| s.bucket(now / 60).skipped += 1);
     }
 
     pub(crate) fn observe_dispatch(&self, key: &MetricKey, elapsed_ms: f64) {
@@ -268,28 +306,22 @@ impl ChannelMetrics {
                 .observe(now, elapsed_ms);
         });
     }
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn finish(
+    fn finish(
         &self,
-        provider: &str,
-        model: &str,
-        upstream_model: &str,
-        endpoint: &str,
-        stream: bool,
+        key: &MetricKey,
         outcome: &str,
         duration_ms: Option<f64>,
         first_output_ms: Option<f64>,
     ) {
-        let key = MetricKey::new(provider, model, upstream_model, endpoint, stream);
-        self.mutate(&key, |s, now| {
-            s.inflight = s.inflight.saturating_sub(1);
+        self.mutate(key, |s, now| {
+            s.inflight -= 1;
             let b = s.bucket(now / 60);
             match outcome {
                 "success" | "completed" => {
                     b.success += 1;
                     b.last_success = Some(now)
                 }
-                "skipped" => b.skipped += 1,
+                "cancelled_unknown" => b.cancelled_unknown += 1,
                 "cancelled" | "hedge_cancelled" => b.hedge_cancelled += 1,
                 "client_cancelled" => b.client_cancelled += 1,
                 _ => {
@@ -450,6 +482,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interrupted_and_skipped_attempts_do_not_steal_another_live_slot() {
+        let metrics = ChannelMetrics::new();
+        let key = MetricKey::new("p", "m", "u", "/v1/messages", true);
+        let first = metrics.start("p", "m", "u", "/v1/messages", true);
+        let interrupted = metrics.start("p", "m", "u", "/v1/messages", true);
+        metrics.skip(&key);
+        assert_eq!(metrics.inner.lock().unwrap().series[&key].inflight, 2);
+        drop(interrupted);
+        assert_eq!(metrics.inner.lock().unwrap().series[&key].inflight, 1);
+        first.finish("completed", None, None);
+        let store = metrics.inner.lock().unwrap();
+        let series = &store.series[&key];
+        assert_eq!(series.inflight, 0);
+        let mut totals = Bucket::default();
+        for bucket in &series.buckets {
+            totals.merge(bucket);
+        }
+        assert_eq!(totals.started, 2);
+        assert_eq!(totals.success, 1);
+        assert_eq!(totals.failed, 0);
+        assert_eq!(totals.skipped, 1);
+        assert_eq!(totals.cancelled_unknown, 1);
+    }
+
+    #[test]
+    fn untracked_attempt_cannot_release_a_later_admission() {
+        let metrics = ChannelMetrics::new();
+        let mut busy: Vec<_> = (0..MAX_SERIES)
+            .map(|i| metrics.start(&i.to_string(), "m", "u", "/v1/messages", true))
+            .collect();
+        let untracked = metrics.start("p", "m", "u", "/v1/messages", true);
+        assert_eq!(metrics.inner.lock().unwrap().dropped, 1);
+        // Let one finished series expire to make room for the same key.
+        drop(busy.pop());
+        metrics
+            .inner
+            .lock()
+            .unwrap()
+            .series
+            .retain(|_, s| s.inflight > 0);
+        let tracked = metrics.start("p", "m", "u", "/v1/messages", true);
+        untracked.finish("failed", None, None);
+        let key = MetricKey::new("p", "m", "u", "/v1/messages", true);
+        assert_eq!(metrics.inner.lock().unwrap().series[&key].inflight, 1);
+        tracked.finish("completed", None, None);
+        assert_eq!(metrics.inner.lock().unwrap().series[&key].inflight, 0);
+    }
+
+    #[test]
     fn aggregate_endpoint_and_stream_filters_merge_histograms_without_double_counting() {
         let metrics = ChannelMetrics::new();
         // A large fast population and one slow sample must not average p50 values.
@@ -460,23 +541,14 @@ mod tests {
             ("/v1/responses", false, 3, 300., "completed"),
         ] {
             for _ in 0..count {
-                metrics.start("p", "m", "u", endpoint, stream);
+                let attempt = metrics.start("p", "m", "u", endpoint, stream);
                 metrics.observe_dispatch(&MetricKey::new("p", "m", "u", endpoint, stream), elapsed);
-                metrics.finish(
-                    "p",
-                    "m",
-                    "u",
-                    endpoint,
-                    stream,
-                    outcome,
-                    Some(elapsed),
-                    Some(elapsed),
-                );
+                attempt.finish(outcome, Some(elapsed), Some(elapsed));
             }
         }
-        metrics.start("other-provider", "m", "u", "/v1/messages", true);
-        metrics.start("p", "other-model", "u", "/v1/messages", true);
-        metrics.start("p", "m", "old-upstream", "/v1/messages", true);
+        let _other_provider = metrics.start("other-provider", "m", "u", "/v1/messages", true);
+        let _other_model = metrics.start("p", "other-model", "u", "/v1/messages", true);
+        let _other_upstream = metrics.start("p", "m", "old-upstream", "/v1/messages", true);
         for (endpoint, stream, started, success, failed) in [
             ("all", Value::Null, 25, 24, 1),
             ("all", json!(true), 21, 21, 0),
