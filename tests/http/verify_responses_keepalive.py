@@ -78,7 +78,7 @@ class Upstream(BaseHTTPRequestHandler):
                     time.sleep(.8)
                     return
                 if case == "overflow":
-                    self.wfile.write(event("response.in_progress", response={"status": "in_progress"}) * 150)
+                    self.wfile.write(event("response.in_progress", response={"status": "in_progress"}) * 4100)
                     return
             else:
                 if not self.server.release[case].wait(3):

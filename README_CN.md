@@ -469,6 +469,7 @@ curl -X GET 'https://xxx.xxx/v1/search?q=Jina%2BAI' \
 
 - `REQUEST_MAX_BODY_BYTES` 默认为 128 MiB，限制普通请求体以及 zstd 请求体压缩前后的字节数，也适用于没有 `Content-Length` 的上传。`ZSTD_REQUEST_MAX_BODY_BYTES`、`ZSTD_REQUEST_MAX_COMPRESSED_BODY_BYTES` 和 `ZSTD_REQUEST_MAX_DECOMPRESSED_BODY_BYTES` 可降低 zstd 上限。端点、渠道和可用资源的限制仍然生效。
 - `REQUEST_BODY_IDLE_TIMEOUT_SECONDS` 限制请求上传空闲时间，默认 15 秒。`RUST_DOWNSTREAM_WRITE_TIMEOUT_SECONDS` 限制下游流队列写满时的等待时间，默认 30 秒。
+- Responses 在选定上游前按尝试隔离暂存内容。小段数据留在受限内存池，超过阈值后按需转到匿名临时文件。默认阈值 1 MiB，`RUST_RESPONSE_SPOOL_BYTES=0` 可关闭落盘。资源紧张时会限制重试和并行备选。详见[响应缓冲与容量控制](docs/response-buffering.md)。
 - `RUST_RESPONSES_MAX_EVENT_BYTES` 限制单个原生 Responses SSE 事件的大小。`RUST_GENERIC_UPSTREAM_RESPONSE_MAX_BYTES` 限制通用路径缓冲的上游响应体大小。两者默认都是 64 MiB。
 - `MESSAGES_REQUEST_SPOOL_THRESHOLD_BYTES`、`MESSAGES_REQUEST_SPOOL_MAX_VARIANTS`、`MESSAGES_REQUEST_TRANSPORT_CHUNK_BYTES` 和 `MESSAGES_REQUEST_SPOOL_DIRECTORY` 控制 Messages 重试的磁盘缓冲。默认从 1 MiB 起写入请求专用文件，最多缓存 4 个上游变体，每次发送以 256 KiB 分块读取。
 

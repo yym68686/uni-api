@@ -121,6 +121,7 @@ async fn native_route_for_test(provider: Arc<Provider>, max_attempts: usize) -> 
         unknown_400: Default::default(),
         payload_413: Default::default(),
         downstream_started: false,
+        local_buffer_retry: false,
         store,
         codex_oauth: CodexOAuthManager::new(),
         persistence: Persistence::initialize(true).await.unwrap(),

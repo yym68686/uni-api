@@ -41,9 +41,12 @@ execution retains protocol conversion and other endpoint transports.
   retry budget. On success, forward the winning prefix in order. A validated
   reasoning-only terminal remains deliverable. Buffer and timeout limits
   still apply. Long runs of reasoning deltas share the bounded byte budget.
-  Local `responses_precommit_item_limit` and `responses_precommit_byte_limit`
-  failures retain the current request's retry policy and leave the provider
-  and its keys available for other requests.
+  Local `responses_precommit_item_limit`, `responses_precommit_byte_limit` and
+  `responses_precommit_resource_limit` failures leave the provider and its
+  keys available for other requests. They may trigger one extra attempt under
+  the existing retry policy and the process-wide [retry budget](response-buffering.md).
+  A committed stream never replays a failed attempt. Response prefixes are
+  independent of both request-body spooling and idempotency capture.
 * `FinalFacts` distinguishes protocol terminal, semantic status, upstream HTTP
   status, downstream HTTP status and business commit. Missing evidence remains
   unknown. Responses completion requires a validated successful terminal event.

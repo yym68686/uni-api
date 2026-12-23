@@ -1,6 +1,7 @@
 //! Some relays prime the stream with a single space in an assistant message,
 //! then either start the real output at zero or finish the empty message and advance to
 //! index one. Only the second form needs an index shift and terminal repair.
+#[cfg(test)]
 use bytes::Bytes;
 use serde_json::Value;
 
@@ -184,6 +185,18 @@ impl Priming {
         changed
     }
 
+    pub(crate) fn discard_candidate(&self, slot: usize) -> bool {
+        self.discard.last() == Some(&slot)
+    }
+    pub(crate) fn discarded(&self) -> usize {
+        if self.matched() {
+            self.discard.len()
+        } else {
+            0
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn strip_placeholder(&self, wires: &mut Vec<Bytes>) -> usize {
         if !self.matched() {
             return 0;

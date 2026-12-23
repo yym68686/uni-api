@@ -64,7 +64,7 @@ pub struct PrecommitFailure {
     pub failure_reason: Option<&'static str>,
 }
 
-type UpstreamStream = Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static>>;
+type UpstreamStream = Pin<Box<dyn Stream<Item = Result<Bytes, io::Error>> + Send + 'static>>;
 
 #[derive(Clone, Copy)]
 struct StreamTimeouts {
@@ -175,7 +175,10 @@ pub fn translate(
     spawn_translation(
         status,
         content_type,
-        Box::pin(gaps.observe(response.bytes_stream())),
+        Box::pin(
+            gaps.observe(response.bytes_stream())
+                .map(|chunk| chunk.map_err(io::Error::other)),
+        ),
         protocol,
         output_protocol,
         model,
@@ -208,7 +211,10 @@ pub(crate) fn translate_compaction(
     spawn_translation(
         response.status(),
         content_type,
-        Box::pin(gaps.observe(response.bytes_stream())),
+        Box::pin(
+            gaps.observe(response.bytes_stream())
+                .map(|chunk| chunk.map_err(io::Error::other)),
+        ),
         protocol,
         OutputProtocol::Chat,
         String::new(),
@@ -226,6 +232,7 @@ pub(crate) fn translate_compaction(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn translate_responses_to_chat(
+    mut retained: crate::runtime::response_buffer::Prefix,
     response: reqwest::Response,
     observed_from: tokio::time::Instant,
     output_protocol: OutputProtocol,
@@ -244,7 +251,10 @@ pub async fn translate_responses_to_chat(
         .unwrap_or_default()
         .to_ascii_lowercase();
     let gaps = crate::observability::stream_gaps::StreamGaps::from_response(&response);
-    let mut upstream: UpstreamStream = Box::pin(gaps.observe(response.bytes_stream()));
+    let mut upstream: UpstreamStream = Box::pin(
+        gaps.observe(response.bytes_stream())
+            .map(|chunk| chunk.map_err(io::Error::other)),
+    );
     let started = tokio::time::Instant::now();
     let first_deadline = positive_duration(first_byte_timeout_seconds).map(|value| started + value);
     let total_deadline = positive_duration(total_timeout_seconds).map(|value| started + value);
@@ -256,7 +266,8 @@ pub async fn translate_responses_to_chat(
     };
     let idle = positive_duration(idle_timeout_seconds);
     let mut buffer = Vec::new();
-    let mut retained = Vec::new();
+    use crate::protocols::responses::passthrough::local_failure;
+    use crate::routing::attempt_policy::{MAX_PRECOMMIT_BYTES, MAX_PRECOMMIT_ITEMS};
     let mut timing = StreamTiming {
         gaps,
         ..StreamTiming::new(observed_from)
@@ -270,25 +281,24 @@ pub async fn translate_responses_to_chat(
             timing.observe_sse(&event);
             match decision {
                 PrecommitDecision::Ignore => {}
-                PrecommitDecision::Retain => {
-                    retained.extend_from_slice(&event);
-                    retained.extend_from_slice(b"\n\n");
-                    if retained.len() > MAX_STREAM_FRAME_BYTES {
-                        return Err(PrecommitFailure {
-                            failure_reason: Some(crate::protocols::responses::PRECOMMIT_BYTE_LIMIT),
-                            status_code: 502,
-                            detail: "upstream Responses precommit output exceeded 1 MiB".into(),
-                        });
-                    }
+                PrecommitDecision::Retain { reasoning } => {
+                    let mut event = event;
+                    event.extend_from_slice(b"\n\n");
+                    retained
+                        .check(
+                            reasoning,
+                            MAX_PRECOMMIT_ITEMS,
+                            retained.len() + event.len(),
+                            MAX_PRECOMMIT_BYTES,
+                        )
+                        .map_err(local_failure)?;
+                    retained.append(event.into()).await.map_err(local_failure)?;
                 }
                 PrecommitDecision::Commit => {
-                    let mut primed = retained;
-                    primed.extend_from_slice(&event);
+                    let mut primed = event;
                     primed.extend_from_slice(b"\n\n");
                     primed.extend_from_slice(&buffer);
-                    let upstream = stream::iter([Ok(Bytes::from(primed))])
-                        .chain(upstream)
-                        .boxed();
+                    let upstream = replay_response_prefix(retained, primed, upstream);
                     return Ok(spawn_translation(
                         status,
                         content_type,
@@ -316,6 +326,9 @@ pub async fn translate_responses_to_chat(
                 detail: "upstream Responses SSE event exceeded 1 MiB before commit".into(),
             });
         }
+        retained
+            .track_partial(buffer.len())
+            .map_err(local_failure)?;
         let next = next_upstream_chunk(&mut upstream, idle, precommit_deadline)
             .await
             .map_err(|detail| PrecommitFailure {
@@ -338,8 +351,8 @@ pub async fn translate_responses_to_chat(
                     timing.observe_sse(&buffer);
                     match decision {
                         PrecommitDecision::Commit => {
-                            retained.extend_from_slice(&buffer);
-                            let upstream = stream::iter([Ok(Bytes::from(retained))]).boxed();
+                            let upstream =
+                                replay_response_prefix(retained, buffer, stream::empty().boxed());
                             return Ok(spawn_translation(
                                 status,
                                 content_type,
@@ -358,7 +371,7 @@ pub async fn translate_responses_to_chat(
                                 timing,
                             ));
                         }
-                        PrecommitDecision::Ignore | PrecommitDecision::Retain => {}
+                        PrecommitDecision::Ignore | PrecommitDecision::Retain { .. } => {}
                     }
                 }
                 return Err(PrecommitFailure {
@@ -630,9 +643,9 @@ async fn next_upstream_chunk<S>(
     stream: &mut S,
     idle_timeout: Option<Duration>,
     total_deadline: Option<tokio::time::Instant>,
-) -> Result<Option<Result<Bytes, reqwest::Error>>, String>
+) -> Result<Option<Result<Bytes, io::Error>>, String>
 where
-    S: Stream<Item = Result<Bytes, reqwest::Error>> + Unpin,
+    S: Stream<Item = Result<Bytes, io::Error>> + Unpin,
 {
     let total_remaining = total_deadline
         .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
@@ -695,7 +708,7 @@ pub(crate) fn next_event_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PrecommitDecision {
     Ignore,
-    Retain,
+    Retain { reasoning: bool },
     Commit,
 }
 
@@ -901,11 +914,11 @@ fn responses_event_has_output(
 
 fn responses_event_precommit_decision(event_type: &str, payload: &Value) -> PrecommitDecision {
     if crate::protocols::responses::events::is_reasoning_progress(event_type, payload) {
-        PrecommitDecision::Retain
+        PrecommitDecision::Retain { reasoning: true }
     } else if responses_event_has_real_output(event_type, payload) {
         PrecommitDecision::Commit
     } else if responses_event_has_nonempty_output(event_type, payload) {
-        PrecommitDecision::Retain
+        PrecommitDecision::Retain { reasoning: false }
     } else {
         PrecommitDecision::Ignore
     }
@@ -1119,7 +1132,27 @@ pub(crate) fn semantic_output_value(protocol: Protocol, value: &Value) -> bool {
 
 // These prefixes are produced by this translation loop, not upstream error
 // payloads (semantic failures have their own explicit outcome).
+fn replay_response_prefix(
+    prefix: crate::runtime::response_buffer::Prefix,
+    first: Vec<u8>,
+    upstream: UpstreamStream,
+) -> UpstreamStream {
+    stream::try_unfold(prefix.into_reader(false), |mut reader| async move {
+        reader
+            .next()
+            .await
+            .map(|chunk| chunk.map(|wire| (wire, reader)))
+            .map_err(|_| io::Error::other("local response replay failed"))
+    })
+    .chain(stream::iter([Ok(first.into())]))
+    .chain(upstream)
+    .boxed()
+}
+
 fn stream_failure_reason(detail: &str) -> &'static str {
+    if detail == "upstream transport error: local response replay failed" {
+        return crate::protocols::responses::PRECOMMIT_RESOURCE;
+    }
     if detail.starts_with("downstream write timeout") {
         "downstream_write_timeout"
     } else if detail == "downstream disconnected" {
@@ -3154,7 +3187,7 @@ mod tests {
     async fn full_output_queue_cannot_outlive_total_timeout() {
         let chunk = Bytes::from_static(b"data: {\"id\":\"audit\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"},\"finish_reason\":null}]}\n\n");
         let upstream =
-            stream::iter((0..64).map(move |_| Ok::<_, reqwest::Error>(chunk.clone()))).boxed();
+            stream::iter((0..64).map(move |_| Ok::<_, io::Error>(chunk.clone()))).boxed();
         let translation = spawn_translation(
             reqwest::StatusCode::OK,
             "text/event-stream".into(),
@@ -3272,14 +3305,14 @@ mod tests {
                 b"data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking\"}"
             )
             .unwrap(),
-            PrecommitDecision::Retain
+            PrecommitDecision::Retain {reasoning:true}
         );
         assert_eq!(
             classify_responses_precommit_event(
                 b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\" \\n\\t\"}"
             )
             .unwrap(),
-            PrecommitDecision::Retain
+            PrecommitDecision::Retain {reasoning:false}
         );
         assert_eq!(
             classify_responses_precommit_event(
@@ -3316,6 +3349,10 @@ mod tests {
         let origin = tokio::time::Instant::now();
         let response = reqwest::get(format!("http://{address}")).await.unwrap();
         let translation = translate_responses_to_chat(
+            crate::runtime::response_buffer::ResponsePool::new(
+                crate::runtime::resources::ResourceGovernor::unconstrained_for_test(),
+            )
+            .prefix("test", "model", "chat"),
             response,
             origin,
             OutputProtocol::Chat,
@@ -3460,6 +3497,10 @@ mod tests {
         )
         .await;
         let translation = translate_responses_to_chat(
+            crate::runtime::response_buffer::ResponsePool::new(
+                crate::runtime::resources::ResourceGovernor::unconstrained_for_test(),
+            )
+            .prefix("test", "model", "chat"),
             response,
             tokio::time::Instant::now(),
             OutputProtocol::Chat,
@@ -3499,6 +3540,10 @@ mod tests {
         )
         .await;
         let translation = translate_responses_to_chat(
+            crate::runtime::response_buffer::ResponsePool::new(
+                crate::runtime::resources::ResourceGovernor::unconstrained_for_test(),
+            )
+            .prefix("test", "model", "chat"),
             response,
             tokio::time::Instant::now(),
             OutputProtocol::Chat,
@@ -3532,6 +3577,10 @@ mod tests {
         )
         .await;
         let failure = match translate_responses_to_chat(
+            crate::runtime::response_buffer::ResponsePool::new(
+                crate::runtime::resources::ResourceGovernor::unconstrained_for_test(),
+            )
+            .prefix("test", "model", "chat"),
             response,
             tokio::time::Instant::now(),
             OutputProtocol::Chat,

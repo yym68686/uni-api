@@ -18,10 +18,12 @@ pub(crate) mod prepare;
 pub(crate) mod route;
 
 use crate::protocols::responses::item_ids::ResponsesItemIdNormalizer;
+use crate::protocols::responses::PRECOMMIT_RESOURCE;
 use crate::protocols::responses::{PRECOMMIT_BYTE_LIMIT, PRECOMMIT_ITEM_LIMIT};
 use crate::routing::timeouts::{earliest_timeout, positive_duration};
 use crate::runtime::context::AppState;
 use crate::runtime::idempotency;
+use crate::runtime::response_buffer::{Prefix, ResponsePool};
 use crate::transport::http::filtered_response_headers;
 use crate::transport::http::json_error;
 use crate::transport::upstream_error::{self, PublicError};
@@ -179,7 +181,7 @@ struct ActiveAttempt {
     mode: StreamMode,
     early_output: Vec<Bytes>,
     buffered: Vec<Bytes>,
-    reasoning_tail: BytesMut,
+    prefix: Option<Prefix>,
     stats: StreamStats,
     terminal: Option<Terminal>,
     precommit_deadline: Option<tokio::time::Instant>,
@@ -243,7 +245,7 @@ impl Coordinator {
                     if !retryable {
                         return Ok(RetryResolution::Final(route.final_message()));
                     }
-                    let plan = match route.next_plan().await {
+                    let plan = match route.budgeted_plan(&state.responses, false).await {
                         Ok(Some(plan)) => plan,
                         Ok(None) => return Ok(RetryResolution::Final(route.final_message())),
                         Err(error) => {
@@ -284,6 +286,7 @@ fn spawn_hedge_attempt(
 ) {
     let attempt_id = plan.attempt_id.clone();
     scheduler.spawn(attempt_id, move |trigger| async move {
+        let trigger = trigger.with_pool(&state.responses);
         match preflight_attempt_with_trigger(&state, plan.clone(), false, Some(&trigger)).await {
             Ok(PreflightResult::Started(active)) => Ok((plan, active)),
             Ok(PreflightResult::Retry(outcome)) => Err((plan, outcome)),
@@ -308,7 +311,7 @@ async fn preflight_native_hedged(
     let max_inflight = route.hedge_slots().max(1);
     let mut scheduler = HedgeScheduler::new(max_inflight);
 
-    let Some(plan) = route.next_plan().await? else {
+    let Some(plan) = route.budgeted_plan(&state.responses, false).await? else {
         return Ok(None);
     };
     spawn_hedge_attempt(&mut scheduler, state.clone(), plan);
@@ -341,8 +344,14 @@ async fn preflight_native_hedged(
                 if !scheduler.is_empty() {
                     route.payload_413.preserve_inflight();
                 }
-                if retryable && scheduler.has_capacity() {
-                    if let Some(next) = route.next_plan().await? {
+                let local = crate::protocols::responses::is_precommit_limit(
+                    outcome["failure_reason"].as_str(),
+                );
+                if retryable && scheduler.has_capacity() && (!local || scheduler.is_empty()) {
+                    if let Some(next) = route
+                        .budgeted_plan(&state.responses, !scheduler.is_empty())
+                        .await?
+                    {
                         spawn_hedge_attempt(&mut scheduler, state.clone(), next);
                     }
                 }
@@ -393,7 +402,7 @@ pub async fn serve_native(
         }
     }
     loop {
-        let plan = match route.next_plan().await {
+        let plan = match route.budgeted_plan(&state.responses, false).await {
             Ok(Some(plan)) => plan,
             Ok(None) => {
                 let status =
@@ -464,7 +473,7 @@ async fn serve_native_nonstream(
     mut idempotency_owner: Option<idempotency::Owner>,
 ) -> Response<Body> {
     loop {
-        let mut plan = match route.next_plan().await {
+        let mut plan = match route.budgeted_plan(&state.responses, false).await {
             Ok(Some(plan)) => plan,
             Ok(None) => {
                 let status =
@@ -971,8 +980,10 @@ async fn preflight_attempt_with_trigger(
                 result = &mut request_future => result
                     .map_err(|error| format!("upstream response headers failed: {error}"))?,
                 _ = tokio::time::sleep_until(first_deadline.expect("checked first deadline")) => {
+                    if !trigger.fire() {
+                        return Err("upstream response headers failed: upstream deadline exceeded".into());
+                    }
                     hedge_triggered = true;
-                    trigger.fire();
                     await_deadline(
                         &mut request_future,
                         earlier_deadline(total_deadline, send_stage_deadline),
@@ -1080,7 +1091,15 @@ async fn preflight_attempt_with_trigger(
         stream,
         early_output: Vec::new(),
         buffered: Vec::new(),
-        reasoning_tail: BytesMut::new(),
+        prefix: Some(state.responses.prefix(
+            plan.provider_name.as_deref().unwrap_or(""),
+            plan.original_model.as_deref().unwrap_or(""),
+            if plan.compaction {
+                "compact"
+            } else {
+                &plan.commit_policy
+            },
+        )),
         stats,
         terminal: None,
         precommit_deadline: (!hedge_triggered).then_some(first_deadline).flatten(),
@@ -1128,9 +1147,17 @@ async fn preflight_attempt_with_trigger(
                 )))
             }
             Ok(None) => {
-                let frames = active.decoder.finish()?;
+                let frames = match active.decoder.finish() {
+                    Ok(frames) => frames,
+                    Err(error) if active.plan.compaction => return Err(error),
+                    Err(_) => {
+                        return Ok(PreflightResult::Retry(
+                            active.precommit_limit_outcome(PRECOMMIT_BYTE_LIMIT),
+                        ))
+                    }
+                };
                 if !frames.is_empty() {
-                    if let Some(result) = process_preflight_frames(&mut active, frames)? {
+                    if let Some(result) = process_preflight_frames(&mut active, frames).await? {
                         return Ok(result);
                     }
                 }
@@ -1147,12 +1174,10 @@ async fn preflight_attempt_with_trigger(
                         .is_some_and(|first| hard_deadline.is_none_or(|hard| first < hard))
                     && !hedge_triggered
                     && error == "upstream deadline exceeded"
+                    && trigger.is_some_and(HedgeTrigger::fire)
                 {
                     hedge_triggered = true;
                     active.precommit_deadline = None;
-                    if let Some(trigger) = trigger {
-                        trigger.fire();
-                    }
                     continue;
                 }
                 return Ok(PreflightResult::Retry(preflight_failure(
@@ -1169,20 +1194,28 @@ async fn preflight_attempt_with_trigger(
         );
         active.stats.observe_upstream(&chunk);
         let processing_started = tokio::time::Instant::now();
-        let frames = active.decoder.feed(&chunk)?;
+        let frames = match active.decoder.feed(&chunk) {
+            Ok(frames) => frames,
+            Err(error) if active.plan.compaction => return Err(error),
+            Err(_) => {
+                return Ok(PreflightResult::Retry(
+                    active.precommit_limit_outcome(PRECOMMIT_BYTE_LIMIT),
+                ))
+            }
+        };
         active.stats.preflight_decode_ms += processing_started.elapsed().as_secs_f64() * 1000.0;
-        if let Some(result) = process_preflight_frames(&mut active, frames)? {
+        if let Some(result) = process_preflight_frames(&mut active, frames).await? {
             return Ok(result);
         }
     }
 }
 
-fn process_preflight_frames(
+async fn process_preflight_frames(
     active: &mut ActiveAttempt,
     frames: Vec<SseFrame>,
 ) -> Result<Option<PreflightResult>, String> {
     let started = tokio::time::Instant::now();
-    let mut result = process_preflight_frames_inner(active, frames);
+    let mut result = process_preflight_frames_inner(active, frames).await;
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     match &mut result {
         Ok(Some(PreflightResult::Started(next))) => next.stats.preflight_process_ms += elapsed_ms,
@@ -1195,7 +1228,7 @@ fn process_preflight_frames(
     result
 }
 
-fn process_preflight_frames_inner(
+async fn process_preflight_frames_inner(
     active: &mut ActiveAttempt,
     frames: Vec<SseFrame>,
 ) -> Result<Option<PreflightResult>, String> {
@@ -1248,22 +1281,16 @@ fn process_preflight_frames_inner(
             active.precommit_keepalive_sent = true;
         }
         if let Some(wire) = processed.wire.filter(|_| !suppress_repeated_keepalive) {
-            if !active.business_committed && !commits_response {
-                if let Some(reason) =
-                    active.precommit_limit(wire.len(), processed.reasoning_progress)
-                {
-                    return Ok(Some(PreflightResult::Retry(
-                        active.precommit_limit_outcome(reason),
-                    )));
-                }
-            }
             if early_keepalive {
                 active.early_output.push(wire);
-            } else {
-                active.buffer_wire(
-                    wire,
-                    processed.reasoning_progress && !active.business_committed,
-                );
+            } else if active.business_committed || commits_response {
+                // The committing event and same-chunk suffix are not part of
+                // the speculative prefix. Deliver them after the prefix.
+                active.buffered.push(wire);
+            } else if let Err(reason) = active.retain(wire, processed.reasoning_progress).await {
+                return Ok(Some(PreflightResult::Retry(
+                    active.precommit_limit_outcome(reason),
+                )));
             }
         }
         if early_keepalive {
@@ -1297,6 +1324,11 @@ fn process_preflight_frames_inner(
             active.business_committed = true;
         }
     }
+    if let Err(reason) = active.track_partial() {
+        return Ok(Some(PreflightResult::Retry(
+            active.precommit_limit_outcome(reason),
+        )));
+    }
     if started {
         Ok(Some(PreflightResult::Started(take_active(active)?)))
     } else {
@@ -1315,7 +1347,7 @@ fn take_active(active: &mut ActiveAttempt) -> Result<ActiveAttempt, String> {
         mode: active.mode,
         early_output: Vec::new(),
         buffered: Vec::new(),
-        reasoning_tail: BytesMut::new(),
+        prefix: None,
         stats: StreamStats::new(&active.plan.attempt_id),
         terminal: None,
         precommit_deadline: active.precommit_deadline,
@@ -1369,7 +1401,12 @@ fn start_public_stream(
         finished: finished.clone(),
     };
     let runtime = ActiveRuntime {
-        output: OutputSink::new(sender, cancellation.clone(), capture),
+        output: OutputSink::new(
+            sender,
+            cancellation.clone(),
+            capture,
+            state.responses.clone(),
+        ),
         finished,
         control_drain,
     };
@@ -1382,6 +1419,8 @@ fn start_public_stream(
 }
 
 struct OutputSink {
+    pool: ResponsePool,
+    replay_failed: bool,
     sender: mpsc::Sender<Result<Bytes, io::Error>>,
     cancellation: CancellationToken,
     downstream_open: bool,
@@ -1399,8 +1438,11 @@ impl OutputSink {
         sender: mpsc::Sender<Result<Bytes, io::Error>>,
         cancellation: CancellationToken,
         capture: Option<crate::runtime::replay::ReplayCapture>,
+        pool: ResponsePool,
     ) -> Self {
         Self {
+            pool,
+            replay_failed: false,
             sender,
             cancellation,
             downstream_open: true,
@@ -1425,6 +1467,9 @@ impl OutputSink {
                     self.sender.send(Ok(segment)),
                 ) => Some(result),
             };
+            if matches!(result, Some(Err(_))) {
+                self.pool.slow_client();
+            }
             if !matches!(result, Some(Ok(Ok(())))) {
                 if self.capture.is_some() {
                     self.downstream_open = false;
@@ -1439,7 +1484,10 @@ impl OutputSink {
     async fn finish(mut self, cacheable: bool, transport_failed: bool) {
         // A transport timeout must not look like a clean HTTP EOF. Preserve the
         // existing semantic-failure protocol and do not invent frames or replay.
-        if transport_failed && self.downstream_open && !self.cancellation.is_cancelled() {
+        if (transport_failed || self.replay_failed)
+            && self.downstream_open
+            && !self.cancellation.is_cancelled()
+        {
             let _ = tokio::time::timeout(
                 downstream_write_timeout(),
                 self.sender.send(Err(io::Error::new(
@@ -1476,20 +1524,14 @@ async fn run_active_attempt(
             .await
             .is_err()
         {
-            complete_disconnect(
-                &state,
-                &mut coordinator,
-                active.plan.attempt_id.clone(),
-                active.status,
-                &mut active.stats,
-            )
-            .await;
+            flush_failed(&state, &mut coordinator, &mut active, &output).await;
             break 'request false;
         }
 
         if let Some(terminal) = active.terminal.take() {
             if !active.business_committed {
                 let outcome = semantic_retry_outcome(&active, terminal);
+                active.prefix.take();
                 match coordinator.retry(&state, &active.plan, outcome).await {
                     Ok(RetryResolution::Active(next)) => {
                         active = next;
@@ -1568,11 +1610,12 @@ async fn run_active_attempt(
                         Ok(frames) => frames,
                         Err(error) => {
                             if !active.business_committed {
+                                active.prefix.take();
                                 match coordinator
                                     .retry(
                                         &state,
                                         &active.plan,
-                                        failure_retry_outcome(&active, "protocol_error", &error),
+                                        active.precommit_limit_outcome(PRECOMMIT_BYTE_LIMIT),
                                     )
                                     .await
                                 {
@@ -1608,6 +1651,7 @@ async fn run_active_attempt(
                     Ok(_) => {
                         let detail = "Responses upstream ended without a terminal response event";
                         if !active.business_committed {
+                            active.prefix.take();
                             match coordinator
                                 .retry(
                                     &state,
@@ -1643,11 +1687,12 @@ async fn run_active_attempt(
                     }
                     Err(error) => {
                         if !active.business_committed {
+                            active.prefix.take();
                             match coordinator
                                 .retry(
                                     &state,
                                     &active.plan,
-                                    failure_retry_outcome(&active, "protocol_error", &error),
+                                    active.precommit_limit_outcome(PRECOMMIT_BYTE_LIMIT),
                                 )
                                 .await
                             {
@@ -1680,6 +1725,7 @@ async fn run_active_attempt(
                 Ok(Some(Err(error))) => {
                     let detail = format!("upstream stream read failed: {error}");
                     if !active.business_committed {
+                        active.prefix.take();
                         match coordinator
                             .retry(
                                 &state,
@@ -1715,6 +1761,7 @@ async fn run_active_attempt(
                 }
                 Err(error) => {
                     if !active.business_committed {
+                        active.prefix.take();
                         match coordinator
                             .retry(
                                 &state,
@@ -1756,6 +1803,7 @@ async fn run_active_attempt(
                 ActiveFrameResult::Continue => {}
                 ActiveFrameResult::Done(cacheable) => break 'request cacheable,
                 ActiveFrameResult::Retry(outcome) => {
+                    active.prefix.take();
                     match coordinator.retry(&state, &active.plan, outcome).await {
                         Ok(RetryResolution::Active(next)) => {
                             active = next;
@@ -2276,15 +2324,51 @@ async fn flush_initial_output(
     active: &mut ActiveAttempt,
     output: &mut OutputSink,
 ) -> Result<(), ()> {
-    let mut wires = std::mem::take(&mut active.early_output);
-    if active.business_committed {
-        wires.extend(active.take_buffered());
+    for wire in std::mem::take(&mut active.early_output) {
+        active.stats.observe_wire(&wire);
+        output.send_wire(wire).await?;
     }
-    for wire in wires {
+    if !active.business_committed {
+        return Ok(());
+    }
+    if let Some(prefix) = active.prefix.take() {
+        active.stats.normalized_events += active.processor.priming.discarded() as u64;
+        let mut reader = prefix.into_reader(active.processor.priming.matched());
+        while let Some(wire) = reader.next().await.map_err(|_| {
+            output.replay_failed = true;
+        })? {
+            active.stats.observe_wire(&wire);
+            output.send_wire(wire).await?;
+        }
+    }
+    for wire in std::mem::take(&mut active.buffered) {
         active.stats.observe_wire(&wire);
         output.send_wire(wire).await?;
     }
     Ok(())
+}
+
+async fn flush_failed(
+    state: &AppState,
+    coordinator: &mut Coordinator,
+    active: &mut ActiveAttempt,
+    output: &OutputSink,
+) {
+    if output.replay_failed {
+        let mut outcome = active.precommit_limit_outcome(PRECOMMIT_RESOURCE);
+        outcome["committed"] = true.into();
+        outcome["detail"] = "Response prefix read failed".into();
+        coordinator.complete(state, &outcome).await;
+    } else {
+        complete_disconnect(
+            state,
+            coordinator,
+            active.plan.attempt_id.clone(),
+            active.status,
+            &mut active.stats,
+        )
+        .await;
+    }
 }
 
 impl ActiveAttempt {
@@ -2296,59 +2380,58 @@ impl ActiveAttempt {
             && !self.plan.compaction
             && precommit_semantic_guard(&self.plan)
             && self.plan.engine.eq_ignore_ascii_case("codex"))
-        .then_some(self.buffered.len());
+        .then_some(self.prefix.as_ref().map_or(0, Prefix::events));
         self.processor
             .process_buffered(frame, &mut self.stats, slot)
     }
 
-    fn take_buffered(&mut self) -> Vec<Bytes> {
-        self.finish_reasoning_run();
-        let mut wires = std::mem::take(&mut self.buffered);
-        self.stats.normalized_events += self.processor.priming.strip_placeholder(&mut wires) as u64;
-        wires
+    fn track_partial(&mut self) -> Result<(), &'static str> {
+        if !self.business_committed {
+            if let Some(prefix) = self.prefix.as_mut() {
+                prefix.track_partial(self.decoder.buffer.len())?;
+            }
+        }
+        Ok(())
     }
 
     fn buffered_bytes(&self) -> usize {
-        self.buffered.iter().map(Bytes::len).sum::<usize>() + self.reasoning_tail.len()
+        self.prefix.as_ref().map_or(0, Prefix::len)
+            + self.buffered.iter().map(Bytes::len).sum::<usize>()
     }
 
-    fn precommit_limit(&self, bytes: usize, reasoning: bool) -> Option<&'static str> {
-        let other_slots =
-            self.buffered.len() + usize::from(!reasoning && !self.reasoning_tail.is_empty());
-        if other_slots >= self.plan.max_precommit_items {
-            Some(PRECOMMIT_ITEM_LIMIT)
-        } else if self.buffered_bytes().saturating_add(bytes) > self.plan.max_precommit_bytes {
-            Some(PRECOMMIT_BYTE_LIMIT)
-        } else {
-            None
+    async fn retain(&mut self, wire: Bytes, reasoning: bool) -> Result<(), &'static str> {
+        let prefix = self.prefix.as_mut().expect("prefix before commit");
+        let slot = prefix.events();
+        let end = prefix.len().saturating_add(wire.len());
+        prefix.check(
+            reasoning,
+            self.plan.max_precommit_items,
+            end,
+            self.plan.max_precommit_bytes,
+        )?;
+        if self.processor.priming.discard_candidate(slot) {
+            prefix.mark(prefix.len()..end);
         }
+        prefix.append(wire).await
     }
 
     fn precommit_limit_outcome(&self, reason: &'static str) -> Value {
-        let mut outcome = failure_retry_outcome(
-            self,
-            "protocol_error",
-            "Responses upstream precommit buffer limit exceeded",
-        );
+        let mut outcome = if reason == PRECOMMIT_RESOURCE {
+            preflight_failure(
+                self,
+                "protocol_error",
+                503,
+                "Local response buffer unavailable",
+            )
+        } else {
+            failure_retry_outcome(
+                self,
+                "protocol_error",
+                "Responses upstream precommit buffer limit exceeded",
+            )
+        };
         outcome["failure_reason"] = reason.into();
         outcome
-    }
-
-    fn finish_reasoning_run(&mut self) {
-        if !self.reasoning_tail.is_empty() {
-            self.buffered.push(self.reasoning_tail.split().freeze());
-        }
-    }
-
-    fn buffer_wire(&mut self, wire: Bytes, reasoning: bool) {
-        // One bounded byte buffer for consecutive reasoning frames, independent
-        // of how finely an upstream tokenizes its summary.
-        if reasoning {
-            self.reasoning_tail.extend_from_slice(&wire);
-        } else {
-            self.finish_reasoning_run();
-            self.buffered.push(wire);
-        }
     }
 }
 
@@ -2535,14 +2618,17 @@ async fn process_active_frames(
             }
             if let Some(wire) = processed.wire {
                 if processed.hold {
-                    if active.precommit_limit(wire.len(), false).is_some() {
-                        return ActiveFrameResult::Retry(failure_retry_outcome(
-                            active,
-                            "protocol_error",
-                            "compaction_invalid_output: held event limit exceeded",
-                        ));
+                    if let Err(reason) = active.retain(wire, false).await {
+                        return ActiveFrameResult::Retry(if reason == PRECOMMIT_RESOURCE {
+                            active.precommit_limit_outcome(reason)
+                        } else {
+                            failure_retry_outcome(
+                                active,
+                                "protocol_error",
+                                "compaction_invalid_output: held event limit exceeded",
+                            )
+                        });
                     }
-                    active.buffered.push(wire);
                 } else {
                     active.stats.observe_wire(&wire);
                     if output.send_wire(wire).await.is_err() {
@@ -2568,14 +2654,7 @@ async fn process_active_frames(
                     return ActiveFrameResult::Done(false);
                 }
                 if flush_initial_output(active, output).await.is_err() {
-                    complete_disconnect(
-                        state,
-                        coordinator,
-                        active.plan.attempt_id.clone(),
-                        active.status,
-                        &mut active.stats,
-                    )
-                    .await;
+                    flush_failed(state, coordinator, active, output).await;
                     return ActiveFrameResult::Done(false);
                 }
                 finish_terminal(
@@ -2631,15 +2710,10 @@ async fn process_active_frames(
                     .await;
                     return ActiveFrameResult::Done(false);
                 }
-            } else {
-                if !processed.commits {
-                    if let Some(reason) =
-                        active.precommit_limit(wire.len(), processed.reasoning_progress)
-                    {
-                        return ActiveFrameResult::Retry(active.precommit_limit_outcome(reason));
-                    }
-                }
-                active.buffer_wire(wire, processed.reasoning_progress);
+            } else if processed.commits {
+                active.buffered.push(wire);
+            } else if let Err(reason) = active.retain(wire, processed.reasoning_progress).await {
+                return ActiveFrameResult::Retry(active.precommit_limit_outcome(reason));
             }
         }
 
@@ -2650,19 +2724,9 @@ async fn process_active_frames(
             if coordinator.commit(state, &observation).await.is_err() {
                 return ActiveFrameResult::Done(false);
             }
-            for wire in active.take_buffered() {
-                active.stats.observe_wire(&wire);
-                if output.send_wire(wire).await.is_err() {
-                    complete_disconnect(
-                        state,
-                        coordinator,
-                        active.plan.attempt_id.clone(),
-                        active.status,
-                        &mut active.stats,
-                    )
-                    .await;
-                    return ActiveFrameResult::Done(false);
-                }
+            if flush_initial_output(active, output).await.is_err() {
+                flush_failed(state, coordinator, active, output).await;
+                return ActiveFrameResult::Done(false);
             }
         }
         if let Some(terminal) = processed.terminal {
@@ -2679,7 +2743,10 @@ async fn process_active_frames(
             return ActiveFrameResult::Done(true);
         }
     }
-    ActiveFrameResult::Continue
+    match active.track_partial() {
+        Ok(()) => ActiveFrameResult::Continue,
+        Err(reason) => ActiveFrameResult::Retry(active.precommit_limit_outcome(reason)),
+    }
 }
 
 async fn finish_terminal(
@@ -3007,6 +3074,23 @@ mod tests {
     use super::*;
     use crate::protocols::responses::processor::declared_event_bytes;
 
+    fn test_pool() -> ResponsePool {
+        ResponsePool::new(crate::runtime::resources::ResourceGovernor::unconstrained_for_test())
+    }
+    async fn test_bytes(mut active: ActiveAttempt) -> Vec<u8> {
+        let mut reader = active
+            .prefix
+            .take()
+            .unwrap()
+            .into_reader(active.processor.priming.matched());
+        let mut bytes = Vec::new();
+        while let Some(wire) = reader.next().await.unwrap() {
+            bytes.extend_from_slice(&wire);
+        }
+        bytes.extend_from_slice(&active.buffered.concat());
+        bytes
+    }
+
     fn test_active(engine: &str) -> ActiveAttempt {
         let plan = Plan {
             passive: Default::default(),
@@ -3050,7 +3134,7 @@ mod tests {
             stream: Box::pin(futures_util::stream::empty()),
             early_output: Vec::new(),
             buffered: Vec::new(),
-            reasoning_tail: BytesMut::new(),
+            prefix: Some(test_pool().prefix("test", "test", "stream")),
             stats: StreamStats::default(),
             terminal: None,
             precommit_deadline: None,
@@ -3061,21 +3145,33 @@ mod tests {
         }
     }
 
-    #[test]
-    fn consecutive_reasoning_shares_an_item_but_not_a_byte_allowance() {
+    #[tokio::test]
+    async fn consecutive_reasoning_shares_an_item_but_not_a_byte_allowance() {
         let mut active = test_active("gpt");
         active.plan.max_precommit_items = 2;
         active.plan.max_precommit_bytes = 6;
-        active.buffer_wire(Bytes::from_static(b"id"), false);
+        active
+            .retain(Bytes::from_static(b"id"), false)
+            .await
+            .unwrap();
         for _ in 0..2 {
-            assert_eq!(active.precommit_limit(2, true), None);
-            active.buffer_wire(Bytes::from_static(b"xx"), true);
+            active
+                .retain(Bytes::from_static(b"xx"), true)
+                .await
+                .unwrap();
         }
-        assert_eq!(active.precommit_limit(1, true), Some(PRECOMMIT_BYTE_LIMIT));
-        assert_eq!(active.precommit_limit(0, false), Some(PRECOMMIT_ITEM_LIMIT));
-        active.finish_reasoning_run();
-        assert_eq!(active.buffered.len(), 2);
-        assert_eq!(active.buffered.concat(), b"idxxxx");
+        assert_eq!(
+            active
+                .retain(Bytes::from_static(b"x"), true)
+                .await
+                .unwrap_err(),
+            PRECOMMIT_BYTE_LIMIT
+        );
+        assert_eq!(
+            active.retain(Bytes::new(), false).await.unwrap_err(),
+            PRECOMMIT_ITEM_LIMIT
+        );
+        assert_eq!(test_bytes(active).await, b"idxxxx");
     }
 
     #[tokio::test]
@@ -3085,7 +3181,7 @@ mod tests {
             .send(Ok(Bytes::from_static(b"occupied")))
             .await
             .unwrap();
-        let mut output = OutputSink::new(sender, CancellationToken::new(), None);
+        let mut output = OutputSink::new(sender, CancellationToken::new(), None, test_pool());
         let release = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(60)).await;
             assert_eq!(receiver.recv().await.unwrap().unwrap(), "occupied");
@@ -3350,8 +3446,8 @@ mod tests {
         assert!(String::from_utf8_lossy(&second).contains("ctc_abc"));
     }
 
-    #[test]
-    fn access_programs_is_checked_before_any_stream_output() {
+    #[tokio::test]
+    async fn access_programs_is_checked_before_any_stream_output() {
         let created = b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"access_programs\":{}}}\n\n";
         let next = b"event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"access_programs\":{\"cyber\":\"standard\"}}}\n\n";
         let mut guarded = test_active("codex");
@@ -3365,13 +3461,15 @@ mod tests {
             });
         let comments = guarded.decoder.feed(b": heartbeat\n\n").unwrap();
         assert!(process_preflight_frames(&mut guarded, comments)
+            .await
             .unwrap()
             .is_none());
         let (head, tail) = created.split_at(created.len() - 1);
         assert!(guarded.decoder.feed(head).unwrap().is_empty());
         let frames = guarded.decoder.feed(&[tail, next].concat()).unwrap();
-        let Some(PreflightResult::Retry(outcome)) =
-            process_preflight_frames(&mut guarded, frames).unwrap()
+        let Some(PreflightResult::Retry(outcome)) = process_preflight_frames(&mut guarded, frames)
+            .await
+            .unwrap()
         else {
             panic!("later SSE data must not override the first event");
         };
@@ -3382,7 +3480,9 @@ mod tests {
         let mut disabled = test_active("codex");
         let frames = disabled.decoder.feed(created).unwrap();
         assert!(matches!(
-            process_preflight_frames(&mut disabled, frames).unwrap(),
+            process_preflight_frames(&mut disabled, frames)
+                .await
+                .unwrap(),
             Some(PreflightResult::Started(_))
         ));
 
@@ -3396,11 +3496,16 @@ mod tests {
             .feed(&[nonempty.as_bytes(), created].concat())
             .unwrap();
         let Some(PreflightResult::Started(accepted)) =
-            process_preflight_frames(&mut accepted, frames).unwrap()
+            process_preflight_frames(&mut accepted, frames)
+                .await
+                .unwrap()
         else {
             panic!("a valid first SSE event must pass");
         };
-        assert_eq!(accepted.buffered, [nonempty.into_bytes(), created.to_vec()]);
+        assert_eq!(
+            test_bytes(accepted).await,
+            [nonempty.into_bytes(), created.to_vec()].concat()
+        );
     }
 
     #[test]
@@ -3456,8 +3561,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn codex_discards_only_abandoned_priming_before_real_output() {
+    #[tokio::test]
+    async fn codex_discards_only_abandoned_priming_before_real_output() {
         let prefix = vec![
             json!({"type":"response.created","response":{"id":"resp_ka_123","status":"in_progress"}}),
             json!({"type":"response.in_progress","response":{"id":"resp_ka_123"}}),
@@ -3470,7 +3575,7 @@ mod tests {
             json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_real","encrypted_content":"opaque","summary":[]}}),
             json!({"type":"response.output_item.added","output_index":1,"item":{"type":"custom_tool_call","id":"ctc_real","name":"exec","call_id":"call_test"}}),
         ];
-        let check = |events: &[Value], removed: &[usize], comments: &[usize]| {
+        async fn check(events: &[Value], removed: &[usize], comments: &[usize]) {
             let mut active = test_active("codex");
             let mut expected = Vec::new();
             let mut input = Vec::new();
@@ -3487,24 +3592,24 @@ mod tests {
                 }
             }
             let frames = active.decoder.feed(&input).unwrap();
-            let Some(PreflightResult::Started(mut active)) =
-                process_preflight_frames(&mut active, frames).unwrap()
+            let Some(PreflightResult::Started(active)) =
+                process_preflight_frames(&mut active, frames).await.unwrap()
             else {
                 panic!("expected a live stream");
             };
             assert!(active.business_committed);
             assert_eq!(active.early_output.len(), 1);
-            assert_eq!(active.take_buffered().concat(), expected);
-            assert_eq!(active.stats.normalized_events, removed.len() as u64);
-        };
-        check(&prefix, &[2, 3, 4, 5], &[]);
-        check(&prefix, &[2, 3, 4, 5], &[1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(active.processor.priming.discarded(), removed.len());
+            assert_eq!(test_bytes(active).await, expected);
+        }
+        check(&prefix, &[2, 3, 4, 5], &[]).await;
+        check(&prefix, &[2, 3, 4, 5], &[1, 2, 3, 4, 5, 6, 7]).await;
         let mut direct = prefix.clone();
         direct.drain(7..9);
         direct.remove(5);
         direct[6]["output_index"] = json!(0);
-        check(&direct, &[2, 3, 4], &[]);
-        check(&direct, &[2, 3, 4], &[5, 5, 5]);
+        check(&direct, &[2, 3, 4], &[]).await;
+        check(&direct, &[2, 3, 4], &[5, 5, 5]).await;
         let mut parked = direct.clone();
         parked[0]["response"]["id"] = json!("resp_normal");
         parked[1] = json!({"type":"response.queued","response":{"id":"resp_normal"}});
@@ -3513,20 +3618,20 @@ mod tests {
             event["output_index"] = json!(900);
         }
         parked.insert(2, json!({"type":"response.audio.done"}));
-        check(&parked, &[3, 4, 5], &[5, 6, 6]);
+        check(&parked, &[3, 4, 5], &[5, 6, 6]).await;
         parked[5]["output_index"] = json!(0);
-        check(&parked, &[], &[6]);
+        check(&parked, &[], &[6]).await;
         let mut mixed = direct.clone();
         mixed.insert(
             5,
             json!({"type":"response.queued","response":{"id":"resp_ka_123"}}),
         );
         mixed.insert(6, json!({"type":"response.audio.done"}));
-        check(&mixed, &[2, 3, 4], &[5, 5, 5, 6]);
+        check(&mixed, &[2, 3, 4], &[5, 5, 5, 6]).await;
         mixed.insert(3, json!({"type":"response.metadata","metadata":{}}));
-        check(&mixed, &[2, 4, 5], &[1, 3, 5]);
+        check(&mixed, &[2, 4, 5], &[1, 3, 5]).await;
         mixed.insert(6, json!({"type":"response.output_text.delta","item_id":"msg_prime","output_index":0,"content_index":0,"delta":"real"}));
-        check(&mixed, &[], &[5]);
+        check(&mixed, &[], &[5]).await;
         for (i, field, value) in [
             (0, "response", json!({"id":"resp_normal"})),
             (3, "item_id", json!("msg_unrelated")),
@@ -3537,16 +3642,16 @@ mod tests {
         ] {
             let mut variant = prefix.clone();
             variant[i][field] = value;
-            check(&variant, &[], &[]);
-            check(&variant, &[], &[3, 5]);
+            check(&variant, &[], &[]).await;
+            check(&variant, &[], &[3, 5]).await;
         }
         let mut finished = prefix;
         finished.insert(5,json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_prime","content":[]}}));
-        check(&finished, &[], &[5]);
+        check(&finished, &[], &[5]).await;
     }
 
-    #[test]
-    fn codex_whitespace_priming_does_not_commit_before_rate_limit_failure() {
+    #[tokio::test]
+    async fn codex_whitespace_priming_does_not_commit_before_rate_limit_failure() {
         let mut active = test_active("codex");
         let frames = active
             .decoder
@@ -3561,6 +3666,7 @@ mod tests {
             .unwrap();
 
         let PreflightResult::Started(mut active) = process_preflight_frames(&mut active, frames)
+            .await
             .unwrap()
             .unwrap()
         else {
@@ -3574,8 +3680,8 @@ mod tests {
         assert!(!active.business_committed);
     }
 
-    #[test]
-    fn gpt_preflight_keeps_created_private_until_substantive_output() {
+    #[tokio::test]
+    async fn gpt_preflight_keeps_created_private_until_substantive_output() {
         let mut active = test_active("gpt");
         let frames = active
             .decoder
@@ -3584,17 +3690,28 @@ mod tests {
             )
             .unwrap();
         assert!(process_preflight_frames(&mut active, frames)
+            .await
             .unwrap()
             .is_none());
         assert!(!active.business_committed);
         assert!(active.early_output.is_empty());
-        assert_eq!(active.buffered.len(), 1);
-        assert!(active.buffered[0].starts_with(b"event: response.created\n"));
-        assert!(!active.buffered[0].starts_with(b"event: keepalive\n"));
+        assert_eq!(active.prefix.as_ref().unwrap().events(), 1);
+        assert!(active
+            .prefix
+            .as_ref()
+            .unwrap()
+            .test_start()
+            .starts_with(b"event: response.created\n"));
+        assert!(!active
+            .prefix
+            .as_ref()
+            .unwrap()
+            .test_start()
+            .starts_with(b"event: keepalive\n"));
     }
 
-    #[test]
-    fn gpt_preflight_keeps_every_frame_after_commit_in_the_same_chunk() {
+    #[tokio::test]
+    async fn gpt_preflight_keeps_every_frame_after_commit_in_the_same_chunk() {
         let mut active = test_active("gpt");
         let frames = active
             .decoder
@@ -3606,6 +3723,7 @@ mod tests {
             )
             .unwrap();
         let PreflightResult::Started(active) = process_preflight_frames(&mut active, frames)
+            .await
             .unwrap()
             .unwrap()
         else {
@@ -3614,15 +3732,20 @@ mod tests {
         assert!(active.business_committed);
         assert!(matches!(active.terminal, Some(Terminal::Completed)));
         assert_eq!(
-            active.buffered.len(),
+            active.prefix.as_ref().unwrap().events() + active.buffered.len(),
             4,
             "transparent response.created + three following frames"
         );
-        assert!(active.buffered[0].starts_with(b"event: response.created\n"));
+        assert!(active
+            .prefix
+            .as_ref()
+            .unwrap()
+            .test_start()
+            .starts_with(b"event: response.created\n"));
     }
 
-    #[test]
-    fn gpt_failure_after_response_created_remains_retryable() {
+    #[tokio::test]
+    async fn gpt_failure_after_response_created_remains_retryable() {
         let mut active = test_active("gpt");
         let frames = active
             .decoder
@@ -3632,6 +3755,7 @@ mod tests {
             )
             .unwrap();
         let PreflightResult::Retry(outcome) = process_preflight_frames(&mut active, frames)
+            .await
             .unwrap()
             .unwrap()
         else {
@@ -3639,17 +3763,23 @@ mod tests {
         };
         assert_eq!(outcome["committed"], false);
         assert!(!active.business_committed);
-        assert_eq!(active.buffered.len(), 1);
-        assert!(active.buffered[0].starts_with(b"event: response.created\n"));
+        assert_eq!(active.prefix.as_ref().unwrap().events(), 1);
+        assert!(active
+            .prefix
+            .as_ref()
+            .unwrap()
+            .test_start()
+            .starts_with(b"event: response.created\n"));
     }
 
-    #[test]
-    fn codex_response_created_starts_http_without_committing_business_output() {
+    #[tokio::test]
+    async fn codex_response_created_starts_http_without_committing_business_output() {
         let mut active = test_active("codex");
         let frames = active.decoder.feed(
             b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\n\n",
         ).unwrap();
         let PreflightResult::Started(active) = process_preflight_frames(&mut active, frames)
+            .await
             .unwrap()
             .unwrap()
         else {
@@ -3663,14 +3793,19 @@ mod tests {
                 b"event: keepalive\ndata: {\"type\":\"keepalive\",\"sequence_number\":0}\n\n",
             )]
         );
-        assert_eq!(active.buffered.len(), 1);
-        assert!(active.buffered[0].starts_with(b"event: response.created\n"));
+        assert_eq!(active.prefix.as_ref().unwrap().events(), 1);
+        assert!(active
+            .prefix
+            .as_ref()
+            .unwrap()
+            .test_start()
+            .starts_with(b"event: response.created\n"));
         assert!(active.stats.first_output_ms.is_none());
         assert!(active.stats.first_text_ms.is_none());
     }
 
-    #[test]
-    fn codex_response_created_and_output_flush_heartbeat_before_business_events() {
+    #[tokio::test]
+    async fn codex_response_created_and_output_flush_heartbeat_before_business_events() {
         let mut active = test_active("codex");
         let frames = active
             .decoder
@@ -3680,6 +3815,7 @@ mod tests {
             )
             .unwrap();
         let PreflightResult::Started(active) = process_preflight_frames(&mut active, frames)
+            .await
             .unwrap()
             .unwrap()
         else {
@@ -3688,12 +3824,20 @@ mod tests {
         assert!(active.business_committed);
         assert_eq!(active.early_output.len(), 1);
         assert!(active.early_output[0].starts_with(b"event: keepalive\n"));
-        assert_eq!(active.buffered.len(), 2);
-        assert!(active.buffered[0].starts_with(b"event: response.created\n"));
+        assert_eq!(
+            active.prefix.as_ref().unwrap().events() + active.buffered.len(),
+            2
+        );
+        assert!(active
+            .prefix
+            .as_ref()
+            .unwrap()
+            .test_start()
+            .starts_with(b"event: response.created\n"));
     }
 
-    #[test]
-    fn committing_frame_may_exceed_structural_precommit_byte_limit() {
+    #[tokio::test]
+    async fn committing_frame_may_exceed_structural_precommit_byte_limit() {
         let mut active = test_active("codex");
         active.plan.max_precommit_bytes = 64;
         let frames = active
@@ -3703,6 +3847,7 @@ mod tests {
             )
             .unwrap();
         let PreflightResult::Started(active) = process_preflight_frames(&mut active, frames)
+            .await
             .unwrap()
             .unwrap()
         else {
@@ -3713,8 +3858,8 @@ mod tests {
         assert!(active.buffered[0].len() > active.plan.max_precommit_bytes);
     }
 
-    #[test]
-    fn codex_heartbeat_does_not_bypass_same_chunk_precommit_limits() {
+    #[tokio::test]
+    async fn codex_heartbeat_does_not_bypass_same_chunk_precommit_limits() {
         for (items, bytes, expected) in [
             (1, 4096, PRECOMMIT_ITEM_LIMIT),
             (128, 128, PRECOMMIT_BYTE_LIMIT),
@@ -3731,6 +3876,7 @@ mod tests {
                 )
                 .unwrap();
             let PreflightResult::Retry(outcome) = process_preflight_frames(&mut active, frames)
+                .await
                 .unwrap()
                 .unwrap()
             else {
@@ -3743,8 +3889,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn codex_keepalive_starts_http_but_keeps_semantic_failure_retryable() {
+    #[tokio::test]
+    async fn codex_keepalive_starts_http_but_keeps_semantic_failure_retryable() {
         let mut active = test_active("codex");
         let frames = active
             .decoder
@@ -3755,6 +3901,7 @@ mod tests {
             )
             .unwrap();
         let PreflightResult::Started(active) = process_preflight_frames(&mut active, frames)
+            .await
             .unwrap()
             .unwrap()
         else {
@@ -3762,7 +3909,11 @@ mod tests {
         };
         assert!(!active.business_committed);
         assert_eq!(active.early_output.len(), 1);
-        assert_eq!(active.buffered.len(), 1, "response.created remains private");
+        assert_eq!(
+            active.prefix.as_ref().unwrap().events(),
+            1,
+            "response.created remains private"
+        );
         assert!(matches!(
             active.terminal,
             Some(Terminal::SemanticFailure { .. })

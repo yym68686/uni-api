@@ -24,8 +24,8 @@ def serve(self):
                           'model': body['model'], 'content': [{'type': 'text', 'text': 'OK'}],
                           'stop_reason': 'end_turn', 'usage': {'input_tokens': 1, 'output_tokens': 1}}).encode()
     else:
-        progress = event('response.in_progress', response={'padding': 'x' * 262144}) * 33 if (
-            self.server.overflow == 'byte') else event('response.in_progress', response={}) * 140
+        progress = event('response.in_progress', response={'padding': 'x' * 262144}) * 65 if (
+            self.server.overflow == 'byte') else event('response.in_progress', response={}) * 4100
         self.server.overflow = False
         response = {'id': 'resp_first', 'status': 'in_progress', 'output': []}
         mime = 'text/event-stream'

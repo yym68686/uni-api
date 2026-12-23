@@ -45,6 +45,7 @@ pub(crate) struct ParsedSseFrame {
 }
 
 pub(crate) struct SseDecoder {
+    pub(crate) preserve_empty: bool,
     pub(crate) buffer: BytesMut,
     pub(crate) scan_from: usize,
     pub(crate) max_event_bytes: usize,
@@ -53,6 +54,7 @@ pub(crate) struct SseDecoder {
 impl SseDecoder {
     pub(crate) fn new(max_event_bytes: usize) -> Self {
         Self {
+            preserve_empty: false,
             buffer: BytesMut::new(),
             scan_from: 0,
             max_event_bytes: if max_event_bytes == 0 {
@@ -91,7 +93,8 @@ impl SseDecoder {
                 }
                 let wire = self.buffer.split_to(end + delimiter_len).freeze();
                 self.scan_from = 0;
-                if wire[..end].iter().all(|byte| byte.is_ascii_whitespace()) {
+                if !self.preserve_empty && wire[..end].iter().all(|byte| byte.is_ascii_whitespace())
+                {
                     continue;
                 }
                 frames.push(SseFrame {

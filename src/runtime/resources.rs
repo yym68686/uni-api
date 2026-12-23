@@ -405,6 +405,48 @@ impl ResourceGovernor {
     ) -> Result<(ResourceWait, MemoryReservation), CapacityFailure> {
         let started = Instant::now();
         loop {
+            if let Some(reservation) = self.try_memory(category, additional_bytes) {
+                return Ok((
+                    ResourceWait {
+                        waited: started.elapsed(),
+                    },
+                    reservation,
+                ));
+            }
+            if started.elapsed() >= self.inner.wait_timeout {
+                return Err(CapacityFailure {
+                    resource: ResourceKind::Memory,
+                    waited: started.elapsed(),
+                });
+            }
+            tokio::time::sleep(self.inner.sample_interval).await;
+        }
+    }
+
+    // Never wait for request admission while holding an upstream stream.
+    pub(crate) fn try_response_memory(&self, bytes: u64) -> Option<MemoryReservation> {
+        self.try_memory(SharedMemoryCategory::ResponseBuffer, bytes)
+    }
+
+    pub(crate) fn response_budget(&self) -> u64 {
+        cgroup_memory()
+            .map(|(_, limit)| memory_soft_limit(&self.inner, limit) / 6)
+            .unwrap_or(self.inner.memory_fallback_budget_bytes / 3)
+            .clamp(64 * 1024, 300 * 1024 * 1024)
+    }
+
+    pub(crate) fn pressured(&self) -> bool {
+        self.global_rejection().is_some()
+    }
+
+    fn try_memory(
+        &self,
+        category: SharedMemoryCategory,
+        additional_bytes: u64,
+    ) -> Option<MemoryReservation> {
+        // Contention on the process counter does not mean we ran out of
+        // memory. Refresh headroom before retrying a lost compare-exchange.
+        for _ in 0..3 {
             let reserved = self.inner.reserved_memory_bytes.load(Ordering::Acquire);
             let memory = cgroup_memory();
             let maximum_total = memory
@@ -444,52 +486,45 @@ impl ResourceGovernor {
                         Ordering::Acquire,
                     )
                     .is_ok();
-            let shared_claimed = local_claimed
-                && self
-                    .inner
-                    .shared_memory_ledger
-                    .as_ref()
-                    .is_none_or(|ledger| {
-                        ledger
-                            .try_reserve(category, additional_bytes, || {
-                                cgroup_memory()
-                                    .map(|(current, limit)| {
-                                        (
-                                            memory_soft_limit(&self.inner, limit)
-                                                .saturating_sub(current),
-                                            true,
-                                        )
-                                    })
-                                    .unwrap_or((self.inner.memory_fallback_budget_bytes, false))
-                            })
-                            .unwrap_or(false)
-                    });
+            if !available {
+                return None;
+            }
+            if !local_claimed {
+                continue;
+            }
+            let shared_claimed = self
+                .inner
+                .shared_memory_ledger
+                .as_ref()
+                .is_none_or(|ledger| {
+                    ledger
+                        .try_reserve(category, additional_bytes, || {
+                            cgroup_memory()
+                                .map(|(current, limit)| {
+                                    (
+                                        memory_soft_limit(&self.inner, limit)
+                                            .saturating_sub(current),
+                                        true,
+                                    )
+                                })
+                                .unwrap_or((self.inner.memory_fallback_budget_bytes, false))
+                        })
+                        .unwrap_or(false)
+                });
             if shared_claimed {
-                return Ok((
-                    ResourceWait {
-                        waited: started.elapsed(),
-                    },
-                    MemoryReservation {
-                        inner: self.inner.clone(),
-                        bytes: additional_bytes,
-                        category,
-                        materialized_bytes: 0,
-                    },
-                ));
-            }
-            if local_claimed {
-                self.inner
-                    .reserved_memory_bytes
-                    .fetch_sub(additional_bytes, Ordering::AcqRel);
-            }
-            if started.elapsed() >= self.inner.wait_timeout {
-                return Err(CapacityFailure {
-                    resource: ResourceKind::Memory,
-                    waited: started.elapsed(),
+                return Some(MemoryReservation {
+                    inner: self.inner.clone(),
+                    bytes: additional_bytes,
+                    category,
+                    materialized_bytes: 0,
                 });
             }
-            tokio::time::sleep(self.inner.sample_interval).await;
+            self.inner
+                .reserved_memory_bytes
+                .fetch_sub(additional_bytes, Ordering::AcqRel);
+            return None;
         }
+        None
     }
 
     pub fn local_capacity(

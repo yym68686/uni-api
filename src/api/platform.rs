@@ -183,6 +183,7 @@ pub async fn handle(
                     "api_key_count": api_keys,
                     "provider_count": providers,
                     "model_count": models,
+                    "response_buffers":details.get("response_buffers").cloned().unwrap_or(Value::Null),
                     "resource_governor":details.get("resource_governor").cloned().unwrap_or(Value::Null),
                     "idempotency":details.get("idempotency").cloned().unwrap_or(Value::Null),
                     "upstream_http_clients":details.get("upstream_http_clients").cloned().unwrap_or(Value::Null),

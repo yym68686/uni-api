@@ -6,8 +6,11 @@ use crate::routing::timeouts::{
 };
 use std::time::Duration;
 
-pub(crate) const MAX_PRECOMMIT_ITEMS: usize = 128;
-pub(crate) const MAX_PRECOMMIT_BYTES: usize = 8 * 1024 * 1024 + 128 * 266;
+pub(crate) const MAX_PRECOMMIT_ITEMS: usize = 4096;
+pub(crate) const MAX_PRECOMMIT_BYTES: usize = 16 * 1024 * 1024;
+// Compact responses have a separate, stricter validation contract.
+pub(crate) const COMPACTION_ITEMS: usize = 128;
+pub(crate) const COMPACTION_BYTES: usize = 8 * 1024 * 1024 + 128 * 266;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ResponseStreamPolicy {

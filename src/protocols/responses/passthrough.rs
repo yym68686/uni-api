@@ -8,11 +8,12 @@ use crate::observability::{stream::StreamStats, usage::FactUsage};
 use crate::protocols::provider_stream::{PrecommitFailure, StreamOutcome, Translation};
 use crate::protocols::sse::{SseDecoder, SseFrame};
 use crate::routing::attempt_policy::ResponseStreamPolicy;
+use crate::runtime::response_buffer::{Prefix, Reader};
 use crate::transport::{body::upstream_chunks, http::filtered_response_headers};
 use axum::{body::Body, http::Response};
 use bytes::{Bytes, BytesMut};
 use futures_util::{stream, StreamExt};
-use std::{io, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::{oneshot, Notify},
     time::Instant,
@@ -50,14 +51,13 @@ pub(crate) fn protocol_error_code(detail: &str) -> &'static str {
 struct Observer {
     policy: ResponseStreamPolicy,
     wire: BytesMut,
-    prefix: Option<Vec<Bytes>>,
+    prefix: Option<Prefix>,
+    codex: bool,
     decoder: SseDecoder,
     processor: ResponsesProcessor,
     stats: StreamStats,
     committed: bool,
-    precommit_groups: usize,
     precommit_frame_bytes: usize,
-    last_was_reasoning: bool,
     terminal: bool,
     terminal_kind: Option<&'static str>,
     ended: bool,
@@ -67,20 +67,22 @@ struct Observer {
 }
 
 impl Observer {
-    fn new(started: Instant, policy: ResponseStreamPolicy) -> Self {
+    fn new(started: Instant, policy: ResponseStreamPolicy, prefix: Prefix) -> Self {
         let mut stats = StreamStats::new("generic-responses");
         stats.started_at = started;
         Self {
-            decoder: SseDecoder::new(0),
+            decoder: SseDecoder {
+                preserve_empty: true,
+                ..SseDecoder::new(0)
+            },
             processor: ResponsesProcessor::new(policy.commit_policy.clone(), policy.normalize_ids),
             policy,
             wire: BytesMut::new(),
-            prefix: None,
+            prefix: Some(prefix),
+            codex: false,
             stats,
             committed: false,
-            precommit_groups: 0,
             precommit_frame_bytes: 0,
-            last_was_reasoning: false,
             terminal: false,
             terminal_kind: None,
             ended: false,
@@ -96,14 +98,34 @@ impl Observer {
             || self.policy.retry_agent_task_unavailable
     }
 
-    fn frames(&mut self, frames: Vec<SseFrame>) -> Result<(), PrecommitFailure> {
+    async fn frames(&mut self, frames: Vec<SseFrame>) -> Result<(), PrecommitFailure> {
         for frame in frames {
+            // While the prefix is private, retain even delimiters verbatim.
+            // After commit a transparent stream forwards raw HTTP chunks.
+            let raw = self.prefix.is_some() && !self.rewriting();
             if self.terminal || self.failure.is_some() {
-                break;
+                if raw {
+                    self.wire.extend_from_slice(&frame.wire);
+                }
+                continue;
+            }
+            if self.decoder.preserve_empty && frame.raw().iter().all(u8::is_ascii_whitespace) {
+                if raw {
+                    if self.committed {
+                        self.wire.extend_from_slice(&frame.wire);
+                    } else {
+                        self.retain(frame.wire, false, false).await?;
+                    }
+                }
+                continue;
             }
             let frame_bytes = frame.wire.len();
-            let slot = self.prefix.as_ref().map(Vec::len);
-            let original = slot.map(|_| frame.wire.clone());
+            let slot = if self.codex && !self.committed {
+                self.prefix.as_ref().map(Prefix::events)
+            } else {
+                None
+            };
+            let original = raw.then(|| frame.wire.clone());
             let event = self
                 .processor
                 .process_buffered(frame, &mut self.stats, slot)
@@ -126,28 +148,20 @@ impl Observer {
                     RETRYABLE_INCOMPLETE_DETAIL,
                 ));
             }
-            // Only hold individual frames while the prefix is ambiguous. An
-            // unmatched transparent stream still uses the original HTTP bytes.
-            let rewriting = self.rewriting();
-            if let Some(prefix) = &mut self.prefix {
-                if rewriting {
-                    prefix.extend(event.wire.iter().cloned());
+            let wire = if self.rewriting() {
+                event.wire
+            } else {
+                original
+            };
+            if let Some(wire) = wire {
+                if self.committed || event.commits {
+                    self.wire.extend_from_slice(&wire);
                 } else {
-                    prefix.extend(original);
-                }
-                if !self.processor.priming.pending() || event.commits {
-                    let mut prefix = self.prefix.take().unwrap();
-                    if rewriting {
-                        self.stats.normalized_events +=
-                            self.processor.priming.strip_placeholder(&mut prefix) as u64;
-                        for frame in prefix {
-                            self.wire.extend_from_slice(&frame);
-                        }
-                    }
-                }
-            } else if rewriting {
-                if let Some(wire) = &event.wire {
-                    self.wire.extend_from_slice(wire);
+                    self.precommit_frame_bytes = self
+                        .precommit_frame_bytes
+                        .saturating_add(frame_bytes.saturating_sub(wire.len()));
+                    let discard = slot.is_some_and(|n| self.processor.priming.discard_candidate(n));
+                    self.retain(wire, event.reasoning_progress, discard).await?;
                 }
             }
             if let Some(terminal) = event.terminal.as_ref() {
@@ -189,47 +203,64 @@ impl Observer {
                     "Responses upstream ended incomplete after output",
                 ));
             }
-            if !self.committed {
-                // A committing event later in this transport chunk must not
-                // exempt the reasoning prefix from the existing byte budget.
-                self.precommit_frame_bytes = self.precommit_frame_bytes.saturating_add(
-                    frame_bytes.max(event.wire.as_ref().map_or(0, |wire| wire.len())),
-                );
-                if self.precommit_frame_bytes > self.policy.max_precommit_bytes {
-                    return Err(failure(
-                        super::PRECOMMIT_BYTE_LIMIT,
-                        502,
-                        "Responses precommit byte limit exceeded",
-                    ));
-                }
-                if !event.reasoning_progress || !self.last_was_reasoning {
-                    self.precommit_groups += 1;
-                }
-                self.last_was_reasoning = event.reasoning_progress;
-                if self.precommit_groups > self.policy.max_precommit_items {
-                    return Err(failure(
-                        super::PRECOMMIT_ITEM_LIMIT,
-                        502,
-                        "Responses precommit event limit exceeded",
-                    ));
-                }
-            }
         }
         Ok(())
     }
 
-    fn feed(&mut self, bytes: &[u8]) -> Result<(), PrecommitFailure> {
+    async fn retain(
+        &mut self,
+        wire: Bytes,
+        reasoning: bool,
+        discard: bool,
+    ) -> Result<(), PrecommitFailure> {
+        let prefix = self.prefix.as_mut().expect("uncommitted response");
+        self.precommit_frame_bytes = self.precommit_frame_bytes.saturating_add(wire.len());
+        prefix
+            .check(
+                reasoning,
+                self.policy.max_precommit_items,
+                self.precommit_frame_bytes,
+                self.policy.max_precommit_bytes,
+            )
+            .map_err(local_failure)?;
+        if discard {
+            prefix.mark(prefix.len()..prefix.len() + wire.len());
+        }
+        prefix.append(wire).await.map_err(local_failure)
+    }
+
+    fn take_prefix(&mut self) -> Reader {
+        if !self.rewriting() {
+            self.wire.extend_from_slice(&self.decoder.buffer);
+        }
+        self.decoder.preserve_empty = false;
+        self.stats.normalized_events += self.processor.priming.discarded() as u64;
+        self.prefix
+            .take()
+            .expect("private response")
+            .into_reader(self.processor.priming.matched())
+    }
+
+    async fn feed(&mut self, bytes: &[u8]) -> Result<(), PrecommitFailure> {
         if self.terminal || self.failure.is_some() {
             return Ok(());
         }
         let frames = self
             .decoder
             .feed(bytes)
-            .map_err(|detail| failure("protocol_error", 502, detail))?;
-        self.frames(frames)
+            .map_err(|_| local_failure(super::PRECOMMIT_BYTE_LIMIT))?;
+        self.frames(frames).await?;
+        if !self.committed {
+            if let Some(prefix) = self.prefix.as_mut() {
+                prefix
+                    .track_partial(self.decoder.buffer.len())
+                    .map_err(local_failure)?;
+            }
+        }
+        Ok(())
     }
 
-    fn finish(&mut self) -> Result<(), PrecommitFailure> {
+    async fn finish(&mut self) -> Result<(), PrecommitFailure> {
         self.ended = true;
         if self.terminal || self.failure.is_some() {
             return Ok(());
@@ -237,8 +268,8 @@ impl Observer {
         let frames = self
             .decoder
             .finish()
-            .map_err(|detail| failure("protocol_error", 502, detail))?;
-        self.frames(frames)?;
+            .map_err(|_| local_failure(super::PRECOMMIT_BYTE_LIMIT))?;
+        self.frames(frames).await?;
         if !self.terminal {
             return Err(failure(
                 "protocol_error",
@@ -333,7 +364,20 @@ impl Drop for Observer {
     }
 }
 
+pub(crate) fn local_failure(reason: &'static str) -> PrecommitFailure {
+    if reason == super::PRECOMMIT_RESOURCE {
+        failure(reason, 503, "Local response buffer unavailable")
+    } else {
+        failure(
+            reason,
+            502,
+            "Responses upstream precommit buffer limit exceeded",
+        )
+    }
+}
+
 pub(crate) struct RelayOptions {
+    pub(crate) prefix: Prefix,
     pub(crate) require_access_programs: bool,
     pub(crate) codex: bool,
     pub(crate) retry_recorded: Option<Arc<Notify>>,
@@ -348,6 +392,7 @@ pub(crate) async fn prepare(
     options: RelayOptions,
 ) -> Result<Translation, PrecommitFailure> {
     let RelayOptions {
+        prefix,
         require_access_programs,
         codex,
         retry_recorded,
@@ -376,15 +421,13 @@ pub(crate) async fn prepare(
     headers.remove("content-length");
     let gaps = crate::observability::stream_gaps::StreamGaps::from_response(&response);
     let mut upstream = Box::pin(upstream_chunks(response, idle));
-    let max_precommit_bytes = policy.max_precommit_bytes;
     let mut policy = policy;
     policy.retry_agent_task_unavailable &= retry_recorded.is_some();
-    let mut observer = Observer::new(started, policy);
+    let mut observer = Observer::new(started, policy, prefix);
     observer.stats.retry_agent_task_unavailable = observer.policy.retry_agent_task_unavailable;
-    observer.prefix = codex.then(Vec::new);
+    observer.codex = codex;
     observer.stats.gaps = gaps;
     observer.processor.require_access_programs = require_access_programs;
-    let mut retained = BytesMut::new();
     let mut size = 0usize;
     loop {
         let next = match deadline {
@@ -396,14 +439,10 @@ pub(crate) async fn prepare(
         let observed = match next {
             Some(Ok(bytes)) => {
                 size = size.saturating_add(bytes.len());
-                let result = observer.feed(&bytes);
-                if !observer.rewriting() {
-                    retained.extend_from_slice(&bytes);
-                }
-                result
+                observer.feed(&bytes).await
             }
             Some(Err(error)) => return Err(failure("transport_error", 502, error.to_string())),
-            None => observer.finish(),
+            None => observer.finish().await,
         };
         if let Err(error) = observed {
             if !observer.committed {
@@ -415,7 +454,7 @@ pub(crate) async fn prepare(
         if observer.committed {
             break;
         }
-        if size > max_precommit_bytes {
+        if size > observer.policy.max_precommit_bytes {
             return Err(failure(
                 super::PRECOMMIT_BYTE_LIMIT,
                 502,
@@ -423,20 +462,48 @@ pub(crate) async fn prepare(
             ));
         }
     }
-    if observer.rewriting() {
-        retained = observer.wire.split();
-    }
+    let reader = observer.take_prefix().for_relay();
+    let initial = observer.wire.split().freeze();
     let (sender, outcome) = oneshot::channel();
     observer.sender = Some(sender);
     let tail = stream::unfold(
-        (upstream, observer, retry_recorded),
-        |(mut upstream, mut observer, retry_recorded)| async move {
+        (
+            upstream,
+            observer,
+            retry_recorded,
+            Some(reader),
+            Some(initial),
+        ),
+        |(mut upstream, mut observer, retry_recorded, mut reader, mut initial)| async move {
+            if let Some(prefix) = reader.as_mut() {
+                match prefix.next().await {
+                    Ok(Some(bytes)) => {
+                        return Some((
+                            Ok(bytes),
+                            (upstream, observer, retry_recorded, reader, initial),
+                        ))
+                    }
+                    Err(error) => {
+                        observer.failure = Some(local_failure(super::PRECOMMIT_RESOURCE));
+                        observer.terminal_kind = Some(super::PRECOMMIT_RESOURCE);
+                        observer.ended = true;
+                        return Some((
+                            Err(error),
+                            (upstream, observer, retry_recorded, None, None),
+                        ));
+                    }
+                    Ok(None) => {}
+                }
+            }
+            if let Some(bytes) = initial.take().filter(|bytes| !bytes.is_empty()) {
+                return Some((Ok(bytes), (upstream, observer, retry_recorded, None, None)));
+            }
             if let Some(wire) = observer.retry_wire.take() {
                 observer.report();
                 if let Some(recorded) = &retry_recorded {
                     recorded.notified().await;
                 }
-                return Some((Ok(wire), (upstream, observer, retry_recorded)));
+                return Some((Ok(wire), (upstream, observer, retry_recorded, None, None)));
             }
             if observer.terminal || observer.failure.is_some() {
                 return None;
@@ -444,7 +511,7 @@ pub(crate) async fn prepare(
             match upstream.next().await {
                 Some(result) => {
                     let inspected = match &result {
-                        Ok(bytes) => observer.feed(bytes),
+                        Ok(bytes) => observer.feed(bytes).await,
                         Err(error) => {
                             observer.ended = true;
                             Err(failure("transport_error", 502, error.to_string()))
@@ -459,10 +526,10 @@ pub(crate) async fn prepare(
                     } else {
                         result
                     };
-                    Some((result, (upstream, observer, retry_recorded)))
+                    Some((result, (upstream, observer, retry_recorded, None, None)))
                 }
                 None => {
-                    if let Err(error) = observer.finish() {
+                    if let Err(error) = observer.finish().await {
                         observer.failure = Some(error);
                     }
                     if observer.wire.is_empty() && observer.retry_wire.is_none() {
@@ -470,14 +537,14 @@ pub(crate) async fn prepare(
                     } else {
                         Some((
                             Ok(observer.wire.split().freeze()),
-                            (upstream, observer, retry_recorded),
+                            (upstream, observer, retry_recorded, None, None),
                         ))
                     }
                 }
             }
         },
     );
-    let body = stream::iter([Ok::<_, io::Error>(retained.freeze())]).chain(tail);
+    let body = tail;
     let mut response = Response::new(Body::from_stream(body));
     *response.status_mut() = status;
     *response.headers_mut() = headers;
@@ -491,6 +558,7 @@ pub(crate) async fn preflight_translation(
     started: Instant,
     deadline: Option<Instant>,
     mut policy: ResponseStreamPolicy,
+    prefix: Prefix,
 ) -> Result<Translation, PrecommitFailure> {
     let Translation { response, outcome } = translation;
     let (parts, body) = response.into_parts();
@@ -498,9 +566,7 @@ pub(crate) async fn preflight_translation(
     // The translator owns IDs and bytes; this layer only controls commitment.
     policy.normalize_ids = false;
     policy.retry_agent_task_unavailable = false;
-    let max_precommit_bytes = policy.max_precommit_bytes;
-    let mut observer = Observer::new(started, policy);
-    let mut retained = BytesMut::new();
+    let mut observer = Observer::new(started, policy, prefix);
     let mut size = 0usize;
     loop {
         let next = match deadline {
@@ -512,18 +578,16 @@ pub(crate) async fn preflight_translation(
         let inspected = match next {
             Some(Ok(bytes)) => {
                 size = size.saturating_add(bytes.len());
-                let inspected = observer.feed(&bytes);
-                retained.extend_from_slice(&bytes);
-                inspected
+                observer.feed(&bytes).await
             }
             Some(Err(error)) => Err(failure("transport_error", 502, error.to_string())),
-            None => observer.finish(),
+            None => observer.finish().await,
         };
         if observer.committed {
             break;
         }
         inspected?;
-        if size > max_precommit_bytes {
+        if size > observer.policy.max_precommit_bytes {
             return Err(failure(
                 super::PRECOMMIT_BYTE_LIMIT,
                 502,
@@ -531,7 +595,65 @@ pub(crate) async fn preflight_translation(
             ));
         }
     }
-    let stream = stream::iter([Ok::<_, axum::Error>(retained.freeze())]).chain(body);
+    let reader = observer.take_prefix().for_relay();
+    let initial = observer.wire.split().freeze();
+    // A translator may already have completed upstream while disk replay
+    // still has to succeed. Do not report a successful translation if the
+    // local reader fails, or resume the tail after a read error.
+    let (report, outcome) = if matches!(
+        &reader,
+        crate::runtime::response_buffer::RelayReader::Disk(_)
+    ) {
+        let (report, result) = oneshot::channel::<bool>();
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let failed = matches!(result.await, Ok(false));
+            if let Ok(mut observed) = outcome.await {
+                if failed {
+                    observed.success = false;
+                    observed.response_completed = Some(false);
+                    observed.observational_only = true;
+                    observed.status_code = 503;
+                    observed.failure_reason = Some(super::PRECOMMIT_RESOURCE);
+                    observed.terminal_kind = Some(super::PRECOMMIT_RESOURCE);
+                    observed.detail = "Local response replay failed".into();
+                }
+                let _ = tx.send(observed);
+            }
+        });
+        (Some(report), rx)
+    } else {
+        (None, outcome)
+    };
+    let stream = stream::try_unfold(
+        (Some(reader), report, initial, body),
+        |(reader, report, initial, mut body)| async move {
+            if let Some(mut reader) = reader {
+                match reader.next().await {
+                    Ok(Some(wire)) => {
+                        return Ok(Some((wire, (Some(reader), report, initial, body))))
+                    }
+                    Err(error) => {
+                        if let Some(tx) = report {
+                            let _ = tx.send(false);
+                        }
+                        return Err(axum::Error::new(error));
+                    }
+                    Ok(None) => {
+                        if let Some(tx) = report {
+                            let _ = tx.send(true);
+                        }
+                        return Ok(Some((initial, (None, None, Bytes::new(), body))));
+                    }
+                }
+            }
+            Ok(body
+                .next()
+                .await
+                .transpose()?
+                .map(|wire| (wire, (None, None, initial, body))))
+        },
+    );
     Ok(Translation {
         response: Response::from_parts(parts, Body::from_stream(stream)),
         outcome,

@@ -125,7 +125,7 @@ def fixture(case, role):
     if case == "malformed": return [created, b"event: response.in_progress\ndata: not-json\n\n"]
     if case == "wrong-type": return [created, b'event: response.completed\ndata: {"type":"response.in_progress"}\n\n']
     if case == "done-only": return [created, b"data: [DONE]\n\n"]
-    if case == "overflow": return [created, event("response.in_progress", response={"status": "in_progress"}) * 140]
+    if case == "overflow": return [created, event("response.in_progress", response={"status": "in_progress"}) * 4100]
     if case == "text-failed": return [created + event("response.output_text.delta", delta="OK") + failure]
     if case in RETRYABLE_TERMINALS | PRESERVED_TERMINALS:
         prefix = created + event("response.output_text.delta", delta="OK")

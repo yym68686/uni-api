@@ -370,6 +370,7 @@ pub async fn prepare_request(
         ),
         payload_413: Default::default(),
         downstream_started: false,
+        local_buffer_retry: false,
         store: store.clone(),
         codex_oauth,
         persistence,

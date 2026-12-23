@@ -494,6 +494,7 @@ The default first-byte fallback is 100 seconds.
 
 - `REQUEST_MAX_BODY_BYTES` defaults to 128 MiB. It limits ordinary bodies and both the compressed and decoded sizes of zstd bodies, including uploads without `Content-Length`. The zstd-specific settings `ZSTD_REQUEST_MAX_BODY_BYTES`, `ZSTD_REQUEST_MAX_COMPRESSED_BODY_BYTES` and `ZSTD_REQUEST_MAX_DECOMPRESSED_BODY_BYTES` can lower those limits. Endpoint, provider and available resource limits still apply.
 - `REQUEST_BODY_IDLE_TIMEOUT_SECONDS` defaults to 15 seconds for request uploads. `RUST_DOWNSTREAM_WRITE_TIMEOUT_SECONDS` defaults to 30 seconds when the downstream stream queue is full.
+- Responses keeps each attempt's private prefix in a bounded memory pool and spills larger prefixes to anonymous files. The default threshold is 1 MiB. Set `RUST_RESPONSE_SPOOL_BYTES=0` for memory-only operation. See [response buffering and retry limits](docs/response-buffering.md) for resource settings and diagnostics.
 - `RUST_RESPONSES_MAX_EVENT_BYTES` limits an individual native Responses SSE event. `RUST_GENERIC_UPSTREAM_RESPONSE_MAX_BYTES` caps buffered generic upstream responses. Both default to 64 MiB.
 - `MESSAGES_REQUEST_SPOOL_THRESHOLD_BYTES`, `MESSAGES_REQUEST_SPOOL_MAX_VARIANTS`, `MESSAGES_REQUEST_TRANSPORT_CHUNK_BYTES` and `MESSAGES_REQUEST_SPOOL_DIRECTORY` control disk-backed Messages retries. By default, bodies at or above 1 MiB are serialized to a request-scoped file, with up to four upstream variants and 256 KiB transport chunks.
 

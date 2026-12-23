@@ -13,6 +13,11 @@ pub(crate) mod usage;
 pub(crate) const PRECOMMIT_ITEM_LIMIT: &str = "responses_precommit_item_limit";
 pub(crate) const PRECOMMIT_BYTE_LIMIT: &str = "responses_precommit_byte_limit";
 
+pub(crate) const PRECOMMIT_RESOURCE: &str = "responses_precommit_resource_limit";
+
 pub(crate) fn is_precommit_limit(reason: Option<&str>) -> bool {
-    matches!(reason, Some(PRECOMMIT_ITEM_LIMIT | PRECOMMIT_BYTE_LIMIT))
+    matches!(
+        reason,
+        Some(PRECOMMIT_ITEM_LIMIT | PRECOMMIT_BYTE_LIMIT | PRECOMMIT_RESOURCE)
+    )
 }

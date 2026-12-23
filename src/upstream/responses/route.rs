@@ -72,6 +72,7 @@ pub struct ResponsesRoute {
     pub(crate) unknown_400: crate::routing::unknown_400::Budget,
     pub(crate) payload_413: crate::routing::payload_413::Retry,
     pub(crate) downstream_started: bool,
+    pub(crate) local_buffer_retry: bool,
     pub(crate) store: GatewayRuntime,
     pub(crate) codex_oauth: CodexOAuthManager,
     pub(crate) persistence: Persistence,
@@ -245,7 +246,11 @@ impl ResponsesRoute {
                 }
             }
         }
-        let retryable = self.record_failure(outcome).await;
+        let mut retryable = self.record_failure(outcome).await;
+        if crate::protocols::responses::is_precommit_limit(outcome["failure_reason"].as_str()) {
+            retryable &= !self.local_buffer_retry;
+            self.local_buffer_retry = true;
+        }
         if self.payload_413.finished() {
             return false;
         }
@@ -418,6 +423,17 @@ impl ResponsesRoute {
                     .max_attempts
                     .saturating_add(self.access_programs_rejected.len())
                 || self.unknown_400.pending())
+    }
+
+    pub(super) async fn budgeted_plan(
+        &mut self,
+        pool: &crate::runtime::response_buffer::ResponsePool,
+        hedge: bool,
+    ) -> Result<Option<Plan>, String> {
+        if (hedge || self.has_attempt_failure) && !pool.allow_extra(hedge) {
+            return Ok(None);
+        }
+        self.next_plan().await
     }
 
     pub async fn next_plan(&mut self) -> Result<Option<Plan>, String> {
@@ -748,8 +764,16 @@ impl ResponsesRoute {
                 provider_key: Some(provider_key_raw),
                 original_model: Some(original_model),
                 max_event_bytes: max_event_bytes(),
-                max_precommit_items: policy.responses.max_precommit_items,
-                max_precommit_bytes: policy.responses.max_precommit_bytes,
+                max_precommit_items: if self.request_type.as_deref() == Some("compaction") {
+                    crate::routing::attempt_policy::COMPACTION_ITEMS
+                } else {
+                    policy.responses.max_precommit_items
+                },
+                max_precommit_bytes: if self.request_type.as_deref() == Some("compaction") {
+                    crate::routing::attempt_policy::COMPACTION_BYTES
+                } else {
+                    policy.responses.max_precommit_bytes
+                },
             }));
         }
         Ok(None)
@@ -1490,6 +1514,7 @@ pub(crate) fn metric_failure_reason(kind: &str, outcome: &Value) -> Option<Strin
         | "empty_output"
         | super::RETRYABLE_INCOMPLETE
         | super::EMPTY_ACCESS_PROGRAMS
+        | super::PRECOMMIT_RESOURCE
         | super::PRECOMMIT_BYTE_LIMIT
         | super::PRECOMMIT_ITEM_LIMIT
         | "invalid_responses_body"),

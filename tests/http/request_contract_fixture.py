@@ -108,7 +108,7 @@ class Peer(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def gateway(name, engine='gpt', mixed=False, moderation=False, nested=False, algorithm='fixed_priority', mismatch=False, provider_preferences=None, wire_chat=False, blocking_moderator=False, first_exclude_endpoints=None):
+def gateway(name, engine='gpt', mixed=False, moderation=False, nested=False, algorithm='fixed_priority', mismatch=False, provider_preferences=None, wire_chat=False, blocking_moderator=False, first_exclude_endpoints=None, runtime_env=None):
     root = ROOT / name
     root.mkdir(exist_ok=True)
     peer = ThreadingHTTPServer(('127.0.0.1', 0), Peer)
@@ -156,6 +156,8 @@ def gateway(name, engine='gpt', mixed=False, moderation=False, nested=False, alg
         RUST_REQUEST_SPOOL_DIRECTORY=str(root / 'spool'), RUST_REQUEST_SPOOL_DISK_RESERVE_BPS='0',
         RUST_REQUEST_SPOOL_INODE_RESERVE_BPS='0', FACTS_INGEST_URL=f'http://127.0.0.1:{peer.server_port}/facts',
         FACTS_INGEST_TOKEN='fixture', FACTS_SPOOL_DIR=str(root / 'facts'), NO_PROXY='127.0.0.1,localhost')
+    env['RUST_RESPONSE_SPOOL_DIRECTORY'] = str(root/'responses')
+    env.update(runtime_env or {})
     sequence = 0
 
     def call(case, endpoint='/v1/responses', extra=None, extra_headers=None):

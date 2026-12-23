@@ -500,6 +500,7 @@ fn spawn_generic_hedge_attempt(
     );
     pending.insert(key, (context.clone(), live));
     scheduler.spawn(key, move |trigger| async move {
+        let trigger = trigger.with_pool(&state.responses);
         match dispatch_upstream_attempt(
             &state,
             &context.provider,
@@ -523,6 +524,7 @@ pub(crate) async fn run_hedged_attempt_loop(
     let mut unknown_400 = std::mem::take(&mut execution.unknown_400);
     let mut payload_413 = payload_413::Retry::default();
     let mut scheduler = HedgeScheduler::new(hedging.max_inflight_attempts);
+    let mut retried_buffer = false;
     let mut pending = HashMap::new();
     let mut cursor = 0usize;
     let mut trigger_count = 0usize;
@@ -844,9 +846,14 @@ pub(crate) async fn run_hedged_attempt_loop(
                 } else {
                     unknown_400.failure(policy.retryable, failure.unknown_400())
                 };
+                let local = is_precommit_limit(Some(&failure.failure_reason));
+                let allow_buffer_retry = !local || (!retried_buffer && scheduler.is_empty());
+                retried_buffer |= local;
                 if retryable
+                    && allow_buffer_retry
                     && failure.failure_reason != "stream_collection_after_output"
                     && scheduler.has_capacity()
+                    && execution.state.responses.allow_extra(!scheduler.is_empty())
                 {
                     if let Some(plan) = next_generic_hedge_plan(
                         &execution,
@@ -1015,6 +1022,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
     let scan_limit = route.scan_limit(max_attempts, providers.len());
     let mut cache_fallback = None;
     let mut dispatched = 0usize;
+    let mut retried_buffer = false;
     let mut payload_413 = payload_413::Retry::default();
     let mut refusal_retry = model_refusal::RefusalRetry::default();
     let routing_trace = RoutingTrace {
@@ -1320,6 +1328,9 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
             }
         };
         if payload_413.active() && downstream_started.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
+        if dispatched > 0 && !state.responses.allow_extra(false) {
             break;
         }
         let retry_recorded = (ready.attempt.downstream_stream
@@ -2041,6 +2052,12 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                         upstream_400 && !tier_rejected,
                     )
                 };
+                if is_precommit_limit(Some(&failure.failure_reason)) {
+                    if retried_buffer {
+                        break;
+                    }
+                    retried_buffer = true;
+                }
                 if interactions
                     || !retryable
                     || failure.failure_reason == "stream_collection_after_output"
@@ -2938,6 +2955,11 @@ async fn dispatch_upstream_attempt(
             positive_duration(timeouts.idle),
             responses_policy.clone(),
             crate::protocols::responses::passthrough::RelayOptions {
+                prefix: state.responses.prefix(
+                    &provider.name,
+                    &prepared.original_model,
+                    &responses_policy.commit_policy,
+                ),
                 require_access_programs,
                 codex: provider.engine.eq_ignore_ascii_case("codex"),
                 retry_recorded: responses_retry_recorded,
@@ -3125,6 +3147,11 @@ async fn dispatch_upstream_attempt(
         let mut translation =
             if prepared.adapter == ResponseAdapter::ResponsesToChat && !translated_interactions {
                 provider_stream::translate_responses_to_chat(
+                    state.responses.prefix(
+                        &provider.name,
+                        &prepared.original_model,
+                        "responses-to-chat",
+                    ),
                     response.take().unwrap(),
                     started,
                     output_protocol,
@@ -3165,6 +3192,9 @@ async fn dispatch_upstream_attempt(
                 started,
                 positive_duration(timeouts.first_byte).map(|duration| started + duration),
                 responses_policy.clone(),
+                state
+                    .responses
+                    .prefix(&provider.name, &prepared.original_model, "translation"),
             )
             .await
             .map_err(|failure| AttemptFailure {

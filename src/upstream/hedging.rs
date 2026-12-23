@@ -72,14 +72,24 @@ pub(crate) struct HedgeTrigger<K> {
     key: K,
     sender: mpsc::UnboundedSender<K>,
     fired: Arc<AtomicBool>,
+    pool: Option<crate::runtime::response_buffer::ResponsePool>,
 }
 
 impl<K: Clone> HedgeTrigger<K> {
+    pub(crate) fn with_pool(
+        mut self,
+        pool: &crate::runtime::response_buffer::ResponsePool,
+    ) -> Self {
+        self.pool = Some(pool.clone());
+        self
+    }
+
     pub(crate) fn fire(&self) -> bool {
         if self.fired.swap(true, Ordering::AcqRel) {
             return false;
         }
-        self.sender.send(self.key.clone()).is_ok()
+        self.pool.as_ref().is_none_or(|p| p.allow_extra(true))
+            && self.sender.send(self.key.clone()).is_ok()
     }
 }
 
@@ -135,6 +145,7 @@ where
             key: key.clone(),
             sender: self.trigger_sender.clone(),
             fired: Arc::new(AtomicBool::new(false)),
+            pool: None,
         };
         let result_sender = self.result_sender.clone();
         let result_key = key.clone();
@@ -243,7 +254,9 @@ where
             output = &mut future => return Ok(HedgeWait { output }),
             _ = tokio::time::sleep_until(soft_deadline.expect("checked soft deadline")) => {}
         }
-        let _ = trigger.is_some_and(HedgeTrigger::fire);
+        if !trigger.is_some_and(HedgeTrigger::fire) {
+            return Err("upstream deadline exceeded");
+        }
         let output = await_deadline(&mut future, hard_deadline).await?;
         return Ok(HedgeWait { output });
     }
@@ -344,12 +357,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_hedge_cannot_remove_the_only_deadline() {
+        let (sender, receiver) = mpsc::unbounded_channel();
+        drop(receiver);
+        let trigger = HedgeTrigger {
+            key: "attempt",
+            sender,
+            fired: Arc::new(AtomicBool::new(false)),
+            pool: None,
+        };
+        let result = await_with_hedge(
+            tokio::time::sleep(Duration::from_millis(100)),
+            Some(tokio::time::Instant::now()),
+            None,
+            Some(&trigger),
+        )
+        .await;
+        assert_eq!(result.err(), Some("upstream deadline exceeded"));
+    }
+
+    #[tokio::test]
     async fn hard_deadline_before_soft_deadline_does_not_trigger_hedging() {
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let trigger = HedgeTrigger {
             key: "attempt",
             sender,
             fired: Arc::new(AtomicBool::new(false)),
+            pool: None,
         };
         let started = tokio::time::Instant::now();
         let result = await_with_hedge(

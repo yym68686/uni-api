@@ -2,6 +2,7 @@ use crate::config::source::RuntimeConfigPublisher;
 use crate::providers::codex::oauth::CodexOAuthManager;
 use crate::runtime::idempotency;
 use crate::runtime::resources::ResourceGovernor;
+use crate::runtime::response_buffer::ResponsePool;
 use crate::runtime::state::GatewayRuntime;
 use crate::storage::database::Persistence;
 use crate::transport::spool::SpoolManager;
@@ -14,6 +15,7 @@ pub struct AppState {
     pub control_token: Arc<str>,
     pub backend_client: reqwest::Client,
     upstream_clients: crate::upstream::client::ClientPool,
+    pub(crate) responses: ResponsePool,
     pub(crate) resource_governor: ResourceGovernor,
     pub(crate) request_spool: SpoolManager,
     pub(crate) idempotency: idempotency::Coordinator,
@@ -47,6 +49,7 @@ impl AppState {
             control_token: control_token.into(),
             backend_client,
             upstream_clients: crate::upstream::client::ClientPool::default(),
+            responses: ResponsePool::new(resource_governor.clone()),
             resource_governor,
             request_spool,
             idempotency: idempotency::Coordinator::new(),
@@ -89,6 +92,7 @@ impl AppState {
 
     pub async fn runtime_observability(&self) -> serde_json::Value {
         serde_json::json!({
+            "response_buffers":self.responses.snapshot(),
             "resource_governor":self.resource_governor.observability_snapshot(),
             "idempotency":self.idempotency.observability_snapshot().await,
             "upstream_http_clients":{
