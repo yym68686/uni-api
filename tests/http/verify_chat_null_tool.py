@@ -1,4 +1,4 @@
-"""Null Chat tool text is omitted only by Chat->Responses; local mocks only."""
+"""Check Chat tool turns and multimodal results on Responses upstreams; local mocks only."""
 import copy
 import http.client
 import json
@@ -101,6 +101,25 @@ def verify(binary):
                             ], body
                             assert body["max_output_tokens"] == 65535 and body["reasoning"]["effort"] == "medium"
                             checked += 1
+
+                        image = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jF9sAAAAASUVORK5CYII="
+                        blocks = [
+                            {"type": "image_url", "image_url": {"url": image, "media_type": "image/png", "detail": "high"}},
+                            {"type": "text", "text": "识别结果\n "},
+                            {"type": "input_text", "text": "already converted"},
+                        ]
+                        body = outbound({"model": "public-model", "stream": stream, "messages": [
+                            {"role": "assistant", "tool_calls": [valid]},
+                            {"role": "tool", "tool_call_id": "call-null", "content": blocks},
+                        ]}, provider)
+                        assert body["input"][1] == {
+                            "type": "function_call_output", "call_id": "call-null", "output": [
+                                {"type": "input_image", "image_url": image, "detail": "high"},
+                                {"type": "input_text", "text": blocks[1]["text"]},
+                                blocks[2],
+                            ],
+                        }, body
+                        checked += 1
 
                         negatives = [
                             {"role": "assistant", "content": None},

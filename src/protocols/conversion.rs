@@ -288,10 +288,17 @@ pub(crate) fn chat_to_responses(input: &Value, original_model: &str) -> Result<V
             .and_then(Value::as_str)
             .unwrap_or("user");
         if role == "tool" {
+            // A scalar tool result stays a string. Only multipart results use
+            // the Responses input block format, including images.
+            let output = match message.get("content") {
+                Some(content @ Value::Array(_)) => responses_content(content, role),
+                Some(content) => content.clone(),
+                None => Value::String(String::new()),
+            };
             items.push(json!({
                 "type":"function_call_output",
                 "call_id": message.get("tool_call_id").cloned().unwrap_or(Value::Null),
-                "output": message.get("content").cloned().unwrap_or(Value::String(String::new())),
+                "output": output,
             }));
             continue;
         }
@@ -473,10 +480,18 @@ pub(crate) fn responses_content(content: &Value, role: &str) -> Value {
                 "type": if role == "assistant" { "output_text" } else { "input_text" },
                 "text": item.get("text").cloned().unwrap_or(Value::String(String::new())),
             })),
-            Some("image_url") => parts.push(json!({
-                "type":"input_image",
-                "image_url":item.pointer("/image_url/url").cloned().unwrap_or(Value::Null),
-            })),
+            Some("image_url") => {
+                let image = &item["image_url"];
+                let Some(url) = image["url"].as_str().or_else(|| image.as_str()) else {
+                    parts.push(item.clone());
+                    continue;
+                };
+                let mut part = json!({"type":"input_image","image_url":url});
+                if let Some(detail) = image.get("detail").or_else(|| item.get("detail")) {
+                    part["detail"] = detail.clone();
+                }
+                parts.push(part);
+            }
             _ => parts.push(item.clone()),
         }
     }

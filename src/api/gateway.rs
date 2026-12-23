@@ -147,6 +147,21 @@ pub async fn handle(state: AppState, request: Request, resource_wait: Duration) 
     let query_model = query_value(&uri, "model");
     let video_task_route = video_task_route_for_path(&path);
     let gemini_route = crate::protocols::gemini::route(&path);
+    // Compare the client's model names before resolving provider aliases.
+    // Gemini carries the model in the URL, not in the generation body.
+    if let (Some((model, _)), Some(root)) = (
+        gemini_route,
+        input.payload.as_mut().and_then(Value::as_object_mut),
+    ) {
+        if let Some(body_model) = root.remove("model") {
+            if body_model.as_str() != Some(model) {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "Gemini body model must match the model in the URL",
+                );
+            }
+        }
+    }
     let mut request_model = gemini_route
         .map(|(model, _)| model)
         .or_else(|| {

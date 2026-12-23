@@ -242,6 +242,37 @@ fn chat_to_responses_omits_empty_tool_text_but_preserves_calls_results_and_order
 }
 
 #[test]
+fn chat_tool_results_map_only_chat_blocks_and_preserve_order() {
+    let url = "https://example.org/tool.png";
+    let input = json!({"messages":[
+        {"role":"tool","tool_call_id":"first","content":[
+            {"type":"text","text":"a\nb"},
+            {"type":"image_url","image_url":{"url":url}},
+            {"type":"image_url","image_url":url,"detail":"low"},
+            {"type":"input_image","image_url":url,"detail":"auto"},
+            {"type":"custom","value":42}
+        ]},
+        {"role":"tool","tool_call_id":"second","content":"plain result"},
+        {"role":"tool","tool_call_id":"third","content":[]}
+    ]});
+    let output = chat_to_responses(&input, "upstream").unwrap();
+    assert_eq!(
+        output["input"],
+        json!([
+            {"type":"function_call_output","call_id":"first","output":[
+                {"type":"input_text","text":"a\nb"},
+                {"type":"input_image","image_url":url},
+                {"type":"input_image","image_url":url,"detail":"low"},
+                {"type":"input_image","image_url":url,"detail":"auto"},
+                {"type":"custom","value":42}
+            ]},
+            {"type":"function_call_output","call_id":"second","output":"plain result"},
+            {"type":"function_call_output","call_id":"third","output":[]}
+        ])
+    );
+}
+
+#[test]
 fn chat_to_responses_omits_null_tool_text_without_changing_calls_or_source() {
     let call = json!({"id":"call-null","type":"function","function":{
         "name":"lookup","arguments":"{\"content\":null,\"text\":\"\"}"

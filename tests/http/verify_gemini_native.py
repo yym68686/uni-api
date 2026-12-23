@@ -264,6 +264,8 @@ def verify(binary):
         providers.append({'provider':'vertex','engine':'vertex','base_url':base,'api':['ab.fixture'],'model':[{'vertex':'vertex'}]})
         for name,engine,path in [('gemini','gemini','/v1beta'),('responses','gpt','/v1/responses'),('codex','codex','/v1/responses'),('claude','claude','/v1/messages'),('chat','gpt','/v1/chat/completions')]:
             providers.append({'provider':name,'engine':engine,'base_url':base+path,'api':'fixture-provider','model':[{name:name}]+([{'tool':'tool'},{'broken':'broken'},{'error':'error'}] if name=='chat' else [])})
+        providers.append({'provider': 'response-alias', 'engine': 'gpt', 'base_url': base+'/v1/responses',
+                          'api': 'fixture-provider', 'model': [{'actual-model': 'public-model'}]})
         providers.extend([
             {'provider': 'mixed-chat', 'engine': 'gpt', 'base_url': base + '/v1/chat/completions',
              'api': 'fixture-provider', 'model': ['mixed']},
@@ -316,6 +318,24 @@ def verify(binary):
                     except OSError: pass
                     time.sleep(.05)
                 body={'contents':[{'role':'user','parts':[{'text':'hello'}]}]}
+                for version, action in [('v1beta', 'generateContent'), ('v1', 'streamGenerateContent?alt=sse')]:
+                    for name in ['public-model', 'chat', 'gemini']:
+                        path = f'/{version}/models/{name}:{action}'
+                        upstream.hits.clear()
+                        status, _, raw = call(path, {**body, 'model': name, 'generationConfig': {'maxOutputTokens': 16}})
+                        assert status == 200 and len(upstream.hits) == 1, (name, status, raw)
+                        wire = upstream.hits[0][1]
+                        if name == 'public-model':
+                            assert wire['model'] == 'actual-model' and wire['max_output_tokens'] == 16, wire
+                        elif name == 'chat':
+                            assert wire['model'] == 'chat' and wire['max_tokens'] == 16, wire
+                        else:
+                            assert 'model' not in wire and wire['contents'] == body['contents'], wire
+                        upstream.hits.clear()
+                        for mismatch in ['actual-model', name + ' ', None, 7]:
+                            status, _, raw = call(path, {**body, 'model': mismatch})
+                            assert status == 400 and json.loads(raw)['error']['status'] == 'INVALID_ARGUMENT', raw
+                            assert not upstream.hits
                 search_headers = {'Authorization': 'Bearer gemini-search'}
                 search_path = '/v1beta/models/gemini-search:generateContent'
                 strict = search_path + '?requireGrounding=true'

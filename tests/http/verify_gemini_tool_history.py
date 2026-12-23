@@ -179,6 +179,13 @@ def verify(binary):
                                 'id': f'native-{i}', 'name': 'read', 'response': {'result': f'result-{i}'}}, wire
                         assert history(endpoint, calls) == original
                         cases += 1
+                        placeholders = copy.deepcopy(calls)
+                        placeholders[0]['extra_content'] = {'google': {
+                            'thought_signature': 'skip_thought_signature_validator'}}
+                        status, raw = call(endpoint, {**history(endpoint, placeholders), 'stream': stream})
+                        assert status == 200, (status, raw)
+                        assert server.hits[-1]['contents'] == wire
+                        cases += 1
                         underscored = underscore_ordinal_history(endpoint, calls)
                         status, raw = call(endpoint, {**underscored, 'stream': stream})
                         assert status == 200, (status, raw)

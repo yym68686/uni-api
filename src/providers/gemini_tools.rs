@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 
 const ID_PREFIX: &str = "call_g2_";
+const SIGNATURE_PLACEHOLDER: &str = "skip_thought_signature_validator";
 pub(crate) const MAX_SIGNATURE_BYTES: usize = 1024 * 1024;
 const MAX_NATIVE_ID_BYTES: usize = 64 * 1024;
 // JSON can escape each input byte as six bytes. Bound decoding before allocating,
@@ -101,6 +102,11 @@ pub(crate) fn call_part(tool: &Value, field: &str) -> Result<Value, String> {
         return Err(error(field, "only function tool calls can be converted"));
     }
     let (native, mut signature) = identity(id).map_err(|message| error(field, &message))?;
+    // Some clients add a placeholder even when the returned call ID already
+    // carries the signature. Never let it replace that request-local value.
+    let signed_id = signature
+        .as_deref()
+        .is_some_and(|s| s != SIGNATURE_PLACEHOLDER);
     for value in [
         tool.get("thoughtSignature"),
         tool.get("thought_signature"),
@@ -118,6 +124,9 @@ pub(crate) fn call_part(tool: &Value, field: &str) -> Result<Value, String> {
                     "thought signature must be a non-empty bounded string",
                 )
             })?;
+        if signed_id && actual == SIGNATURE_PLACEHOLDER {
+            continue;
+        }
         if signature.as_deref().is_some_and(|old| old != actual) {
             return Err(error(field, "conflicting thought signature metadata"));
         }
@@ -373,6 +382,28 @@ mod tests {
             call["thoughtSignature"] = bad;
             assert!(call_part(&call, "tool_calls[0]").is_err());
         }
+    }
+
+    #[test]
+    fn ignores_only_an_exact_placeholder_when_the_call_id_is_signed() {
+        for native in [Some("native"), None] {
+            let mut call = tool(&call_id(native, Some("original"), 1).unwrap());
+            call["thoughtSignature"] = json!(SIGNATURE_PLACEHOLDER);
+            call["extra_content"] = json!({"google":{"thought_signature":"original"}});
+            let part = call_part(&call, "tool_calls[0]").unwrap();
+            assert_eq!(part["thoughtSignature"], "original");
+            assert_eq!(part["functionCall"]["id"].as_str(), native);
+
+            call["thought_signature"] = json!("different");
+            assert!(call_part(&call, "tool_calls[0]").is_err());
+            call["thought_signature"] = json!(format!("{SIGNATURE_PLACEHOLDER} "));
+            assert!(call_part(&call, "tool_calls[0]").is_err());
+        }
+        // A plain ID must not turn an earlier explicit field into a trusted ID signature.
+        let mut call = tool("native");
+        call["thoughtSignature"] = json!("explicit");
+        call["thought_signature"] = json!(SIGNATURE_PLACEHOLDER);
+        assert!(call_part(&call, "tool_calls[0]").is_err());
     }
 
     #[test]
