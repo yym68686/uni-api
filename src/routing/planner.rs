@@ -120,6 +120,21 @@ impl GatewayRuntime {
                 "Nested runtime provider is not available",
             )
         })?;
+        let mut providers = providers;
+        if facts.audio && !providers.is_empty() {
+            let controls = self.channel_controls.read().await;
+            let denied = controls.audio_denials(&snapshot);
+            providers.retain(|p| {
+                crate::routing::filters::capability_enabled(p, crate::routing::filters::ALLOW_AUDIO)
+                    && !denied.is_some_and(|names| names.contains(p.name.as_ref()))
+            });
+            if providers.is_empty() {
+                return Err(reject(
+                    StatusCode::BAD_REQUEST,
+                    "No available channel supports audio for this request (input_audio).",
+                ));
+            }
+        }
         let persistent = providers
             .iter()
             .any(|provider| service_tier::persistent_request(&facts, provider));

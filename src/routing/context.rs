@@ -13,6 +13,7 @@ pub(crate) struct RequestFacts {
     pub reasoning_effort: Option<String>,
     pub stream: bool,
     pub tool_use: bool,
+    pub audio: bool,
     pub media: crate::protocols::responses::media::Media,
     pub service_tier: Option<crate::routing::service_tier::Tier>,
     pub requested_service_tier: Option<&'static str>,
@@ -56,6 +57,7 @@ impl RequestFacts {
             },
             service_tier: crate::routing::service_tier::Tier::requested(endpoint, payload),
             requested_service_tier: requested_log_tier(endpoint, payload),
+            audio: crate::routing::audio::requested(endpoint, payload),
             tool_use: payload.is_some_and(|body| {
                 crate::routing::filters::tool_use_requested(endpoint.trim_end_matches('/'), body)
             }),

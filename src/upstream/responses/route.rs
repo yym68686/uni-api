@@ -226,6 +226,25 @@ impl ResponsesRoute {
                 self.access_programs_rejected.insert(name.clone());
             }
         }
+        if self.context.facts.audio && outcome["committed"] == false {
+            let status = if crate::routing::unknown_400::upstream_outcome(outcome) {
+                400
+            } else {
+                outcome_status_from(outcome, "upstream_status_code", 0)
+            };
+            if let Some(name) = plan.provider_name.as_deref() {
+                if ["body", "detail"].iter().any(|field| {
+                    outcome[*field]
+                        .as_str()
+                        .is_some_and(|text| crate::routing::audio::rejected_detail(text, status))
+                }) || crate::routing::audio::rejected(&outcome["payload"], status)
+                {
+                    self.store
+                        .record_audio_denial(&self.context.snapshot, name)
+                        .await;
+                }
+            }
+        }
         let retryable = self.record_failure(outcome).await;
         if self.payload_413.finished() {
             return false;

@@ -454,7 +454,7 @@ fn catalog(models: &BTreeMap<String, Capabilities>) -> Value {
                     Tier::Ultrafast => json!({
                         "id": "ultrafast", "name": "Ultra Fast", "description": "Ultra Fast processing."
                     }),
-                    Tier::Persistent => return None,
+                    Tier::Persistent | Tier::Audio => return None,
                 }))
                 .collect::<Vec<_>>());
         }

@@ -71,6 +71,13 @@ impl GatewayRuntime {
             use crate::protocols::responses::media::{astra, native};
             capabilities.astra_audio |= astra(&model)
                 && native(&provider)
+                && crate::routing::filters::capability_enabled(
+                    &provider,
+                    crate::routing::filters::ALLOW_AUDIO,
+                )
+                && !controls
+                    .audio_denials(&snapshot)
+                    .is_some_and(|names| names.contains(provider.name.as_ref()))
                 && provider
                     .models
                     .get(&model)

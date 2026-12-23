@@ -144,7 +144,7 @@ pub(crate) async fn handle(state: &AppState, request: Request) -> Response<Body>
     if !crate::routing::filters::provider_accepts_requested_tier(
         &provider,
         None,
-        (!matches!(input.tier, Tier::Persistent)).then(|| input.tier.wire()),
+        (!matches!(input.tier, Tier::Persistent | Tier::Audio)).then(|| input.tier.wire()),
     ) {
         return unsupported_target();
     }
@@ -152,7 +152,13 @@ pub(crate) async fn handle(state: &AppState, request: Request) -> Response<Body>
         return unsupported_target();
     };
     let persistent = input.tier == Tier::Persistent;
-    let url = if persistent {
+    let audio = input.tier == Tier::Audio;
+    let chat = audio && !crate::protocols::responses::media::native(&provider);
+    let url = if chat && crate::routing::filters::provider_accepts_request_type(&provider, None) {
+        tiers::probe_endpoint(&provider, &input.model, "/v1/chat/completions")
+    } else if chat {
+        None
+    } else if persistent {
         tiers::persistent_endpoint(&provider, &input.model)
     } else {
         tiers::endpoint(&provider, &input.model)
@@ -177,10 +183,11 @@ pub(crate) async fn handle(state: &AppState, request: Request) -> Response<Body>
             json!({"status":"ready","binding":binding,"scope":scope,"compatibility":compatibility,"upstream_model":upstream_model}),
         );
     }
-    let stream = persistent
-        || crate::providers::stream_mode::stream_only(&provider, &input.model, upstream_model)
-        || crate::providers::responses::provider_stream_override(&provider)
-            .unwrap_or(provider.engine.as_ref() == "codex");
+    let stream = !chat
+        && (persistent
+            || crate::providers::stream_mode::stream_only(&provider, &input.model, upstream_model)
+            || crate::providers::responses::provider_stream_override(&provider)
+                .unwrap_or(provider.engine.as_ref() == "codex"));
     let request_id = crate::observability::context::request_id(&HeaderMap::new());
     let Ok(headers) = crate::providers::responses::build_headers(
         &HeaderMap::new(),
@@ -210,6 +217,9 @@ pub(crate) async fn handle(state: &AppState, request: Request) -> Response<Body>
         body["input"] =
             json!([{"role":"user","content":[{"type":"input_text","text":"Reply OK."}]}]);
     }
+    if audio {
+        body = audio_probe::body(upstream_model, chat, stream);
+    }
     let mut client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         // A fresh HTTP/1 client avoids pooled and HTTP/2 retries.
@@ -225,12 +235,33 @@ pub(crate) async fn handle(state: &AppState, request: Request) -> Response<Body>
         return unsupported_target();
     };
     let result = tokio::time::timeout(BUDGET, async {
-        let mut req = client.post(url).body(body.to_string());
-        for (name, value) in headers {
-            req = req.header(name, value);
+        let send = |body: &Value| {
+            let mut req = client.post(&url).body(body.to_string());
+            for (name, value) in &headers {
+                req = req.header(name, value);
+            }
+            req.send()
+        };
+        let response = send(&body).await.ok()?;
+        let result = evaluate(response, upstream_model, input.tier).await;
+        // Some Responses relays mask validation errors. Only classify a generic
+        // denial when BOTH encodings fail and a matched text control completes.
+        // Never retry an ambiguous transport failure or replay business data.
+        if audio && !chat && result.1 == Some("invalid_request") {
+            body["input"][0]["content"][1] =
+                audio_probe::body(upstream_model, true, false)["messages"][0]["content"][1].take();
+            let alt = evaluate(send(&body).await.ok()?, upstream_model, input.tier).await;
+            if alt.1 != Some("invalid_request") {
+                return Some(alt);
+            }
+            body["input"][0]["content"].as_array_mut()?.pop();
+            let control = evaluate(send(&body).await.ok()?, upstream_model, input.tier).await;
+            if matches!(control.1, Some("audio" | "completed")) {
+                return Some(("unsupported", Some("audio_control")));
+            }
+            return None;
         }
-        let response = req.send().await.ok()?;
-        Some(evaluate(response, upstream_model, input.tier).await)
+        Some(result)
     })
     .await
     .ok()
@@ -297,6 +328,9 @@ async fn evaluate(
 }
 
 fn completed(value: &Value, model: &str, tier: Tier) -> (&'static str, Option<&'static str>) {
+    if tier == Tier::Audio {
+        return audio_probe::completed(value, model);
+    }
     if value["status"] != "completed"
         || value["model"] != model
         || !value["output"].is_array()
@@ -341,6 +375,15 @@ fn completed(value: &Value, model: &str, tier: Tier) -> (&'static str, Option<&'
 }
 
 fn rejected(value: &Value, status: u16, tier: Tier) -> (&'static str, Option<&'static str>) {
+    if tier == Tier::Audio {
+        return if crate::routing::audio::rejected(value, status) {
+            ("unsupported", Some("audio_rejected"))
+        } else if status == 400 && audio_probe::masked_invalid_request(value) {
+            ("inconclusive", Some("invalid_request"))
+        } else {
+            ("inconclusive", None)
+        };
+    }
     let err = value
         .get("error")
         .or_else(|| value.pointer("/response/error"))
@@ -392,6 +435,8 @@ fn rejected(value: &Value, status: u16, tier: Tier) -> (&'static str, Option<&'s
         ("inconclusive", None)
     }
 }
+
+mod audio_probe;
 
 #[cfg(test)]
 mod tests {

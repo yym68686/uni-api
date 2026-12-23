@@ -61,6 +61,8 @@ pub(crate) struct Controls {
     pub(crate) temporary_documents: BTreeMap<String, Value>,
     pub(crate) settings_operations: BTreeMap<String, (String, Arc<Value>)>,
     bootstrap_restore: Option<BootstrapReceipt>,
+    // Temporary, revision-bound quarantine until the console saves allow_audio.
+    audio_denials: (String, BTreeSet<String>),
 }
 
 // A validation candidate must never poison the serving snapshot cache.
@@ -76,6 +78,7 @@ impl Clone for Controls {
             temporary_documents: self.temporary_documents.clone(),
             settings_operations: self.settings_operations.clone(),
             bootstrap_restore: self.bootstrap_restore.clone(),
+            audio_denials: Default::default(),
             overlay_cache: Arc::new(Mutex::new(None)),
         }
     }
@@ -98,6 +101,7 @@ impl Default for Controls {
             temporary_documents: BTreeMap::new(),
             settings_operations: BTreeMap::new(),
             bootstrap_restore: None,
+            audio_denials: Default::default(),
             rules: BTreeMap::new(),
             temporary: BTreeMap::new(),
             overlay_cache: Arc::new(Mutex::new(None)),
@@ -106,6 +110,11 @@ impl Default for Controls {
 }
 
 impl Controls {
+    pub(crate) fn audio_denials(&self, snapshot: &Snapshot) -> Option<&BTreeSet<String>> {
+        (!self.audio_denials.1.is_empty() && self.audio_denials.0 == self.revision(snapshot))
+            .then_some(&self.audio_denials.1)
+    }
+
     pub(crate) fn routing_intent(&self) -> Self {
         let mut intent = self.routing_rules();
         for rule in intent.rules.values_mut() {
@@ -127,6 +136,7 @@ impl Controls {
             temporary_documents: BTreeMap::new(),
             settings_operations: BTreeMap::new(),
             overlay_cache: self.overlay_cache.clone(),
+            audio_denials: Default::default(),
             bootstrap_restore: None,
         }
     }
@@ -197,6 +207,7 @@ impl Controls {
             settings: self.settings.clone(),
             temporary_documents: self.temporary_documents.clone(),
             settings_operations: BTreeMap::new(),
+            audio_denials: self.audio_denials.clone(),
             bootstrap_restore: self.bootstrap_restore.clone(),
         }
     }
@@ -406,10 +417,38 @@ impl Controls {
 }
 
 impl GatewayRuntime {
+    pub(crate) async fn record_audio_denial(&self, snapshot: &Snapshot, provider: &str) {
+        let Some(pinned) = &self.request_rules else {
+            return;
+        };
+        let mut controls = self.channel_controls.write().await;
+        if pinned.revision(snapshot) != controls.revision(snapshot)
+            || !snapshot.providers_by_name.contains_key(provider)
+        {
+            return;
+        }
+        let Some(base) = self.base_snapshot().await else {
+            return;
+        };
+        if base.revision != snapshot.revision {
+            return;
+        }
+        let revision = controls.revision(snapshot);
+        if controls.audio_denials.0 != revision {
+            controls.audio_denials = (revision, BTreeSet::new());
+        }
+        controls.audio_denials.1.insert(provider.to_owned());
+    }
+
     pub(crate) async fn controls_view(&self, headers: &HeaderMap) -> Result<Value, u16> {
         self.authorize_catalog(headers).await?;
         let snapshot = self.snapshot().await.ok_or(503u16)?;
-        Ok(self.channel_controls.read().await.view(&snapshot))
+        let controls = self.channel_controls.read().await;
+        let mut view = controls.view(&snapshot);
+        if let Some(denied) = controls.audio_denials(&snapshot) {
+            view["audio_denials"] = json!(denied);
+        }
+        Ok(view)
     }
     pub(crate) async fn mutate_controls(
         &self,

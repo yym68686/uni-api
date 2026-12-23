@@ -422,6 +422,7 @@ fn supported_paths() -> Vec<(&'static str, &'static str, &'static str)> {
             "请求规则",
             "boolean",
         ),
+        ("preferences/allow_audio", "请求规则", "boolean"),
         ("preferences/allow_tool_use", "请求规则", "boolean"),
         ("preferences/allow_persistent", "请求规则", "boolean"),
         ("exclude_request_rules", "请求规则", "json"),
@@ -569,6 +570,7 @@ pub(crate) fn compile(raw: &Value, previous: &Arc<Provider>) -> Result<Arc<Provi
         for key in [
             "explicit_cache_guard",
             "responses_retry_agent_task_unavailable",
+            crate::routing::filters::ALLOW_AUDIO,
             crate::routing::filters::ALLOW_TOOL_USE,
             crate::routing::filters::ALLOW_PERSISTENT,
             crate::routing::filters::ULTRAFAST_ONLY,

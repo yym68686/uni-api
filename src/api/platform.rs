@@ -173,6 +173,7 @@ pub async fn handle(
                     "capabilities": {"responses_stream_collection":true,"gemini_native":true,"gemini_cross_protocol":true,"targeted_responses": true,"targeted_fingerprint_protocols":["gemini","chat"],"targeted_upstream_protocols":true,"targeted_unconfigured_models":true,"billing_receipt_correlation":true,"billing_error_evidence":true,"temporary_channel_controls":true,"temporary_channel_import":true},
                     "service_tier_probe_version": 1,
                     "persistent_probe_version": 1,
+                    "audio_probe_version": 1,
                     "service_tier_settings_version": 1,
                     "request_body_limits": crate::transport::decompression::RequestBodyLimits::from_env(),
                     "configuration_ready": state.runtime.is_ready().await,

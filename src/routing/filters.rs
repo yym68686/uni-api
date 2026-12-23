@@ -4,6 +4,7 @@ use serde_json::{Map, Value};
 pub(crate) const ULTRAFAST_COMPACTION_ONLY: &str = "compaction_ultrafast_only";
 pub(crate) const ULTRAFAST_ONLY: &str = "ultrafast_only";
 
+pub(crate) const ALLOW_AUDIO: &str = "allow_audio";
 pub(crate) const ALLOW_TOOL_USE: &str = "allow_tool_use";
 pub(crate) const ALLOW_PERSISTENT: &str = "allow_persistent";
 
@@ -34,6 +35,7 @@ pub(crate) fn capability_enabled(provider: &Provider, key: &str) -> bool {
 
 pub(crate) fn request_capabilities(provider: &Provider) -> Value {
     serde_json::json!({
+        "audio": capability_enabled(provider, ALLOW_AUDIO),
         "tool": capability_enabled(provider, ALLOW_TOOL_USE),
         "persistent": capability_enabled(provider, ALLOW_PERSISTENT),
         "compaction": provider_accepts_request_type(provider, Some("compaction")),
@@ -45,7 +47,8 @@ pub(crate) fn provider_accepts_capabilities(
     facts: &crate::routing::context::RequestFacts,
     persistent: bool,
 ) -> bool {
-    (!facts.tool_use || capability_enabled(provider, ALLOW_TOOL_USE))
+    (!facts.audio || capability_enabled(provider, ALLOW_AUDIO))
+        && (!facts.tool_use || capability_enabled(provider, ALLOW_TOOL_USE))
         && (!persistent || capability_enabled(provider, ALLOW_PERSISTENT))
 }
 

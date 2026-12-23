@@ -1935,6 +1935,23 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     "failed",
                     Some(failure.observed_status()),
                 );
+                if context.facts.audio
+                    && (failure.failure_reason.starts_with("upstream_http_")
+                        || failure.failure_reason == "upstream_400_sse")
+                    && crate::routing::audio::rejected_detail(
+                        &failure.detail,
+                        if failure.failure_reason == "upstream_400_sse" {
+                            400
+                        } else {
+                            failure.observed_status()
+                        },
+                    )
+                {
+                    state
+                        .runtime
+                        .record_audio_denial(&context.snapshot, &provider.name)
+                        .await;
+                }
                 let upstream_400 = failure.unknown_400();
                 let tier_rejected = upstream_400
                     && crate::routing::service_tier::rejected(&provider, &failure.detail);
@@ -2368,6 +2385,7 @@ async fn prepare_upstream_attempt(
         body_bytes: 0,
         request_type: prepared.request_type,
         tool_use: false,
+        audio: false,
         reasoning_effort: None,
         stream: prepared.downstream_stream,
         media: Default::default(),

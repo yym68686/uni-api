@@ -23,6 +23,8 @@ pub(crate) enum Tier {
     Fast,
     Ultrafast,
     Persistent,
+    // Diagnostics only, never a wire service_tier or routing evidence.
+    Audio,
 }
 
 impl Tier {
@@ -48,6 +50,7 @@ impl Tier {
             Self::Fast => "fast",
             Self::Ultrafast => "ultrafast",
             Self::Persistent => PERSISTENT,
+            Self::Audio => "audio",
         }
     }
 
@@ -132,12 +135,16 @@ pub(crate) fn endpoint(provider: &Provider, model: &str) -> Option<String> {
 }
 
 fn wire_endpoint(provider: &Provider, model: &str) -> Option<String> {
+    probe_endpoint(provider, model, ENDPOINT)
+}
+
+pub(crate) fn probe_endpoint(provider: &Provider, model: &str, endpoint: &str) -> Option<String> {
     let engine = provider.engine.as_ref();
     if !matches!(engine, "gpt" | "codex")
         || provider
             .excluded_endpoints
             .iter()
-            .any(|e| e.trim_end_matches('/').eq_ignore_ascii_case(ENDPOINT))
+            .any(|e| e.trim_end_matches('/').eq_ignore_ascii_case(endpoint))
         || provider
             .preferences
             .get("passthrough_request_headers")
@@ -175,11 +182,14 @@ fn wire_endpoint(provider: &Provider, model: &str) -> Option<String> {
     {
         return None;
     }
-    let native =
-        crate::providers::responses::normalize_upstream_url(&provider.base_url, engine, false);
+    let native = if endpoint == ENDPOINT {
+        crate::providers::responses::normalize_upstream_url(&provider.base_url, engine, false)
+    } else {
+        provider.base_url.to_string()
+    };
     let url = url::Url::parse(&native).ok()?;
     let generic =
-        crate::providers::endpoints::replace_known_endpoint(&provider.base_url, ENDPOINT).ok()?;
+        crate::providers::endpoints::replace_known_endpoint(&provider.base_url, endpoint).ok()?;
     // Both Rust execution paths must reach the same upstream address.
     if !matches!(url.scheme(), "http" | "https")
         || !url.has_host()
@@ -187,7 +197,7 @@ fn wire_endpoint(provider: &Provider, model: &str) -> Option<String> {
         || url.password().is_some()
         || url.fragment().is_some()
         || url.query().is_some()
-        || !url.path().ends_with("/responses")
+        || !url.path().ends_with(endpoint.trim_start_matches("/v1"))
         || url.as_str() != generic
     {
         return None;
