@@ -842,6 +842,7 @@ impl ResponsesRoute {
             .as_str()
             .is_some_and(|reason| reason.starts_with("compaction_"));
         if !compaction_failure
+            && !crate::protocols::responses::is_precommit_limit(outcome["failure_reason"].as_str())
             && outcome["failure_reason"] != super::EMPTY_ACCESS_PROGRAMS
             && (!policy.request_scoped || policy.force_quota_cooldown)
         {
@@ -1489,6 +1490,8 @@ pub(crate) fn metric_failure_reason(kind: &str, outcome: &Value) -> Option<Strin
         | "empty_output"
         | super::RETRYABLE_INCOMPLETE
         | super::EMPTY_ACCESS_PROGRAMS
+        | super::PRECOMMIT_BYTE_LIMIT
+        | super::PRECOMMIT_ITEM_LIMIT
         | "invalid_responses_body"),
     ) = outcome["failure_reason"].as_str()
     {

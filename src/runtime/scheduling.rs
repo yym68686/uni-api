@@ -1,7 +1,7 @@
 use crate::config::snapshot::Provider;
 use crate::providers::request::ALPHA_SEARCH_ENDPOINT;
 use crate::routing::access::preference_f64;
-use crate::routing::failure::unsupported_alpha_search;
+use crate::routing::failure::{messages_dispatch_denied, unsupported_alpha_search};
 use crate::routing::planner::scheduling_seed;
 use crate::routing::planner::shuffle_indices;
 use crate::routing::types::FailedRoute;
@@ -50,6 +50,7 @@ mod admission_tests {
         let cooldown = ChannelCooldown {
             shared: Some(shared),
             alpha_search: Some(search),
+            messages: Some(now + Duration::from_secs(10)),
         };
         assert_eq!(
             cooldown.blocked(ALPHA_SEARCH_ENDPOINT, now),
@@ -69,10 +70,18 @@ mod admission_tests {
             assert_eq!(cooldown.blocked(path, shared), None);
         }
         assert_eq!(cooldown.blocked(ALPHA_SEARCH_ENDPOINT, search), None);
+        assert_eq!(
+            cooldown.blocked("/v1/messages", shared),
+            Some(CooldownScope::Endpoint)
+        );
+        assert_eq!(
+            cooldown.blocked("/v1/messages", now + Duration::from_secs(10)),
+            None
+        );
     }
 
     #[tokio::test]
-    async fn unsupported_search_does_not_penalize_keys_repairs_or_model_circuit() {
+    async fn endpoint_denials_do_not_penalize_keys_repairs_or_model_circuit() {
         let runtime = GatewayRuntime::new();
         let provider = crate::config::snapshot::runtime_provider(
             serde_json::from_value(serde_json::json!({
@@ -95,9 +104,24 @@ mod admission_tests {
                 force_quota_cooldown: false,
             })
         };
+        let deny_messages = |has_alternative| {
+            runtime.cool_failed_route(FailedRoute {
+            provider: &provider,
+            key: "a",
+            original_model: "m",
+            endpoint: "/v1/messages",
+            has_alternative,
+            status: 403,
+            detail: r#"{"error":{"type":"permission_error","message":"This group does not allow /v1/messages dispatch"}}"#,
+            provider_model_unavailable: false,
+            force_quota_cooldown: false,
+        })
+        };
+        deny_messages(false).await;
         fail(ALPHA_SEARCH_ENDPOINT, false).await;
         assert!(runtime.scheduling.channel_cooldowns.lock().await.is_empty());
         for _ in 0..3 {
+            deny_messages(true).await;
             fail(ALPHA_SEARCH_ENDPOINT, true).await;
         }
         assert!(runtime.scheduling.route_failures.lock().await.is_empty());
@@ -107,6 +131,10 @@ mod admission_tests {
             .await
             .is_ok());
         let select = |path| runtime.select_provider_key(&provider, "m", path);
+        assert_eq!(
+            select("/v1/messages").await.skip_reason(),
+            "provider_endpoint_cooldown"
+        );
         assert_eq!(
             select(ALPHA_SEARCH_ENDPOINT).await.skip_reason(),
             "provider_endpoint_cooldown"
@@ -241,12 +269,13 @@ impl Drop for RateReservation {
     }
 }
 
-// Keep both deadlines under one lock. A late search failure must never
-// overwrite a shared cooldown, or vice versa.
+// Keep independent deadlines under one lock so concurrent failures cannot
+// overwrite another endpoint or a shared cooldown.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ChannelCooldown {
     shared: Option<tokio::time::Instant>,
     alpha_search: Option<tokio::time::Instant>,
+    messages: Option<tokio::time::Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,14 +291,16 @@ impl ChannelCooldown {
         now: tokio::time::Instant,
     ) -> Option<CooldownScope> {
         if self.shared.is_some_and(|until| until > now) {
-            Some(CooldownScope::Channel)
-        } else if endpoint == ALPHA_SEARCH_ENDPOINT
-            && self.alpha_search.is_some_and(|until| until > now)
-        {
-            Some(CooldownScope::Endpoint)
-        } else {
-            None
+            return Some(CooldownScope::Channel);
         }
+        let deadline = match endpoint.trim_end_matches('/') {
+            ALPHA_SEARCH_ENDPOINT => self.alpha_search,
+            "/v1/messages" => self.messages,
+            _ => None,
+        };
+        deadline
+            .filter(|until| *until > now)
+            .map(|_| CooldownScope::Endpoint)
     }
 }
 
@@ -437,7 +468,11 @@ impl GatewayRuntime {
             && !provider_model_unavailable
             && !force_quota_cooldown
             && unsupported_alpha_search(status, detail);
-        if !search_only && (provider_model_unavailable || matches!(status, 403 | 404)) {
+        let messages_only = !provider_model_unavailable
+            && !force_quota_cooldown
+            && messages_dispatch_denied(endpoint, status, detail);
+        let endpoint_only = search_only || messages_only;
+        if !endpoint_only && (provider_model_unavailable || matches!(status, 403 | 404)) {
             let now = tokio::time::Instant::now();
             let route_key = (provider.name.to_string(), original_model.to_owned());
             let mut failures = self.scheduling.route_failures.lock().await;
@@ -471,11 +506,13 @@ impl GatewayRuntime {
                 .or_default();
             if search_only {
                 cooldown.alpha_search = Some(deadline);
+            } else if messages_only {
+                cooldown.messages = Some(deadline);
             } else {
                 cooldown.shared = Some(deadline);
             }
         }
-        if search_only || provider_model_unavailable || provider.api_keys.len() <= 1 {
+        if endpoint_only || provider_model_unavailable || provider.api_keys.len() <= 1 {
             return;
         }
         let lower_detail = detail.to_ascii_lowercase();

@@ -25,6 +25,11 @@ execution retains protocol conversion and other endpoint transports.
   model. The skip reason is `provider_endpoint_cooldown`. The rejection leaves
   provider keys, the model circuit and ordinary conversation routes available.
   Shared cooldowns still block search. HTTP 400 retains its request-scoped policy.
+* For `/v1/messages`, sub2api's explicit HTTP 403 `permission_error` denying
+  Messages dispatch uses its own endpoint cooldown. It leaves Responses,
+  Chat, provider keys and the model circuit available. Other HTTP 403 errors
+  retain their normal policy. Use `exclude_endpoints: ["/v1/messages"]` for
+  a group known to disable this interface at import time.
 * `ResolvedAttemptPolicy` resolves proxy, HTTP version, timeouts, keepalive and
   Responses commit/normalization limits from the fixed snapshot. Codex OAuth
   refresh uses the same proxy selection. `providers::responses` constructs the
@@ -35,7 +40,10 @@ execution retains protocol conversion and other endpoint transports.
   On a retryable failure, discard the attempt's prefix and use the existing
   retry budget. On success, forward the winning prefix in order. A validated
   reasoning-only terminal remains deliverable. Buffer and timeout limits
-  still apply; long runs of reasoning deltas share the bounded byte budget.
+  still apply. Long runs of reasoning deltas share the bounded byte budget.
+  Local `responses_precommit_item_limit` and `responses_precommit_byte_limit`
+  failures retain the current request's retry policy and leave the provider
+  and its keys available for other requests.
 * `FinalFacts` distinguishes protocol terminal, semantic status, upstream HTTP
   status, downstream HTTP status and business commit. Missing evidence remains
   unknown. Responses completion requires a validated successful terminal event.

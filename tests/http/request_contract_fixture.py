@@ -108,7 +108,7 @@ class Peer(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def gateway(name, engine='gpt', mixed=False, moderation=False, nested=False, algorithm='fixed_priority', mismatch=False, provider_preferences=None, wire_chat=False, blocking_moderator=False):
+def gateway(name, engine='gpt', mixed=False, moderation=False, nested=False, algorithm='fixed_priority', mismatch=False, provider_preferences=None, wire_chat=False, blocking_moderator=False, first_exclude_endpoints=None):
     root = ROOT / name
     root.mkdir(exist_ok=True)
     peer = ThreadingHTTPServer(('127.0.0.1', 0), Peer)
@@ -119,6 +119,8 @@ def gateway(name, engine='gpt', mixed=False, moderation=False, nested=False, alg
         'preferences': {'cooldown_period': 0, 'api_key_cooldown_period': 0},
         'exclude_request_rules': ([{'match': {'request_model': 'rules', 'reasoning_effort': 'high'}}] if role == 'first' else [])}
         for role in ['first', 'fallback']]
+    if first_exclude_endpoints:
+        providers[0]['exclude_endpoints'] = first_exclude_endpoints
     if mixed:
         providers.append({'provider': 'unused', 'engine': 'gpt', 'api': 'fixture-upstream',
             'model': CASES, 'base_url': f'http://127.0.0.1:{peer.server_port}/unused/v1/chat/completions'})

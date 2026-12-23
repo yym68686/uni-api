@@ -275,7 +275,7 @@ pub async fn translate_responses_to_chat(
                     retained.extend_from_slice(b"\n\n");
                     if retained.len() > MAX_STREAM_FRAME_BYTES {
                         return Err(PrecommitFailure {
-                            failure_reason: Some("protocol_error"),
+                            failure_reason: Some(crate::protocols::responses::PRECOMMIT_BYTE_LIMIT),
                             status_code: 502,
                             detail: "upstream Responses precommit output exceeded 1 MiB".into(),
                         });
@@ -311,7 +311,7 @@ pub async fn translate_responses_to_chat(
         }
         if buffer.len() > MAX_STREAM_FRAME_BYTES {
             return Err(PrecommitFailure {
-                failure_reason: Some("protocol_error"),
+                failure_reason: Some(crate::protocols::responses::PRECOMMIT_BYTE_LIMIT),
                 status_code: 502,
                 detail: "upstream Responses SSE event exceeded 1 MiB before commit".into(),
             });

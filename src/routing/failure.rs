@@ -188,6 +188,24 @@ pub(crate) fn is_missing_persisted_item_error(detail: &str) -> bool {
         && lower.contains("store")
 }
 
+/// A sub2api group can allow Responses but forbid Messages for the same key.
+/// Generic account, policy and quota errors still use the shared failure path.
+pub(crate) fn messages_dispatch_denied(endpoint: &str, status: u16, detail: &str) -> bool {
+    if status != 403 || endpoint.trim_end_matches('/') != "/v1/messages" {
+        return false;
+    }
+    let Ok(payload) = serde_json::from_str::<Value>(detail) else {
+        return false;
+    };
+    let error = &payload["error"];
+    error["type"] == "permission_error"
+        && error["message"].as_str().is_some_and(|message| {
+            message
+                .trim()
+                .eq_ignore_ascii_case("This group does not allow /v1/messages dispatch")
+        })
+}
+
 /// New API can report an unsupported search endpoint as an HTTP 500 with
 /// `invalid_request`. Neither that status nor that code alone is conclusive.
 pub(crate) fn unsupported_alpha_search(status: u16, detail: &str) -> bool {
@@ -224,6 +242,22 @@ pub(crate) fn unsupported_alpha_search(status: u16, detail: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn messages_dispatch_requires_specific_permission_denial() {
+        let body = r#"{"error":{"message":"This group does not allow /v1/messages dispatch","type":"permission_error"},"type":"error"}"#;
+        assert!(messages_dispatch_denied("/v1/messages", 403, body));
+        assert!(!messages_dispatch_denied("/v1/responses", 403, body));
+        assert!(!messages_dispatch_denied("/v1/messages", 401, body));
+        for other in [
+            body.replace("permission_error", "authentication_error"),
+            body.replace("dispatch", "dispatch due to lack of funds"),
+            body.replace("messages", "responses"),
+            "permission_error".into(),
+        ] {
+            assert!(!messages_dispatch_denied("/v1/messages", 403, &other));
+        }
+    }
 
     #[test]
     fn search_requires_an_explicit_endpoint_error() {

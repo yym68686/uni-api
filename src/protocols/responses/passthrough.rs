@@ -197,7 +197,7 @@ impl Observer {
                 );
                 if self.precommit_frame_bytes > self.policy.max_precommit_bytes {
                     return Err(failure(
-                        "protocol_error",
+                        super::PRECOMMIT_BYTE_LIMIT,
                         502,
                         "Responses precommit byte limit exceeded",
                     ));
@@ -208,7 +208,7 @@ impl Observer {
                 self.last_was_reasoning = event.reasoning_progress;
                 if self.precommit_groups > self.policy.max_precommit_items {
                     return Err(failure(
-                        "protocol_error",
+                        super::PRECOMMIT_ITEM_LIMIT,
                         502,
                         "Responses precommit event limit exceeded",
                     ));
@@ -417,7 +417,7 @@ pub(crate) async fn prepare(
         }
         if size > max_precommit_bytes {
             return Err(failure(
-                "protocol_error",
+                super::PRECOMMIT_BYTE_LIMIT,
                 502,
                 "Responses precommit byte limit exceeded",
             ));
@@ -525,7 +525,7 @@ pub(crate) async fn preflight_translation(
         inspected?;
         if size > max_precommit_bytes {
             return Err(failure(
-                "protocol_error",
+                super::PRECOMMIT_BYTE_LIMIT,
                 502,
                 "Responses precommit byte limit exceeded",
             ));

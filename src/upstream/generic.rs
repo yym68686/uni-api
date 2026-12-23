@@ -10,7 +10,7 @@ use crate::protocols::conversion::synthetic_responses_stream;
 use crate::protocols::provider_stream;
 use crate::protocols::provider_stream::OutputProtocol as StreamOutputProtocol;
 use crate::protocols::provider_stream::Protocol as StreamProtocol;
-use crate::protocols::responses::compaction;
+use crate::protocols::responses::{compaction, is_precommit_limit};
 use crate::providers::anthropic::claude_to_chat;
 use crate::providers::gemini::gemini_to_chat;
 use crate::providers::request::build_attempt;
@@ -24,7 +24,7 @@ use crate::providers::video::normalize_callxyq_video_response;
 use crate::providers::video::normalize_lingjing_video_response;
 use crate::providers::video::remember_video_task;
 use crate::providers::video::VideoTaskRoute;
-use crate::routing::failure::classify_provider_failure;
+use crate::routing::failure::{classify_provider_failure, messages_dispatch_denied};
 use crate::routing::model_refusal;
 use crate::routing::payload_413;
 use crate::routing::timeouts::{earliest_timeout, positive_duration, remaining_timeout};
@@ -791,6 +791,11 @@ pub(crate) async fn run_hedged_attempt_loop(
                 if context.provider.engine.eq_ignore_ascii_case("codex")
                     && context.provider_key.contains(',')
                     && matches!(failure.status.as_u16(), 401..=403)
+                    && !messages_dispatch_denied(
+                        &execution.path,
+                        failure.status.as_u16(),
+                        &failure.detail,
+                    )
                 {
                     execution
                         .state
@@ -1653,6 +1658,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                             }
                             status.as_u16()
                         } else if outcome.observational_only
+                            || is_precommit_limit(outcome.failure_reason)
                             || outcome.status_code < 400
                             || outcome.status_code == 499
                         {
@@ -1688,6 +1694,11 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                             if outcome_provider.engine.eq_ignore_ascii_case("codex")
                                 && outcome_provider_key.contains(',')
                                 && matches!(policy.status, 401..=403)
+                                && !messages_dispatch_denied(
+                                    &outcome_path,
+                                    policy.status,
+                                    &outcome.detail,
+                                )
                             {
                                 outcome_state.codex_oauth.clear(&outcome_provider_key).await;
                             }
@@ -1917,6 +1928,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                 if provider.engine.eq_ignore_ascii_case("codex")
                     && provider_key_raw.contains(',')
                     && matches!(failure.status.as_u16(), 401..=403)
+                    && !messages_dispatch_denied(&path, failure.status.as_u16(), &failure.detail)
                 {
                     state.codex_oauth.clear(&provider_key_raw).await;
                 }
@@ -2242,13 +2254,15 @@ impl AttemptFailure {
         self.failure_reason == "upstream_http_413"
     }
     fn observed_status(&self) -> u16 {
-        if matches!(
-            self.failure_reason.as_str(),
-            "upstream_400_sse"
-                | crate::protocols::gemini::grounding::MISSING
-                | crate::protocols::messages::MODEL_REFUSAL
-                | crate::protocols::responses::processor::EMPTY_ACCESS_PROGRAMS
-        ) {
+        if is_precommit_limit(Some(&self.failure_reason))
+            || matches!(
+                self.failure_reason.as_str(),
+                "upstream_400_sse"
+                    | crate::protocols::gemini::grounding::MISSING
+                    | crate::protocols::messages::MODEL_REFUSAL
+                    | crate::protocols::responses::processor::EMPTY_ACCESS_PROGRAMS
+            )
+        {
             200
         } else if self
             .failure_reason
@@ -2301,13 +2315,15 @@ impl AttemptFailure {
             auto_retry,
             upstream_model,
         );
-        // Try another channel if allowed, but do not cool down an otherwise
-        // healthy text route based on failure to fulfill a tool request.
-        if matches!(
-            self.failure_reason.as_str(),
-            crate::protocols::chat::MISSING_TOOL_CALL
-                | crate::protocols::chat::UNDECLARED_TOOL_CALL
-        ) {
+        // Keep the existing retry decision. Tool constraints and the local
+        // precommit budget apply only to this request.
+        if is_precommit_limit(Some(&self.failure_reason))
+            || matches!(
+                self.failure_reason.as_str(),
+                crate::protocols::chat::MISSING_TOOL_CALL
+                    | crate::protocols::chat::UNDECLARED_TOOL_CALL
+            )
+        {
             policy.request_scoped = true;
         }
         policy
@@ -2641,10 +2657,16 @@ async fn dispatch_upstream_attempt(
         response: None,
         refusal: None,
     })?;
-    state
-        .runtime
-        .upstream
-        .observe_response(&billing_secret, response.status().as_u16());
+    // For a Messages 403 the body distinguishes group capabilities from
+    // actual credential rejection during a key rollout.
+    let check_dispatch = response.status() == StatusCode::FORBIDDEN
+        && endpoint.trim_end_matches('/') == "/v1/messages";
+    if !check_dispatch {
+        state
+            .runtime
+            .upstream
+            .observe_response(&billing_secret, response.status().as_u16());
+    }
     if let Some(dispatch) = &prepared.dispatch {
         dispatch.billing.headers(
             response.headers(),
@@ -2670,6 +2692,12 @@ async fn dispatch_upstream_attempt(
             dispatch.billing.error_body(status.as_u16(), &body);
         }
         let detail = String::from_utf8_lossy(&body).into_owned();
+        if check_dispatch && !messages_dispatch_denied(endpoint, status.as_u16(), &detail) {
+            state
+                .runtime
+                .upstream
+                .observe_response(&billing_secret, status.as_u16());
+        }
         if prepared.require_grounding
             && crate::protocols::gemini::grounding::rejected(status.as_u16(), &detail)
         {

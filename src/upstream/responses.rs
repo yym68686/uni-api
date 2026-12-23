@@ -18,6 +18,7 @@ pub(crate) mod prepare;
 pub(crate) mod route;
 
 use crate::protocols::responses::item_ids::ResponsesItemIdNormalizer;
+use crate::protocols::responses::{PRECOMMIT_BYTE_LIMIT, PRECOMMIT_ITEM_LIMIT};
 use crate::routing::timeouts::{earliest_timeout, positive_duration};
 use crate::runtime::context::AppState;
 use crate::runtime::idempotency;
@@ -1247,17 +1248,14 @@ fn process_preflight_frames_inner(
             active.precommit_keepalive_sent = true;
         }
         if let Some(wire) = processed.wire.filter(|_| !suppress_repeated_keepalive) {
-            if !active.business_committed
-                && !commits_response
-                && active.buffer_would_overflow(wire.len(), processed.reasoning_progress)
-            {
-                return Ok(Some(PreflightResult::Retry(json!({
-                    "kind": "protocol_error",
-                    "status_code": 502,
-                    "upstream_status_code": active.status.as_u16(),
-                    "detail": "Responses upstream precommit buffer limit exceeded",
-                    "committed": false,
-                }))));
+            if !active.business_committed && !commits_response {
+                if let Some(reason) =
+                    active.precommit_limit(wire.len(), processed.reasoning_progress)
+                {
+                    return Ok(Some(PreflightResult::Retry(
+                        active.precommit_limit_outcome(reason),
+                    )));
+                }
             }
             if early_keepalive {
                 active.early_output.push(wire);
@@ -2314,11 +2312,26 @@ impl ActiveAttempt {
         self.buffered.iter().map(Bytes::len).sum::<usize>() + self.reasoning_tail.len()
     }
 
-    fn buffer_would_overflow(&self, bytes: usize, reasoning: bool) -> bool {
+    fn precommit_limit(&self, bytes: usize, reasoning: bool) -> Option<&'static str> {
         let other_slots =
             self.buffered.len() + usize::from(!reasoning && !self.reasoning_tail.is_empty());
-        other_slots >= self.plan.max_precommit_items
-            || self.buffered_bytes().saturating_add(bytes) > self.plan.max_precommit_bytes
+        if other_slots >= self.plan.max_precommit_items {
+            Some(PRECOMMIT_ITEM_LIMIT)
+        } else if self.buffered_bytes().saturating_add(bytes) > self.plan.max_precommit_bytes {
+            Some(PRECOMMIT_BYTE_LIMIT)
+        } else {
+            None
+        }
+    }
+
+    fn precommit_limit_outcome(&self, reason: &'static str) -> Value {
+        let mut outcome = failure_retry_outcome(
+            self,
+            "protocol_error",
+            "Responses upstream precommit buffer limit exceeded",
+        );
+        outcome["failure_reason"] = reason.into();
+        outcome
     }
 
     fn finish_reasoning_run(&mut self) {
@@ -2522,7 +2535,7 @@ async fn process_active_frames(
             }
             if let Some(wire) = processed.wire {
                 if processed.hold {
-                    if active.buffer_would_overflow(wire.len(), false) {
+                    if active.precommit_limit(wire.len(), false).is_some() {
                         return ActiveFrameResult::Retry(failure_retry_outcome(
                             active,
                             "protocol_error",
@@ -2619,14 +2632,12 @@ async fn process_active_frames(
                     return ActiveFrameResult::Done(false);
                 }
             } else {
-                if !processed.commits
-                    && active.buffer_would_overflow(wire.len(), processed.reasoning_progress)
-                {
-                    return ActiveFrameResult::Retry(failure_retry_outcome(
-                        active,
-                        "protocol_error",
-                        "Responses upstream precommit buffer limit exceeded",
-                    ));
+                if !processed.commits {
+                    if let Some(reason) =
+                        active.precommit_limit(wire.len(), processed.reasoning_progress)
+                    {
+                        return ActiveFrameResult::Retry(active.precommit_limit_outcome(reason));
+                    }
                 }
                 active.buffer_wire(wire, processed.reasoning_progress);
             }
@@ -3057,11 +3068,11 @@ mod tests {
         active.plan.max_precommit_bytes = 6;
         active.buffer_wire(Bytes::from_static(b"id"), false);
         for _ in 0..2 {
-            assert!(!active.buffer_would_overflow(2, true));
+            assert_eq!(active.precommit_limit(2, true), None);
             active.buffer_wire(Bytes::from_static(b"xx"), true);
         }
-        assert!(active.buffer_would_overflow(1, true));
-        assert!(active.buffer_would_overflow(0, false));
+        assert_eq!(active.precommit_limit(1, true), Some(PRECOMMIT_BYTE_LIMIT));
+        assert_eq!(active.precommit_limit(0, false), Some(PRECOMMIT_ITEM_LIMIT));
         active.finish_reasoning_run();
         assert_eq!(active.buffered.len(), 2);
         assert_eq!(active.buffered.concat(), b"idxxxx");
@@ -3704,7 +3715,10 @@ mod tests {
 
     #[test]
     fn codex_heartbeat_does_not_bypass_same_chunk_precommit_limits() {
-        for (items, bytes) in [(1, 4096), (128, 128)] {
+        for (items, bytes, expected) in [
+            (1, 4096, PRECOMMIT_ITEM_LIMIT),
+            (128, 128, PRECOMMIT_BYTE_LIMIT),
+        ] {
             let mut active = test_active("codex");
             active.plan.max_precommit_items = items;
             active.plan.max_precommit_bytes = bytes;
@@ -3724,6 +3738,7 @@ mod tests {
             };
             assert_eq!(outcome["committed"], false);
             assert_eq!(outcome["kind"], "protocol_error");
+            assert_eq!(outcome["failure_reason"], expected);
             assert!(!active.business_committed);
         }
     }
