@@ -1,5 +1,6 @@
 use crate::config::snapshot::Provider;
 use crate::observability::metrics::LiveAttempt;
+use crate::protocols::chat::stream::KeepaliveUpdates;
 use crate::protocols::conversion::chat_to_responses_response;
 use crate::protocols::conversion::cloudflare_to_chat;
 use crate::protocols::conversion::cohere_to_chat;
@@ -82,7 +83,7 @@ pub(crate) struct AttemptLoop {
     pub(crate) image_reservations: Vec<MemoryReservation>,
     pub(crate) prompt_price: f64,
     pub(crate) completion_price: f64,
-    pub(crate) keepalive_updates: Option<crate::protocols::chat::stream::KeepaliveUpdates>,
+    pub(crate) keepalive_updates: Option<KeepaliveUpdates>,
     pub(crate) downstream_started: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -2388,6 +2389,7 @@ pub(crate) async fn send_attempt(
 }
 
 struct ReadyUpstreamAttempt {
+    reasoning_updates: Option<KeepaliveUpdates>,
     gaps: crate::observability::stream_gaps::StreamGaps,
     attempt: PreparedAttempt,
     wire_body: Option<Bytes>,
@@ -2407,7 +2409,7 @@ async fn prepare_upstream_attempt(
     mut prepared: PreparedAttempt,
     incoming_headers: &HeaderMap,
     endpoint: &str,
-    keepalive_updates: Option<&crate::protocols::chat::stream::KeepaliveUpdates>,
+    keepalive_updates: Option<&KeepaliveUpdates>,
 ) -> Result<ReadyUpstreamAttempt, AttemptFailure> {
     let interactions = crate::protocols::interactions::is_route(endpoint);
     if !reqwest::Url::parse(&prepared.url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
@@ -2469,7 +2471,7 @@ async fn prepare_upstream_attempt(
     );
     let timeouts = policy.timeouts;
     if let Some(updates) = keepalive_updates {
-        updates.send_replace(policy.keepalive_interval);
+        updates.send_modify(|state| state.interval = policy.keepalive_interval);
     }
     let proxy = policy.proxy.as_deref();
     let http1_only = policy.http1_only;
@@ -2625,6 +2627,9 @@ async fn prepare_upstream_attempt(
     let gaps = crate::observability::stream_gaps::StreamGaps::default();
     gaps.configure(prepared.passive);
     Ok(ReadyUpstreamAttempt {
+        reasoning_updates: keepalive_updates
+            .filter(|_| endpoint == "/v1/chat/completions" && prepared.downstream_stream)
+            .cloned(),
         gaps,
         attempt: prepared,
         wire_body,
@@ -2645,6 +2650,7 @@ async fn dispatch_upstream_attempt(
     require_access_programs: bool,
 ) -> Result<AttemptSuccess, AttemptFailure> {
     let ReadyUpstreamAttempt {
+        reasoning_updates,
         gaps,
         attempt: prepared,
         client,
@@ -3063,6 +3069,7 @@ async fn dispatch_upstream_attempt(
                         .map(|duration| tokio::time::Instant::from_std(send_started + duration)),
                     required_tool,
                     prepared.reject_undeclared_gemini_web_search,
+                    reasoning_updates.as_ref(),
                 )
                 .await
                 .map_err(|failure| AttemptFailure {
@@ -3200,6 +3207,7 @@ async fn dispatch_upstream_attempt(
                     timeouts.idle,
                     remaining_timeout(timeouts.total, send_started.elapsed()),
                     false,
+                    reasoning_updates.as_ref(),
                 )
                 .await
                 .map_err(|failure| AttemptFailure {
@@ -3257,6 +3265,7 @@ async fn dispatch_upstream_attempt(
                     .map(|duration| tokio::time::Instant::from_std(send_started + duration)),
                 required_tool,
                 prepared.reject_undeclared_gemini_web_search,
+                reasoning_updates.as_ref(),
             )
             .await
             .map_err(|failure| AttemptFailure {

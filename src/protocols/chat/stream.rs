@@ -29,7 +29,25 @@ const MAX_PRECOMMIT_BYTES: usize = 1024 * 1024;
 
 const HEARTBEAT: &[u8] = b": keepalive\n\n";
 
-pub type KeepaliveUpdates = watch::Sender<Option<Duration>>;
+// One watch per downstream request. Changing providers replaces the timer
+// without losing a progress signal from the previous attempt.
+#[derive(Clone, Copy, Default)]
+pub struct KeepaliveState {
+    pub interval: Option<Duration>,
+    reasoning_started: bool,
+}
+
+pub type KeepaliveUpdates = watch::Sender<KeepaliveState>;
+
+pub(crate) fn signal_reasoning(updates: &mut Option<&KeepaliveUpdates>) {
+    if let Some(tx) = updates.take() {
+        tx.send_if_modified(|state| {
+            let first = !state.reasoning_started;
+            state.reasoning_started = true;
+            first
+        });
+    }
+}
 
 async fn tick(deadline: Option<Instant>) {
     match deadline {
@@ -46,7 +64,7 @@ fn next_tick(interval: Option<Duration>) -> Option<Instant> {
 /// the complete retry loop still runs, and a terminal failure becomes an SSE error.
 pub async fn with_keepalive<F>(
     future: F,
-    updates: watch::Receiver<Option<Duration>>,
+    updates: watch::Receiver<KeepaliveState>,
     downstream_started: Arc<AtomicBool>,
 ) -> Response<Body>
 where
@@ -57,7 +75,7 @@ where
 
 pub async fn with_responses_keepalive<F>(
     future: F,
-    updates: watch::Receiver<Option<Duration>>,
+    updates: watch::Receiver<KeepaliveState>,
     downstream_started: Arc<AtomicBool>,
 ) -> Response<Body>
 where
@@ -68,7 +86,7 @@ where
 
 async fn with_keepalive_inner<F>(
     future: F,
-    mut updates: watch::Receiver<Option<Duration>>,
+    mut updates: watch::Receiver<KeepaliveState>,
     responses: bool,
     downstream_started: Arc<AtomicBool>,
 ) -> Response<Body>
@@ -76,16 +94,18 @@ where
     F: Future<Output = Response<Body>> + Send + 'static,
 {
     let mut future = Box::pin(future);
-    let mut interval = *updates.borrow_and_update();
+    let mut state = *updates.borrow_and_update();
+    let mut interval = state.interval;
     let mut deadline = next_tick(interval);
     let mut updates_open = true;
-    loop {
+    while !state.reasoning_started {
         tokio::select! {
             biased;
-            response = &mut future => return heartbeat_body(response, *updates.borrow()),
+            response = &mut future => return heartbeat_body(response, updates.borrow().interval),
             changed = updates.changed(), if updates_open => {
                 updates_open = changed.is_ok();
-                interval = *updates.borrow_and_update();
+                state = *updates.borrow_and_update();
+                interval = state.interval;
                 deadline = next_tick(interval);
             }
             () = tick(deadline) => break,
@@ -105,8 +125,13 @@ where
                 response = &mut future => break response,
                 changed = updates.changed(), if updates_open => {
                     updates_open = changed.is_ok();
-                    interval = *updates.borrow_and_update();
-                    deadline = next_tick(interval);
+                    // Reasoning can start after a periodic heartbeat. It must
+                    // neither emit another initial comment nor delay the next tick.
+                    let next = updates.borrow_and_update().interval;
+                    if next != interval {
+                        interval = next;
+                        deadline = next_tick(interval);
+                    }
                 }
                 () = tick(deadline) => {
                     // A slow reader must not stop polling the upstream retry loop.
@@ -115,7 +140,7 @@ where
                 }
             }
         };
-        interval = *updates.borrow();
+        interval = updates.borrow().interval;
         if is_sse(&response) && response.status().is_success() {
             let mut body = heartbeat_body(response, interval)
                 .into_body()
@@ -232,13 +257,14 @@ pub async fn preflight(
     deadline: Option<Instant>,
     required_tool: Option<&RequiredTool>,
     reject_web_search: bool,
+    reasoning_updates: Option<&KeepaliveUpdates>,
 ) -> Result<Translation, PrecommitFailure> {
     let Translation { response, outcome } = translation;
     let (parts, body) = response.into_parts();
     let mut body = body.into_data_stream();
     let mut buffer = Vec::new();
     let mut retained = Vec::new();
-    let mut tool_gate = required_tool.map(ToolGate::new);
+    let mut tool_gate = required_tool.map(|tool| ToolGate::new(tool, reasoning_updates));
     loop {
         while let Some((end, separator)) =
             crate::protocols::provider_stream::next_event_boundary(&buffer)
@@ -301,14 +327,16 @@ fn missing_tool_call() -> PrecommitFailure {
 
 struct ToolGate<'a> {
     required: &'a RequiredTool,
+    reasoning_updates: Option<&'a KeepaliveUpdates>,
     satisfied: HashSet<u64>,
     refusals: HashSet<u64>,
 }
 
 impl<'a> ToolGate<'a> {
-    fn new(required: &'a RequiredTool) -> Self {
+    fn new(required: &'a RequiredTool, reasoning_updates: Option<&'a KeepaliveUpdates>) -> Self {
         Self {
             required,
+            reasoning_updates,
             satisfied: HashSet::new(),
             refusals: HashSet::new(),
         }
@@ -321,6 +349,13 @@ impl<'a> ToolGate<'a> {
                 continue;
             }
             let delta = &choice["delta"];
+            if self.reasoning_updates.is_some()
+                && ["reasoning_content", "reasoning"]
+                    .iter()
+                    .any(|name| delta[*name].as_str().is_some_and(|s| !s.trim().is_empty()))
+            {
+                signal_reasoning(&mut self.reasoning_updates);
+            }
             if has_refusal(delta) {
                 self.refusals.insert(index);
             }
@@ -474,7 +509,7 @@ mod tests {
         let required =
             RequiredTool::from_request(&json!({"tool_choice":"required", "n":2})).unwrap();
         let call = json!({"index":0,"delta":{"tool_calls":[{"function":{"name":"lookup"}}]}});
-        let mut gate = ToolGate::new(&required);
+        let mut gate = ToolGate::new(&required, None);
         assert!(!gate.observe(&json!({"choices":[call.clone()]})).unwrap());
         assert!(!gate.observe(&json!({"choices":[call.clone()]})).unwrap());
         assert_eq!(
@@ -483,7 +518,7 @@ mod tests {
                 .failure_reason,
             Some(MISSING_TOOL_CALL)
         );
-        let mut gate = ToolGate::new(&required);
+        let mut gate = ToolGate::new(&required, None);
         assert!(gate
             .observe(&json!({"choices":[call,{"index":1,"finish_reason":"length"}]}))
             .unwrap());
@@ -506,6 +541,7 @@ mod tests {
             Some(Instant::now() + Duration::from_secs(1)),
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -520,7 +556,10 @@ mod tests {
 
     #[tokio::test]
     async fn fast_failure_keeps_http_status_but_heartbeat_failure_is_explicit_sse() {
-        let (tx, rx) = watch::channel(Some(Duration::from_millis(15)));
+        let (tx, rx) = watch::channel(KeepaliveState {
+            interval: Some(Duration::from_millis(15)),
+            ..Default::default()
+        });
         let started = Arc::default();
         let response = with_keepalive(
             async {
@@ -588,7 +627,10 @@ mod tests {
             }
         }
         let (dropped, observed) = tokio::sync::oneshot::channel();
-        let (_tx, rx) = watch::channel(Some(Duration::from_millis(5)));
+        let (_tx, rx) = watch::channel(KeepaliveState {
+            interval: Some(Duration::from_millis(5)),
+            ..Default::default()
+        });
         let response = with_keepalive(
             async move {
                 let _guard = OnDrop(Some(dropped));
@@ -607,7 +649,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_full_heartbeat_queue_does_not_block_upstream_progress() {
-        let (_tx, rx) = watch::channel(Some(Duration::from_millis(1)));
+        let (_tx, rx) = watch::channel(KeepaliveState {
+            interval: Some(Duration::from_millis(1)),
+            ..Default::default()
+        });
         let (completed, observed) = tokio::sync::oneshot::channel();
         let response = with_keepalive(
             async move {

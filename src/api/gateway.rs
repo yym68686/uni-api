@@ -346,7 +346,7 @@ pub async fn handle(state: AppState, request: Request, resource_wait: Duration) 
             .routing
             .require_access_programs(&execution.api_key, &execution.request_model);
     if use_guarded_stream && !inspect_access_programs {
-        let (tx, rx) = tokio::sync::watch::channel(None);
+        let (tx, rx) = tokio::sync::watch::channel(Default::default());
         execution.keepalive_updates = Some(tx);
         let downstream_started = execution.downstream_started.clone();
         if execution.path == "/v1/responses" {

@@ -1,3 +1,4 @@
+use crate::protocols::chat::stream::{signal_reasoning, KeepaliveUpdates};
 use crate::routing::timeouts::positive_duration;
 use axum::body::Body;
 use axum::http::{HeaderValue, Response};
@@ -242,6 +243,7 @@ pub async fn translate_responses_to_chat(
     idle_timeout_seconds: Option<f64>,
     total_timeout_seconds: Option<f64>,
     emit_precommit_comment: bool,
+    mut reasoning_updates: Option<&KeepaliveUpdates>,
 ) -> Result<Translation, PrecommitFailure> {
     let status = response.status();
     let content_type = response
@@ -281,7 +283,13 @@ pub async fn translate_responses_to_chat(
             timing.observe_sse(&event);
             match decision {
                 PrecommitDecision::Ignore => {}
-                PrecommitDecision::Retain { reasoning } => {
+                PrecommitDecision::Retain {
+                    reasoning,
+                    progress,
+                } => {
+                    if progress {
+                        signal_reasoning(&mut reasoning_updates);
+                    }
                     let mut event = event;
                     event.extend_from_slice(b"\n\n");
                     retained
@@ -708,7 +716,7 @@ pub(crate) fn next_event_boundary(buffer: &[u8]) -> Option<(usize, usize)> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PrecommitDecision {
     Ignore,
-    Retain { reasoning: bool },
+    Retain { reasoning: bool, progress: bool },
     Commit,
 }
 
@@ -919,11 +927,20 @@ fn responses_event_has_output(
 
 fn responses_event_precommit_decision(event_type: &str, payload: &Value) -> PrecommitDecision {
     if crate::protocols::responses::events::is_reasoning_progress(event_type, payload) {
-        PrecommitDecision::Retain { reasoning: true }
+        PrecommitDecision::Retain {
+            reasoning: true,
+            progress: matches!(
+                event_type,
+                "response.reasoning_summary_text.delta" | "response.reasoning_text.delta"
+            ) && responses_event_has_real_output(event_type, payload),
+        }
     } else if responses_event_has_real_output(event_type, payload) {
         PrecommitDecision::Commit
     } else if responses_event_has_nonempty_output(event_type, payload) {
-        PrecommitDecision::Retain { reasoning: false }
+        PrecommitDecision::Retain {
+            reasoning: false,
+            progress: false,
+        }
     } else {
         PrecommitDecision::Ignore
     }
@@ -3318,14 +3335,14 @@ mod tests {
                 b"data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking\"}"
             )
             .unwrap(),
-            PrecommitDecision::Retain {reasoning:true}
+            PrecommitDecision::Retain {reasoning:true, progress:true}
         );
         assert_eq!(
             classify_responses_precommit_event(
                 b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\" \\n\\t\"}"
             )
             .unwrap(),
-            PrecommitDecision::Retain {reasoning:false}
+            PrecommitDecision::Retain {reasoning:false, progress:false}
         );
         assert_eq!(
             classify_responses_precommit_event(
@@ -3375,6 +3392,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         )
         .await
         .unwrap();
@@ -3523,6 +3541,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         )
         .await
         .unwrap();
@@ -3566,6 +3585,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         )
         .await
         .unwrap();
@@ -3603,6 +3623,7 @@ mod tests {
             None,
             None,
             true,
+            None,
         )
         .await
         {

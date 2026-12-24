@@ -26,6 +26,40 @@ class Upstream(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def reasoning_prefix(self, bad):
+        scenario = self.server.scenario
+        winning = not bad or scenario == 'reasoning_success'
+        if self.path.endswith('/responses'):
+            def send(kind, **fields):
+                self.wfile.write(('data: ' + json.dumps({'type': kind, **fields}) + '\n\n').encode())
+                self.wfile.flush()
+
+            send('response.created', response={'id': 'resp_fixture', 'status': 'in_progress'})
+            send('response.output_item.added', item={'type': 'reasoning', 'summary': []})
+            send('response.reasoning_summary_text.delta', delta='  ')
+            if scenario == 'reasoning_empty':
+                time.sleep(.05)
+                return True
+            kind = 'response.reasoning_summary_text.delta' if winning else 'response.reasoning_text.delta'
+            for _ in range(3):
+                send(kind, delta='winner' if winning else 'discard-me')
+        else:
+            self.wfile.write(b'data: {"choices":[{"delta":{"reasoning_content":"discard-me"}}]}\n\n')
+            self.wfile.flush()
+        if bad:
+            # Do not produce an answer or fail over until the client actually saw the comment.
+            if not self.server.heartbeat_seen.wait(2):
+                self.server.missed = True
+            if winning:
+                return True
+            if scenario == 'reasoning_timeout':
+                time.sleep(STALL)
+            elif self.path.endswith('/responses'):
+                send('response.failed', response={'status': 'failed', 'error': {'code': 'server_error'}})
+            return False
+        time.sleep(.05)
+        return True
+
     def do_POST(self):
         self.rfile.read(int(self.headers.get('Content-Length', 0)))
         self.server.hits.append(self.path)
@@ -39,6 +73,8 @@ class Upstream(BaseHTTPRequestHandler):
             self.send_header('Content-Type', 'text/event-stream')
             self.end_headers()
             self.wfile.flush()
+            if self.server.scenario.startswith('reasoning_') and not self.reasoning_prefix(bad):
+                return
             if scenario in ('empty', 'done', 'error'):
                 if scenario == 'done':
                     self.wfile.write(b'data: [DONE]\n\n')
@@ -84,11 +120,15 @@ def verify(binary, kind, scenario, keepalive=KEEPALIVE, all_fail=False, global_i
     upstream.scenario = scenario
     upstream.all_fail = all_fail
     upstream.single_provider = single_provider
+    upstream.heartbeat_seen = threading.Event()
+    upstream.missed = False
     threading.Thread(target=upstream.serve_forever, daemon=True).start()
     suffix = {'chat': '/v1/chat/completions', 'responses': '/v1/responses', 'claude': '/v1/messages'}[kind]
     with tempfile.TemporaryDirectory(prefix='uni-chat-keepalive-') as directory:
         root = Path(directory)
         preferences = {'model_timeout': {'default': TIMEOUT}, 'cooldown_period': 30}
+        if scenario.startswith('reasoning_') and scenario != 'reasoning_timeout':
+            preferences['model_timeout']['default'] = 3
         if scenario == 'postcommit_stall':
             preferences['timeout_policy'] = {'default': {'idle': TIMEOUT}}
         if not global_interval:
@@ -127,12 +167,15 @@ def verify(binary, kind, scenario, keepalive=KEEPALIVE, all_fail=False, global_i
                         time.sleep(.05)
                 else:
                     raise RuntimeError('fixture did not start')
-                for number in range(1 if all_fail else 2):
+                reasoning = scenario.startswith('reasoning_')
+                for number in range(1 if all_fail or reasoning else 2):
                     before = len(upstream.hits)
                     conn = http.client.HTTPConnection('127.0.0.1', port, timeout=4)
                     started = time.monotonic()
-                    conn.request('POST', '/v1/chat/completions',
-                                 json.dumps({'model': 'm', 'stream': True, 'messages': [{'role': 'user', 'content': 'test'}]}),
+                    payload = {'model': 'm', 'stream': True, 'messages': [{'role': 'user', 'content': 'test'}]}
+                    if scenario == 'reasoning_tool':
+                        payload.update(tool_choice='required', tools=[{'type': 'function', 'function': {'name': 'test'}}])
+                    conn.request('POST', '/v1/chat/completions', json.dumps(payload),
                                  {'Authorization': 'Bearer fixture-key', 'Content-Type': 'application/json'})
                     response = conn.getresponse()
                     header_time = time.monotonic() - started
@@ -140,6 +183,8 @@ def verify(binary, kind, scenario, keepalive=KEEPALIVE, all_fail=False, global_i
                     try:
                         while chunk := response.read1(65536):
                             parts.append(chunk)
+                            if reasoning and b''.join(parts).startswith(b': keepalive\n\n'):
+                                upstream.heartbeat_seen.set()
                     except (http.client.HTTPException, OSError) as exc:
                         error = exc
                     conn.close()
@@ -147,7 +192,21 @@ def verify(binary, kind, scenario, keepalive=KEEPALIVE, all_fail=False, global_i
                     hits = [path.split('/')[1] for path in upstream.hits[before:]]
                     diagnostic = (kind, scenario, keepalive, number, response.status, hits, body, error)
                     heartbeat_enabled = 0 < keepalive <= TIMEOUT
-                    if all_fail:
+                    if scenario == 'reasoning_empty':
+                        assert response.status == 200 and 'OK' in body and ': keepalive' not in body, diagnostic
+                    elif reasoning:
+                        assert response.status == 200 and error is None and not upstream.missed, diagnostic
+                        assert body.startswith(': keepalive\n\n') and 'discard-me' not in body, diagnostic
+                        expected = ['bad'] if scenario == 'reasoning_success' else ['bad', 'good']
+                        assert hits == expected, diagnostic
+                        comments = body.count(': keepalive')
+                        assert (comments > 1 if keepalive else comments == 1), diagnostic
+                        if all_fail:
+                            assert '"error"' in body and '"status_code":' in body and '[DONE]' not in body, diagnostic
+                        else:
+                            assert body.count('winner') == 3 and 'OK' in body and '[DONE]' in body, diagnostic
+                            assert body.index('winner') < body.index('OK'), diagnostic
+                    elif all_fail:
                         assert hits == ['bad', 'good'], diagnostic
                         assert '"error"' in body and '[DONE]' not in body and error is None, diagnostic
                         assert response.status == (200 if heartbeat_enabled else 504), diagnostic
@@ -190,6 +249,11 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('binary', type=Path)
     binary = parser.parse_args().binary.resolve()
+    for scenario in ['reasoning_success', 'reasoning_retry', 'reasoning_empty', 'reasoning_timeout']:
+        verify(binary, 'responses', scenario, 0)
+    verify(binary, 'responses', 'reasoning_retry', 0, all_fail=True)
+    verify(binary, 'responses', 'reasoning_timeout', KEEPALIVE)
+    verify(binary, 'chat', 'reasoning_tool', 0, all_fail=True)
     for kind in ['chat', 'responses', 'claude']:
         for scenario in ['headers_delay', 'body_stall', 'heartbeat_stall', 'empty']:
             verify(binary, kind, scenario)
