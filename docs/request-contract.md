@@ -27,8 +27,9 @@ execution retains protocol conversion and other endpoint transports.
   Shared cooldowns still block search. HTTP 400 retains its request-scoped policy.
 * For `/v1/messages`, sub2api's explicit HTTP 403 `permission_error` denying
   Messages dispatch uses its own endpoint cooldown. It leaves Responses,
-  Chat, provider keys and the model circuit available. Other HTTP 403 errors
-  retain their normal policy. Use `exclude_endpoints: ["/v1/messages"]` for
+  Chat, provider keys and the model circuit available. Content filtering is
+  request-local. Explicit billing and credential evidence follows the
+  [cooldown policy](cooldown.md). Use `exclude_endpoints: ["/v1/messages"]` for
   a group known to disable this interface at import time.
 * `ResolvedAttemptPolicy` resolves proxy, HTTP version, timeouts, keepalive and
   Responses commit/normalization limits from the fixed snapshot. Codex OAuth

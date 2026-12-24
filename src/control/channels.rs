@@ -418,6 +418,9 @@ impl Controls {
 
 impl GatewayRuntime {
     pub(crate) async fn record_audio_denial(&self, snapshot: &Snapshot, provider: &str) {
+        if self.is_diagnostic() {
+            return;
+        }
         let Some(pinned) = &self.request_rules else {
             return;
         };

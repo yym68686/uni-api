@@ -24,7 +24,7 @@ use crate::providers::video::normalize_callxyq_video_response;
 use crate::providers::video::normalize_lingjing_video_response;
 use crate::providers::video::remember_video_task;
 use crate::providers::video::VideoTaskRoute;
-use crate::routing::failure::{classify_provider_failure, messages_dispatch_denied};
+use crate::routing::failure::classify_provider_failure;
 use crate::routing::model_refusal;
 use crate::routing::payload_413;
 use crate::routing::timeouts::{earliest_timeout, positive_duration, remaining_timeout};
@@ -130,7 +130,7 @@ pub(crate) async fn next_generic_hedge_plan(
     execution: &AttemptLoop,
     unknown_400: &mut crate::routing::unknown_400::Budget,
     payload_413: &mut payload_413::Retry,
-    cursor: &mut usize,
+    cursor: &mut crate::routing::retry::Cursor,
     last_status: &mut StatusCode,
     last_detail: &mut String,
 ) -> Option<GenericHedgePlan> {
@@ -140,14 +140,14 @@ pub(crate) async fn next_generic_hedge_plan(
     let route = &execution.route;
     while payload_413.has_candidate()
         || (!payload_413.active()
-            && *cursor < route.scan_limit(execution.max_attempts, route.providers.len()))
+            && cursor.available(route.scan_limit(execution.max_attempts, route.providers.len())))
     {
-        let attempt_index = *cursor;
-        *cursor += 1;
+        let attempt_index = cursor.ordinal;
+        cursor.ordinal += 1;
         let provider_index = if payload_413.active() {
             payload_413.next_candidate().expect("nonempty candidates")
         } else {
-            route.candidate_index(attempt_index, route.providers.len())
+            cursor.select(route, route.providers.len())
         };
         let provider = route.providers[provider_index].clone();
         if !execution
@@ -526,7 +526,7 @@ pub(crate) async fn run_hedged_attempt_loop(
     let mut scheduler = HedgeScheduler::new(hedging.max_inflight_attempts);
     let mut retried_buffer = false;
     let mut pending = HashMap::new();
-    let mut cursor = 0usize;
+    let mut cursor = crate::routing::retry::Cursor::default();
     let mut trigger_count = 0usize;
     let mut cancelled_count = 0usize;
     let mut last_status = StatusCode::BAD_GATEWAY;
@@ -771,10 +771,8 @@ pub(crate) async fn run_hedged_attempt_loop(
                     endpoint: execution.path.clone(),
                     stream: context.downstream_stream,
                 });
-                if !failure.failure_reason.starts_with("compaction_")
-                    && (!policy.request_scoped || policy.force_quota_cooldown)
-                {
-                    execution
+                if !policy.request_scoped
+                    && execution
                         .state
                         .runtime
                         .cool_failed_route(FailedRoute {
@@ -786,18 +784,30 @@ pub(crate) async fn run_hedged_attempt_loop(
                             status: failure.status.as_u16(),
                             detail: &failure.detail,
                             provider_model_unavailable: policy.provider_model_unavailable,
-                            force_quota_cooldown: policy.force_quota_cooldown,
+                            reason: &failure.failure_reason,
+                            attempt_id: &format!(
+                                "{}-r{}",
+                                execution.request_id,
+                                context.attempt_index + 1
+                            ),
                         })
-                        .await;
+                        .await
+                    && policy.retryable
+                    && !payload_413.active()
+                {
+                    cursor.prefer_sibling(&execution.route.providers, &context.provider);
                 }
                 if context.provider.engine.eq_ignore_ascii_case("codex")
                     && context.provider_key.contains(',')
                     && matches!(failure.status.as_u16(), 401..=403)
-                    && !messages_dispatch_denied(
+                    && !execution.state.runtime.is_diagnostic()
+                    && crate::routing::health::classify(
                         &execution.path,
                         failure.status.as_u16(),
                         &failure.detail,
-                    )
+                        false,
+                        &failure.failure_reason,
+                    ) == crate::routing::health::Fault::Key
                 {
                     execution
                         .state
@@ -851,7 +861,10 @@ pub(crate) async fn run_hedged_attempt_loop(
                 retried_buffer |= local;
                 if retryable
                     && allow_buffer_retry
-                    && failure.failure_reason != "stream_collection_after_output"
+                    && !matches!(
+                        failure.failure_reason.as_str(),
+                        "stream_collection_after_output" | "local_collection_after_output"
+                    )
                     && scheduler.has_capacity()
                     && execution.state.responses.allow_extra(!scheduler.is_empty())
                 {
@@ -992,7 +1005,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
     let mut last_response_route = None;
     let mut upstream_failed = false;
 
-    let mut cursor = 0;
+    let mut cursor = crate::routing::retry::Cursor::default();
     let compaction_request = crate::routing::filters::request_type_for_endpoint(
         input.payload.as_ref().and_then(Value::as_object),
         &path,
@@ -1039,20 +1052,20 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
     };
     while (payload_413.has_candidate()
         || (!payload_413.active()
-            && (cursor < scan_limit || cache_fallback.is_some())
-            && (!compaction_request || cursor < providers.len())))
+            && (cursor.available(scan_limit) || cache_fallback.is_some())
+            && (!compaction_request || cursor.ordinal < providers.len())))
         && unknown_400.can_attempt(max_attempts.saturating_add(access_programs_rejected.len()))
     {
-        let attempt_index = cursor;
-        let cache_last_resort = !payload_413.active() && cursor >= scan_limit;
+        let attempt_index = cursor.ordinal;
+        let cache_last_resort = !payload_413.active() && !cursor.available(scan_limit);
         let provider = if payload_413.active() {
             providers[payload_413.next_candidate().expect("nonempty candidates")].clone()
         } else if cache_last_resort {
             cache_fallback.take().unwrap()
         } else {
-            providers[route.candidate_index(attempt_index, providers.len())].clone()
+            providers[cursor.select(&route, providers.len())].clone()
         };
-        cursor += 1;
+        cursor.ordinal += 1;
         if access_programs_rejected.contains(provider.name.as_ref()) {
             routing_trace.skipped(
                 attempt_index,
@@ -1683,9 +1696,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                                 auto_retry,
                                 wire_model.as_deref(),
                             );
-                            if !fingerprint_probe
-                                && (!policy.request_scoped || policy.force_quota_cooldown)
-                            {
+                            if !fingerprint_probe && !policy.request_scoped {
                                 outcome_state
                                     .runtime
                                     .cool_failed_route(FailedRoute {
@@ -1698,18 +1709,26 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                                         detail: &outcome.detail,
                                         provider_model_unavailable: policy
                                             .provider_model_unavailable,
-                                        force_quota_cooldown: policy.force_quota_cooldown,
+                                        reason: outcome.failure_reason.unwrap_or_default(),
+                                        attempt_id: &format!(
+                                            "{}-r{}",
+                                            outcome_request_id,
+                                            attempt_index + 1
+                                        ),
                                     })
                                     .await;
                             }
                             if outcome_provider.engine.eq_ignore_ascii_case("codex")
                                 && outcome_provider_key.contains(',')
                                 && matches!(policy.status, 401..=403)
-                                && !messages_dispatch_denied(
+                                && !outcome_state.runtime.is_diagnostic()
+                                && crate::routing::health::classify(
                                     &outcome_path,
                                     policy.status,
                                     &outcome.detail,
-                                )
+                                    false,
+                                    outcome.failure_reason.unwrap_or_default(),
+                                ) == crate::routing::health::Fault::Key
                             {
                                 outcome_state.codex_oauth.clear(&outcome_provider_key).await;
                             }
@@ -1914,10 +1933,8 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                 });
                 if !strict_search
                     && !fingerprint_probe
-                    && !failure.failure_reason.starts_with("compaction_")
-                    && (!policy.request_scoped || policy.force_quota_cooldown)
-                {
-                    state
+                    && !policy.request_scoped
+                    && state
                         .runtime
                         .cool_failed_route(FailedRoute {
                             endpoint: &path,
@@ -1932,14 +1949,27 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                             status: failure.status.as_u16(),
                             detail: &failure.detail,
                             provider_model_unavailable: policy.provider_model_unavailable,
-                            force_quota_cooldown: policy.force_quota_cooldown,
+                            reason: &failure.failure_reason,
+                            attempt_id: &format!("{}-r{}", request_id, attempt_index + 1),
                         })
-                        .await;
+                        .await
+                    && policy.retryable
+                    && !payload_413.active()
+                    && !compaction_request
+                {
+                    cursor.prefer_sibling(providers, &provider);
                 }
                 if provider.engine.eq_ignore_ascii_case("codex")
                     && provider_key_raw.contains(',')
                     && matches!(failure.status.as_u16(), 401..=403)
-                    && !messages_dispatch_denied(&path, failure.status.as_u16(), &failure.detail)
+                    && !state.runtime.is_diagnostic()
+                    && crate::routing::health::classify(
+                        &path,
+                        failure.status.as_u16(),
+                        &failure.detail,
+                        false,
+                        &failure.failure_reason,
+                    ) == crate::routing::health::Fault::Key
                 {
                     state.codex_oauth.clear(&provider_key_raw).await;
                 }
@@ -2060,7 +2090,10 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                 }
                 if interactions
                     || !retryable
-                    || failure.failure_reason == "stream_collection_after_output"
+                    || matches!(
+                        failure.failure_reason.as_str(),
+                        "stream_collection_after_output" | "local_collection_after_output"
+                    )
                 {
                     break;
                 }
@@ -2275,6 +2308,9 @@ impl AttemptFailure {
             || matches!(
                 self.failure_reason.as_str(),
                 "upstream_400_sse"
+                    | crate::routing::health::LOCAL_COLLECT_LIMIT
+                    | crate::routing::health::LOCAL_BODY_LIMIT
+                    | "local_collection_after_output"
                     | crate::protocols::gemini::grounding::MISSING
                     | crate::protocols::messages::MODEL_REFUSAL
                     | crate::protocols::responses::processor::EMPTY_ACCESS_PROGRAMS
@@ -2312,7 +2348,6 @@ impl AttemptFailure {
                 retryable: true,
                 request_scoped: true,
                 provider_model_unavailable: false,
-                force_quota_cooldown: false,
             };
         }
         if self.failure_reason == crate::protocols::messages::MODEL_REFUSAL {
@@ -2321,7 +2356,6 @@ impl AttemptFailure {
                 retryable: auto_retry,
                 request_scoped: true,
                 provider_model_unavailable: false,
-                force_quota_cooldown: false,
             };
         }
         let mut policy = classify_provider_failure(
@@ -2332,15 +2366,8 @@ impl AttemptFailure {
             auto_retry,
             upstream_model,
         );
-        // Keep the existing retry decision. Tool constraints and the local
-        // precommit budget apply only to this request.
-        if is_precommit_limit(Some(&self.failure_reason))
-            || matches!(
-                self.failure_reason.as_str(),
-                crate::protocols::chat::MISSING_TOOL_CALL
-                    | crate::protocols::chat::UNDECLARED_TOOL_CALL
-            )
-        {
+        // Honor the original retry decision independently of health.
+        if crate::routing::health::local(&self.failure_reason) {
             policy.request_scoped = true;
         }
         policy
@@ -2674,16 +2701,6 @@ async fn dispatch_upstream_attempt(
         response: None,
         refusal: None,
     })?;
-    // For a Messages 403 the body distinguishes group capabilities from
-    // actual credential rejection during a key rollout.
-    let check_dispatch = response.status() == StatusCode::FORBIDDEN
-        && endpoint.trim_end_matches('/') == "/v1/messages";
-    if !check_dispatch {
-        state
-            .runtime
-            .upstream
-            .observe_response(&billing_secret, response.status().as_u16());
-    }
     if let Some(dispatch) = &prepared.dispatch {
         dispatch.billing.headers(
             response.headers(),
@@ -2709,12 +2726,9 @@ async fn dispatch_upstream_attempt(
             dispatch.billing.error_body(status.as_u16(), &body);
         }
         let detail = String::from_utf8_lossy(&body).into_owned();
-        if check_dispatch && !messages_dispatch_denied(endpoint, status.as_u16(), &detail) {
-            state
-                .runtime
-                .upstream
-                .observe_response(&billing_secret, status.as_u16());
-        }
+        state
+            .runtime
+            .observe_credential(&billing_secret, endpoint, status.as_u16(), &detail);
         if prepared.require_grounding
             && crate::protocols::gemini::grounding::rejected(status.as_u16(), &detail)
         {
@@ -2919,12 +2933,37 @@ async fn dispatch_upstream_attempt(
                 == crate::protocols::responses::processor::EMPTY_ACCESS_PROGRAMS
             {
                 crate::protocols::responses::processor::EMPTY_ACCESS_PROGRAMS
+            } else if failure.outcome["failure_reason"]
+                == crate::routing::health::LOCAL_COLLECT_LIMIT
+            {
+                if failure.outcome["retry_allowed"] == false {
+                    "local_collection_after_output"
+                } else {
+                    crate::routing::health::LOCAL_COLLECT_LIMIT
+                }
             } else if failure.outcome["retry_allowed"] == false {
-                "stream_collection_after_output"
+                let reason = crate::routing::health::semantic_reason(
+                    &failure.outcome["payload"],
+                    failure.status,
+                    &failure.detail,
+                    "",
+                );
+                if crate::routing::health::semantic_fault(reason)
+                    == Some(crate::routing::health::Fault::Request)
+                {
+                    "local_collection_after_output"
+                } else {
+                    "stream_collection_after_output"
+                }
             } else if crate::routing::unknown_400::upstream_outcome(&failure.outcome) {
                 "upstream_400_sse"
             } else {
-                "protocol_error"
+                crate::routing::health::semantic_reason(
+                    &failure.outcome["payload"],
+                    failure.status,
+                    &failure.detail,
+                    "protocol_error",
+                )
             }
             .into(),
             status: StatusCode::from_u16(failure.status).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -3318,7 +3357,12 @@ async fn dispatch_upstream_attempt(
         )
         .await
         .map_err(|error| AttemptFailure {
-            failure_reason: "other".into(),
+            failure_reason: if error.kind() == std::io::ErrorKind::FileTooLarge {
+                crate::routing::health::LOCAL_BODY_LIMIT
+            } else {
+                "other"
+            }
+            .into(),
             status: StatusCode::BAD_GATEWAY,
             detail: format!("Read upstream response failed: {error}"),
             upstream_url: prepared.url.clone(),
@@ -3446,7 +3490,12 @@ async fn dispatch_upstream_attempt(
         )
         .await
         .map_err(|error| AttemptFailure {
-            failure_reason: "other".into(),
+            failure_reason: if error.kind() == std::io::ErrorKind::FileTooLarge {
+                crate::routing::health::LOCAL_BODY_LIMIT
+            } else {
+                "other"
+            }
+            .into(),
             status: StatusCode::BAD_GATEWAY,
             detail: format!("Read upstream response failed: {error}"),
             upstream_url: prepared.url.clone(),
@@ -3463,7 +3512,12 @@ async fn dispatch_upstream_attempt(
         )
         .await
         .map_err(|error| AttemptFailure {
-            failure_reason: "other".into(),
+            failure_reason: if error.kind() == std::io::ErrorKind::FileTooLarge {
+                crate::routing::health::LOCAL_BODY_LIMIT
+            } else {
+                "other"
+            }
+            .into(),
             status: StatusCode::BAD_GATEWAY,
             detail: format!("Read upstream response failed: {error}"),
             upstream_url: prepared.url.clone(),

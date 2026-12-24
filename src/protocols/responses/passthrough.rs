@@ -185,7 +185,12 @@ impl Observer {
                     if status == 400 {
                         "upstream_400"
                     } else {
-                        "upstream_response_failed"
+                        crate::routing::health::semantic_reason(
+                            payload,
+                            status,
+                            &detail,
+                            "upstream_response_failed",
+                        )
                     },
                     status,
                     detail,

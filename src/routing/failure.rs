@@ -76,7 +76,6 @@ pub(crate) fn classify_provider_failure(
             retryable: false,
             request_scoped: true,
             provider_model_unavailable: false,
-            force_quota_cooldown: false,
         };
     }
     let provider_model_unavailable = is_provider_model_unavailable(original_status, detail);
@@ -88,7 +87,6 @@ pub(crate) fn classify_provider_failure(
         retryable: auto_retry && !request_scoped,
         request_scoped,
         provider_model_unavailable,
-        force_quota_cooldown: false,
     }
 }
 
@@ -188,6 +186,21 @@ pub(crate) fn is_missing_persisted_item_error(detail: &str) -> bool {
         && lower.contains("store")
 }
 
+// Only remove bounded, recognizable relay decorations, never match a
+// permission denial merely because arbitrary prose contains an endpoint.
+fn denial_text(message: &str) -> &str {
+    let message = message.trim().trim_end_matches(['.', '。']);
+    let text = message
+        .split_once(" (request id: ")
+        .filter(|(_, suffix)| {
+            suffix.ends_with(')')
+                && suffix.len() <= 160
+                && !suffix[..suffix.len() - 1].contains(['(', ')'])
+        })
+        .map_or(message, |(text, _)| text);
+    text.trim().trim_end_matches(['.', '。'])
+}
+
 /// A sub2api group can allow Responses but forbid Messages for the same key.
 /// Generic account, policy and quota errors still use the shared failure path.
 pub(crate) fn messages_dispatch_denied(endpoint: &str, status: u16, detail: &str) -> bool {
@@ -197,11 +210,13 @@ pub(crate) fn messages_dispatch_denied(endpoint: &str, status: u16, detail: &str
     let Ok(payload) = serde_json::from_str::<Value>(detail) else {
         return false;
     };
-    let error = &payload["error"];
+    let error = payload
+        .get("error")
+        .or_else(|| payload.get("detail"))
+        .unwrap_or(&payload);
     error["type"] == "permission_error"
         && error["message"].as_str().is_some_and(|message| {
-            message
-                .trim()
+            denial_text(message)
                 .eq_ignore_ascii_case("This group does not allow /v1/messages dispatch")
         })
 }
@@ -209,7 +224,7 @@ pub(crate) fn messages_dispatch_denied(endpoint: &str, status: u16, detail: &str
 /// New API can report an unsupported search endpoint as an HTTP 500 with
 /// `invalid_request`. Neither that status nor that code alone is conclusive.
 pub(crate) fn unsupported_alpha_search(status: u16, detail: &str) -> bool {
-    if !matches!(status, 404 | 405 | 500 | 501 | 502) {
+    if !matches!(status, 403 | 404 | 405 | 500 | 501 | 502) {
         return false;
     }
     let parsed = serde_json::from_str::<Value>(detail).ok();
@@ -231,11 +246,7 @@ pub(crate) fn unsupported_alpha_search(status: u16, detail: &str) -> bool {
     } else {
         detail
     };
-    let message = message.trim();
-    let message = message
-        .split_once(" (request id: ")
-        .filter(|(_, suffix)| suffix.ends_with(')'))
-        .map_or(message, |(text, _)| text);
+    let message = denial_text(message);
     message.eq_ignore_ascii_case("channel does not support /v1/alpha/search")
 }
 
@@ -267,7 +278,8 @@ mod tests {
             405,
             r#"{"error":{"code":"unsupported_endpoint"}}"#
         ));
-        for status in [400, 401, 402, 403, 413, 429, 504] {
+        assert!(unsupported_alpha_search(403, message));
+        for status in [400, 401, 402, 413, 429, 504] {
             assert!(!unsupported_alpha_search(status, message));
         }
         for text in [

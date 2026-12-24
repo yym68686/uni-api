@@ -272,9 +272,11 @@ impl GatewayRuntime {
         } else {
             crate::routing::catalog::entries(&snapshot, caller, Some(selected_id))?
         };
-        let cooldowns = self.scheduling.channel_cooldowns.lock().await.clone();
+
         let now = tokio::time::Instant::now();
         let controls = self.channel_controls.read().await.routing_rules();
+        // Do not hold the scheduling lock while rendering a large catalog.
+        let cooldowns = self.scheduling.health.lock().await.clone();
         let mut options_by_provider = std::collections::HashMap::new();
         let mut rows: Vec<Value> = entries.into_iter().filter_map(|(provider, model)| {
             let protocol_options = (endpoint == "all").then(|| options_by_provider.entry(provider.name.clone()).or_insert_with(|| json!(crate::config::model_protocol::options(&provider))).clone());
@@ -284,17 +286,14 @@ impl GatewayRuntime {
                 return None;
             }
             let upstream = provider.models.get(&model)?;
-            let route_cooling = cooldowns.get(&(provider.name.to_string(), upstream.clone())).and_then(|cooldown| cooldown.blocked(endpoint, now));
+            let route_cooling = cooldowns.catalog(self,&provider,upstream,endpoint,now);
             let scope = if !internal && snapshot.routing.explicit(selected_id, &model) { "" } else { selected_id };
             let (eligible, reason) = if (!internal && (snapshot.routing.disabled(selected_id, &model, &provider.name) || snapshot.routing.target_disabled(&controls, selected_id, &model, &provider.name))) || controls.disabled(scope,&model,&provider.name) {
                 (false,"temporarily_disabled")
             } else if provider.api_keys.is_empty() && provider.client_email.is_none() {
                 (false, "no_provider_key")
             } else if let Some(scope) = route_cooling {
-                (false, match scope {
-                    crate::runtime::scheduling::CooldownScope::Channel => "channel_cooldown",
-                    crate::runtime::scheduling::CooldownScope::Endpoint => "endpoint_cooldown",
-                })
+                (false, scope)
             } else { (true, "eligible") };
             let mut row = json!({"provider":provider.name.as_ref(),"model":model,"upstream_model":upstream,"engine":provider.engine.as_ref(),"engine_mode":provider.engine_mode.as_ref(),"endpoint":endpoint,"stream":stream,"eligible":eligible,"reason":reason});
             if crate::protocols::interactions::is_route(endpoint) {

@@ -781,7 +781,12 @@ fn classify_responses_precommit_event(event: &[u8]) -> Result<PrecommitDecision,
             failure_reason: Some(if status_code == 400 {
                 "upstream_400"
             } else {
-                "upstream_response_failed"
+                crate::routing::health::semantic_reason(
+                    &payload,
+                    status_code,
+                    &detail,
+                    "upstream_response_failed",
+                )
             }),
             status_code,
             detail,
@@ -1733,7 +1738,12 @@ impl StreamState {
             crate::protocols::responses::events::responses_semantic_error(value, event_type);
         self.terminal = true;
         self.failure = Some(PrecommitFailure {
-            failure_reason: Some("upstream_response_failed"),
+            failure_reason: Some(crate::routing::health::semantic_reason(
+                value,
+                status_code,
+                &detail,
+                "upstream_response_failed",
+            )),
             status_code,
             detail: detail.clone(),
         });
@@ -2293,6 +2303,9 @@ impl StreamState {
                 failure_reason: failure.failure_reason,
                 terminal_kind: Some(match failure.failure_reason {
                     Some("upstream_response_failed") => "semantic_failure",
+                    Some(reason) if crate::routing::health::semantic_fault(reason).is_some() => {
+                        "semantic_failure"
+                    }
                     Some("transport_error") => "transport_error",
                     Some("downstream_disconnected") => "downstream_disconnected",
                     _ => "protocol_error",

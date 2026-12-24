@@ -671,10 +671,16 @@ async fn serve_native_nonstream(
     }
 }
 
-async fn send_native_nonstream_attempt(
+fn prepare_failure() -> Value {
+    json!({"kind":"protocol_error","status_code":502,"failure_reason":"gateway_prepare_failed",
+        "detail":"gateway could not prepare request","committed":false,"retry_allowed":true})
+}
+
+async fn prepare_native_request(
     state: &AppState,
     plan: &Plan,
-) -> Result<(StatusCode, HeaderMap, Vec<u8>, f64, Option<Value>), String> {
+    total_timeout: Option<std::time::Duration>,
+) -> Result<(reqwest::Client, reqwest::Request, String), String> {
     let client = state
         .upstream_client(
             plan.proxy.as_deref(),
@@ -693,24 +699,42 @@ async fn send_native_nonstream_attempt(
     headers
         .entry("accept-encoding")
         .or_insert(HeaderValue::from_static("identity"));
-    let timeout = earliest_timeout(&[
-        plan.write_timeout_seconds,
-        plan.pool_timeout_seconds,
-        plan.first_byte_timeout_seconds,
-        plan.total_timeout_seconds,
-    ]);
     let billing_secret = crate::observability::billing::request_key(&headers, &plan.url);
     headers.remove("content-length");
     headers.remove("transfer-encoding");
     let mut request = plan.body.request(client.post(&plan.url).headers(headers));
     // RequestBuilder::timeout covers both headers and the complete body. A
     // timeout around send() alone stops protecting the request after headers.
-    if let Some(total) = positive_duration(plan.total_timeout_seconds) {
+    if let Some(total) = total_timeout {
         request = request.timeout(total);
     }
     let request = request
         .build()
         .map_err(|_| "native upstream request could not be built")?;
+    Ok((client, request, billing_secret))
+}
+
+async fn send_native_nonstream_attempt(
+    state: &AppState,
+    plan: &Plan,
+) -> Result<(StatusCode, HeaderMap, Vec<u8>, f64, Option<Value>), String> {
+    let timeout = earliest_timeout(&[
+        plan.write_timeout_seconds,
+        plan.pool_timeout_seconds,
+        plan.first_byte_timeout_seconds,
+        plan.total_timeout_seconds,
+    ]);
+    let Ok((client, request, billing_secret)) =
+        prepare_native_request(state, plan, positive_duration(plan.total_timeout_seconds)).await
+    else {
+        return Ok((
+            StatusCode::BAD_GATEWAY,
+            HeaderMap::new(),
+            Vec::new(),
+            0.0,
+            Some(prepare_failure()),
+        ));
+    };
     if let Some(rate) = &plan.provider_rate {
         rate.commit();
     }
@@ -730,10 +754,6 @@ async fn send_native_nonstream_attempt(
             .await
             .map_err(|error| format!("upstream non-streaming request failed: {error}"))?
     };
-    state
-        .runtime
-        .upstream
-        .observe_response(&billing_secret, response.status().as_u16());
     if let Some(dispatch) = &plan.dispatch {
         dispatch.billing.headers(
             response.headers(),
@@ -788,6 +808,14 @@ async fn send_native_nonstream_attempt(
         if plan.compaction && body.len() > plan.max_precommit_bytes {
             return Err("compaction_invalid_output: response size limit exceeded".into());
         }
+    }
+    if !status.is_success() {
+        state.runtime.observe_credential(
+            &billing_secret,
+            "/v1/responses",
+            status.as_u16(),
+            &String::from_utf8_lossy(&body),
+        );
     }
     if let Some(dispatch) = &plan.dispatch {
         dispatch.billing.error_body(status.as_u16(), &body);
@@ -922,27 +950,10 @@ async fn preflight_attempt_with_trigger(
     keepalive_already_sent: bool,
     trigger: Option<&HedgeTrigger<String>>,
 ) -> Result<PreflightResult, String> {
-    let client = state
-        .upstream_client(
-            plan.proxy.as_deref(),
-            plan.http1_only,
-            positive_duration(plan.connect_timeout_seconds),
-        )
-        .await?;
-    let mut headers = HeaderMap::new();
-    for (name, value) in &plan.headers {
-        let Ok(name) = HeaderName::from_bytes(name.as_bytes()) else {
-            return Err("upstream plan contains an invalid header name".into());
-        };
-        let Ok(value) = HeaderValue::from_str(value) else {
-            return Err("upstream plan contains an invalid header value".into());
-        };
-        headers.append(name, value);
-    }
-    headers
-        .entry("accept-encoding")
-        .or_insert(HeaderValue::from_static("identity"));
-
+    let Ok((client, request, billing_secret)) = prepare_native_request(state, &plan, None).await
+    else {
+        return Ok(PreflightResult::Retry(prepare_failure()));
+    };
     let started_at = tokio::time::Instant::now();
     let first_deadline = deadline(started_at, plan.first_byte_timeout_seconds);
     let total_deadline = deadline(started_at, plan.total_timeout_seconds);
@@ -953,14 +964,6 @@ async fn preflight_attempt_with_trigger(
         earlier_deadline(first_deadline, total_deadline),
         send_stage_deadline,
     );
-    let billing_secret = crate::observability::billing::request_key(&headers, &plan.url);
-    headers.remove("content-length");
-    headers.remove("transfer-encoding");
-    let request = plan
-        .body
-        .request(client.post(&plan.url).headers(headers))
-        .build()
-        .map_err(|_| "native upstream request could not be built")?;
     if let Some(rate) = &plan.provider_rate {
         rate.commit();
     }
@@ -1012,10 +1015,6 @@ async fn preflight_attempt_with_trigger(
     stats.started_at = started_at;
     stats.headers_received_ms = Some(headers_received_ms);
     stats.observe_response_connection(&response);
-    state
-        .runtime
-        .upstream
-        .observe_response(&billing_secret, response.status().as_u16());
     if let Some(dispatch) = &plan.dispatch {
         dispatch.billing.headers(
             response.headers(),
@@ -1038,6 +1037,9 @@ async fn preflight_attempt_with_trigger(
             positive_duration(plan.idle_timeout_seconds),
         )
         .await;
+        state
+            .runtime
+            .observe_credential(&billing_secret, "/v1/responses", status.as_u16(), &body);
         stats.error_body_read_ms = Some(error_read_started.elapsed().as_secs_f64() * 1000.0);
         if let Some(dispatch) = &plan.dispatch {
             dispatch
@@ -2766,7 +2768,10 @@ async fn finish_terminal(
             payload,
         } => {
             let (status, detail) = responses_semantic_error(&payload, &event_type);
-            ("semantic_failure", Some((status, detail, event_type)))
+            (
+                "semantic_failure",
+                Some((status, detail, event_type, payload)),
+            )
         }
     };
     let mut outcome = stats.report();
@@ -2774,7 +2779,8 @@ async fn finish_terminal(
     outcome["kind"] = Value::String(kind.into());
     outcome["upstream_status_code"] = Value::from(upstream_status.as_u16());
     outcome["committed"] = Value::Bool(true);
-    if let Some((status, detail, event_type)) = semantic_failure {
+    if let Some((status, detail, event_type, payload)) = semantic_failure {
+        outcome["payload"] = payload;
         outcome["status_code"] = Value::from(status);
         outcome["detail"] = Value::String(detail);
         outcome["event_type"] = Value::String(event_type);

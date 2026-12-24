@@ -137,7 +137,7 @@ async fn native_route_for_test(provider: Arc<Provider>, max_attempts: usize) -> 
         stream: true,
         request_id: "request-test".into(),
         request_body_bytes: 64,
-        cursor: 0,
+        cursor: Default::default(),
         max_attempts,
         access_programs_rejected: Default::default(),
         hedging: HedgingConfig::default(),
@@ -2047,4 +2047,36 @@ fn request_capability_switches_are_default_open_and_independent() {
     );
     assert!(!service_tier::persistent_request(&unaliased, &p));
     assert!(accepts(&p, &unaliased));
+}
+
+#[tokio::test]
+async fn in_flight_failure_does_not_block_replacement_with_the_same_name() {
+    let mut old = provider();
+    old.preferences = Arc::new(Map::from_iter([("cooldown_period".into(), json!(60))]));
+    let old = Arc::new(old);
+    let mut route = native_route_for_test(old.clone(), 2).await;
+    let plan = route.next_plan().await.unwrap().unwrap();
+    let mut moved = (*old).clone();
+    moved.base_url = "https://moved.invalid/v1/responses".into();
+    let mut rotated = (*old).clone();
+    rotated.api_keys = Arc::new(vec!["different-fixture".into()]);
+    route
+        .record_plan_failure(
+            plan,
+            &json!({"kind":"http_error","status_code":503,"committed":false}),
+        )
+        .await;
+    for (candidate, blocked) in [(&*old, true), (&moved, false), (&rotated, false)] {
+        let selection = route
+            .store
+            .select_provider_key(candidate, "gpt-upstream", "/v1/responses")
+            .await;
+        assert_eq!(
+            matches!(
+                selection,
+                crate::runtime::scheduling::ProviderKeySelection::Cooling(_)
+            ),
+            blocked
+        );
+    }
 }

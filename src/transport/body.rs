@@ -67,7 +67,9 @@ pub(crate) async fn read_limited_upstream_body(
     response: reqwest::Response,
     maximum: usize,
 ) -> Result<Bytes, String> {
-    read_limited_upstream_body_with_idle(response, maximum, None).await
+    read_limited_upstream_body_with_idle(response, maximum, None)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) fn upstream_chunks(
@@ -121,24 +123,26 @@ pub(crate) async fn read_limited_upstream_body_with_idle(
     response: reqwest::Response,
     maximum: usize,
     idle: Option<Duration>,
-) -> Result<Bytes, String> {
+) -> Result<Bytes, io::Error> {
+    let limit = || {
+        io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            format!("upstream response exceeds the configured {maximum} byte limit"),
+        )
+    };
     if response
         .content_length()
         .is_some_and(|length| length > maximum as u64)
     {
-        return Err(format!(
-            "upstream response exceeds the configured {maximum} byte limit"
-        ));
+        return Err(limit());
     }
     let mut body = Vec::new();
     let stream = upstream_chunks(response, idle);
     futures_util::pin_mut!(stream);
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| error.to_string())?;
+        let chunk = chunk?;
         if body.len().saturating_add(chunk.len()) > maximum {
-            return Err(format!(
-                "upstream response exceeds the configured {maximum} byte limit"
-            ));
+            return Err(limit());
         }
         body.extend_from_slice(&chunk);
     }

@@ -99,7 +99,7 @@ pub(crate) fn log(event: Value) {
     eprintln!("{event}");
 }
 
-fn emit(mut value: Value) {
+pub(crate) fn emit(mut value: Value) {
     if let Some(writer) = crate::storage::facts::global() {
         value["schema"] = json!(1);
         value["kind"] = json!("trace");

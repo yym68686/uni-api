@@ -13,7 +13,8 @@ pub(crate) struct FailedRoute<'a> {
     pub(crate) status: u16,
     pub(crate) detail: &'a str,
     pub(crate) provider_model_unavailable: bool,
-    pub(crate) force_quota_cooldown: bool,
+    pub(crate) reason: &'a str,
+    pub(crate) attempt_id: &'a str,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,7 +23,6 @@ pub(crate) struct ProviderFailurePolicy {
     pub(crate) retryable: bool,
     pub(crate) request_scoped: bool,
     pub(crate) provider_model_unavailable: bool,
-    pub(crate) force_quota_cooldown: bool,
 }
 
 #[derive(Clone)]

@@ -137,7 +137,7 @@ providers:
       #   gemini-2.5-flash: 10/min,500/day
       #   gemini-2.5-pro: 5/min,25/day,1048576/tpr # 1048576/tpr means the token limit per request is 1,048,576 tokens.
       #   default: 4/min # If the model does not set the frequency limit, use the frequency limit of default
-      api_key_cooldown_period: 60 # Each API Key will be cooled down for 60 seconds after encountering a 429 error. Optional, the default is 0 seconds. When set to 0, the cooling mechanism is not enabled. When there are multiple API keys, the cooling mechanism will take effect.
+      api_key_cooldown_period: 60 # Rejected credential on a multi-key provider, in seconds. Defaults to 0. Rate limits and quota use separate settings.
       api_key_schedule_algorithm: round_robin # Upstream key order: round_robin, random/lottery, or fixed_priority.
       model_timeout: # Model timeout, in seconds, default 100 seconds, optional
         gemini-2.5-pro: 500 # Model gemini-2.5-pro timeout is 500 seconds
@@ -205,7 +205,7 @@ providers:
         key2: value2 # Force the request to add "key2": "value2" parameter
         stream_options:
           include_usage: true # Force the request to add "stream_options": {"include_usage": true} parameter
-      cooldown_period: 0 # When cooldown_period is set to 0, the cooling mechanism is not enabled, the priority is higher than the global configuration cooldown_period.
+      cooldown_period: 0 # Override global cooldown. Zero disables provider/model, endpoint and model circuit blocks. Multi-key timers remain independent.
 
   - provider: databricks
     base_url: https://xxx.azuredatabricks.net
@@ -391,6 +391,7 @@ To test locally, build with `cargo build --locked` and run
 
 - When `engine` is omitted, uni-api infers it from `base_url`. Recognized provider-specific URL rules take precedence. Standard `/v1/responses` URLs select `codex` and unmatched URLs select `gpt`. `/v1/model-channels` reports the `engine_mode` as `auto` or `explicit`.
 - Standard HTTP API-key channels can map actual upstream IDs to `responses`, `chat`, `messages` or `gemini` with `model_upstream_protocols`. Aliases share their upstream model's protocol. The origin and deployment prefix stay the same. Unlisted models inherit the channel setting. The catalog reports configured overrides as `upstream_protocol`.
+- See [cooldown scopes and circuit breakers](docs/cooldown.md) for retry isolation, key selection and tracing a skip back to its cause.
 - `api_keys[].preferences.AUTO_RETRY` controls the retry budget. Before output is committed, an upstream HTTP 413 can use one remaining retry on a different, untried channel. Fallback prefers channels with a matching `max_request_body_bytes`, then channels with no known limit. Local size rejections and model context or field-length errors are ineligible, and this fallback does not cool down the rejecting channel.
 - See [request execution](docs/request-contract.md), [upstream streaming mode](docs/upstream-stream-mode.md) and [HTTP 400 retries and service tiers](docs/unknown-upstream-400-retry.md).
 

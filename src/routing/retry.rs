@@ -67,6 +67,31 @@ impl RetryPolicy {
     }
 }
 
+/// A key retry spends a normal attempt, without advancing past a fallback.
+/// Keep the attempt ordinal separate from the candidate scan position.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Cursor {
+    pub(crate) ordinal: usize,
+    scanned: usize,
+    sibling: Option<usize>,
+}
+
+impl Cursor {
+    pub(crate) fn available(&self, limit: usize) -> bool {
+        self.sibling.is_some() || self.scanned < limit
+    }
+    pub(crate) fn prefer_sibling(&mut self, providers: &[Arc<Provider>], provider: &Arc<Provider>) {
+        self.sibling = providers.iter().position(|p| Arc::ptr_eq(p, provider));
+    }
+    pub(crate) fn select(&mut self, route: &super::types::ResolvedRoute, count: usize) -> usize {
+        self.sibling.take().unwrap_or_else(|| {
+            let index = route.candidate_index(self.scanned, count);
+            self.scanned += 1;
+            index
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

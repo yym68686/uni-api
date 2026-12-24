@@ -137,7 +137,7 @@ providers:
       #   gemini-2.5-flash: 10/min,500/day
       #   gemini-2.5-pro: 5/min,25/day,1048576/tpr # 1048576/tpr 表示每次请求的 tokens 数量限制为 1048576 个 tokens
       #   default: 4/min # 如果模型没有设置频率限制，使用 default 的频率限制
-      api_key_cooldown_period: 60 # 每个 API Key 遭遇 429 错误后的冷却时间，单位为秒，选填。默认为 0 秒, 当设置为 0 秒时，不启用冷却机制。当存在多个 API key 时才会生效。
+      api_key_cooldown_period: 60 # 多 Key 渠道的凭据拒绝冷却秒数，默认 0。限流和额度耗尽单独配置。
       api_key_schedule_algorithm: round_robin # 支持轮询、随机（random 或 lottery）和固定优先级（fixed_priority）。
       model_timeout: # 模型超时时间，单位为秒，默认 100 秒，选填
         gemini-2.5-pro: 500 # 模型 gemini-2.5-pro 的超时时间为 500 秒
@@ -205,7 +205,7 @@ providers:
         key2: value2 # 强制在请求中添加 "key2": "value2" 参数
         stream_options:
           include_usage: true # 强制在请求中添加 "stream_options": {"include_usage": true} 参数
-      cooldown_period: 0 # 当 cooldown_period 设置为 0 时，表示该渠道不启用冷却机制，优先级高于全局配置的 cooldown_period。
+      cooldown_period: 0 # 覆盖全局值，关闭渠道模型、接口冷却和模型熔断。多 Key 冷却独立生效。
 
   - provider: databricks
     base_url: https://xxx.azuredatabricks.net
@@ -366,6 +366,7 @@ preferences:
 
 - 省略 `engine` 时，网关根据 `base_url` 推断。已识别的特殊渠道规则优先，标准 `/v1/responses` 地址使用 `codex`，其他未匹配地址使用 `gpt`。`/v1/model-channels` 的 `engine_mode` 会标记为 `auto` 或 `explicit`。
 - 标准 HTTP API Key 渠道可通过 `model_upstream_protocols` 将真实上游模型 ID 映射到 `responses`、`chat`、`messages` 或 `gemini`。同一上游模型的别名共享协议选择，保留原地址和部署前缀。未列出的模型继承渠道设置。目录通过 `upstream_protocol` 返回显式覆盖值。
+- [冷却范围和熔断规则](docs/cooldown.md)说明哪些失败只影响本次请求、何时切换同渠道的 Key，以及如何关联冷却写入和跳过记录。
 - `api_keys[].preferences.AUTO_RETRY` 控制重试预算。输出提交前遇到上游 HTTP 413，可用一次剩余重试预算切换到尚未尝试的其他渠道。优先选择 `max_request_body_bytes` 足够的渠道，其次选择未知上限的渠道。此类回退不冷却原渠道，网关本地或模型上下文、字段长度限制也不会触发此回退。
 - 参见[请求执行契约](docs/request-contract.md)、[上游流模式](docs/upstream-stream-mode.md)、[HTTP 400 重试与服务等级](docs/unknown-upstream-400-retry.md)。
 

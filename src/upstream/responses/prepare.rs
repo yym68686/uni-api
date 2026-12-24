@@ -386,7 +386,7 @@ pub async fn prepare_request(
         stream,
         request_id,
         request_body_bytes: observation.body_bytes,
-        cursor: 0,
+        cursor: Default::default(),
         max_attempts,
         access_programs_rejected: Default::default(),
         hedging,

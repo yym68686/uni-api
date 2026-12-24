@@ -167,11 +167,14 @@ pub(crate) async fn collect(
         let chunk = chunk.map_err(|e| collector.error(502, "transport_error", e.to_string()))?;
         received = received.saturating_add(chunk.len());
         if received > maximum {
-            return Err(collector.error(
+            let mut failure = collector.error(
                 502,
                 "protocol_error",
                 format!("Responses collection exceeds the configured {maximum} byte limit"),
-            ));
+            );
+            failure.outcome["failure_reason"] =
+                serde_json::json!(crate::routing::health::LOCAL_COLLECT_LIMIT);
+            return Err(failure);
         }
         for frame in decoder
             .feed(&chunk)

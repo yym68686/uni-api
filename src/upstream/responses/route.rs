@@ -88,7 +88,7 @@ pub struct ResponsesRoute {
     pub(crate) stream: bool,
     pub(crate) request_id: String,
     pub(crate) request_body_bytes: u64,
-    pub(crate) cursor: usize,
+    pub(crate) cursor: crate::routing::retry::Cursor,
     pub(crate) max_attempts: usize,
     pub(crate) hedging: HedgingConfig,
     pub(crate) access_programs_rejected: HashSet<String>,
@@ -413,11 +413,11 @@ impl ResponsesRoute {
             return self.payload_413.has_candidate();
         }
         self.upstream_attempts < crate::routing::unknown_400::MAX_UPSTREAM_ATTEMPTS
-            && self.cursor
-                < self
-                    .context
+            && self.cursor.available(
+                self.context
                     .route
-                    .scan_limit(self.max_attempts, self.providers.len())
+                    .scan_limit(self.max_attempts, self.providers.len()),
+            )
             && (self.upstream_attempts
                 < self
                     .max_attempts
@@ -458,12 +458,11 @@ impl ResponsesRoute {
                     .next_candidate()
                     .expect("nonempty candidates")
             } else {
-                self.context
-                    .route
-                    .candidate_index(self.cursor, self.providers.len())
+                self.cursor
+                    .select(&self.context.route, self.providers.len())
             };
             let provider = self.providers[provider_index].clone();
-            self.cursor += 1;
+            self.cursor.ordinal += 1;
             self.routing_attempts = self.routing_attempts.saturating_add(1);
             if self
                 .access_programs_rejected
@@ -852,7 +851,7 @@ impl ResponsesRoute {
                 attempt_number: attempt
                     .as_ref()
                     .map(|attempt| attempt.attempt_index.saturating_sub(1))
-                    .unwrap_or_else(|| self.cursor.saturating_sub(1)),
+                    .unwrap_or_else(|| self.cursor.ordinal.saturating_sub(1)),
                 provider: &provider,
                 original_model: &original_model,
                 outcome: "failed",
@@ -861,21 +860,14 @@ impl ResponsesRoute {
                 status: Some(status),
             });
         }
-        // Semantic compaction failures affect this request, not ordinary chat routing.
-        let compaction_failure = outcome["failure_reason"]
-            .as_str()
-            .is_some_and(|reason| reason.starts_with("compaction_"));
-        if !compaction_failure
-            && !crate::protocols::responses::is_precommit_limit(outcome["failure_reason"].as_str())
-            && outcome["failure_reason"] != super::EMPTY_ACCESS_PROGRAMS
-            && (!policy.request_scoped || policy.force_quota_cooldown)
-        {
+        if !policy.request_scoped {
             if let (Some(provider), Some(key), Some(original_model)) = (
                 self.last_provider.as_ref(),
                 self.last_provider_key.as_deref(),
                 self.last_original_model.as_deref(),
             ) {
-                self.store
+                if self
+                    .store
                     .cool_failed_route(FailedRoute {
                         endpoint: &self.endpoint,
                         provider,
@@ -889,9 +881,27 @@ impl ResponsesRoute {
                         status,
                         detail,
                         provider_model_unavailable: policy.provider_model_unavailable,
-                        force_quota_cooldown: policy.force_quota_cooldown,
+                        reason: outcome["failure_reason"].as_str().unwrap_or_else(|| {
+                            crate::routing::health::semantic_reason(
+                                &outcome["payload"],
+                                status,
+                                detail,
+                                "",
+                            )
+                        }),
+                        attempt_id: self
+                            .last_attempt
+                            .as_ref()
+                            .map(|a| a.attempt_id.as_str())
+                            .unwrap_or_default(),
                     })
-                    .await;
+                    .await
+                    && policy.retryable
+                    && !self.payload_413.active()
+                    && !self.wants_compact
+                {
+                    self.cursor.prefer_sibling(&self.providers, provider);
+                }
             }
         }
         policy.retryable && self.has_attempts_remaining()
@@ -947,7 +957,7 @@ impl ResponsesRoute {
                 attempt_number: attempt
                     .as_ref()
                     .map(|attempt| attempt.attempt_index.saturating_sub(1))
-                    .unwrap_or_else(|| self.cursor.saturating_sub(1)),
+                    .unwrap_or_else(|| self.cursor.ordinal.saturating_sub(1)),
                 provider: &provider,
                 original_model: &original_model,
                 outcome: if success {
@@ -1517,6 +1527,9 @@ pub(crate) fn metric_failure_reason(kind: &str, outcome: &Value) -> Option<Strin
         | super::PRECOMMIT_RESOURCE
         | super::PRECOMMIT_BYTE_LIMIT
         | super::PRECOMMIT_ITEM_LIMIT
+        | crate::routing::health::LOCAL_BODY_LIMIT
+        | crate::routing::health::LOCAL_COLLECT_LIMIT
+        | "gateway_prepare_failed"
         | "invalid_responses_body"),
     ) = outcome["failure_reason"].as_str()
     {

@@ -1472,7 +1472,7 @@ fn model_refusal_policy_skips_cooldown_and_keeps_200_status() {
     assert_eq!(retry_on.status, 200);
     assert!(retry_on.retryable);
     assert!(retry_on.request_scoped);
-    assert!(!retry_on.force_quota_cooldown);
+    assert!(crate::routing::health::local(&failure.failure_reason));
 
     let retry_off = failure.policy(None, "/v1/messages", false, Some("claude-opus-4-6"));
     assert_eq!(retry_off.status, 200);

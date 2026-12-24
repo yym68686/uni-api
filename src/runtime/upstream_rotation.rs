@@ -554,13 +554,11 @@ mod tests {
             (first.as_str(), second.as_str()),
             ("independent-key", "fixture-candidate")
         );
-        rt.scheduling.key_cooldowns.lock().await.insert(
-            (
-                shared.name.to_string(),
-                rt.upstream.bucket("fixture-previous"),
-            ),
-            tokio::time::Instant::now() + Duration::from_secs(60),
-        );
+        rt.scheduling
+            .health
+            .lock()
+            .await
+            .block_test_key(shared, rt.upstream.bucket("fixture-previous"));
         assert!(rt
             .reserve_provider_repair(shared, "m", "fixture-candidate")
             .await

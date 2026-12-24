@@ -50,6 +50,18 @@ class Peer(BaseHTTPRequestHandler):
                                  'header_names': sorted(self.headers.keys())})
         hook = getattr(self.server, 'on_request', None)
         if hook: hook(role, case)
+        respond = getattr(self.server, 'respond', None)
+        if respond and (reply := respond(self.server.hits[-1])):
+            status, data, mime = reply
+            self.send_response(status)
+            self.send_header('Content-Type', mime)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            return
         if role == 'first' and self.path.endswith('/v1/alpha/search') and hasattr(self.server, 'search_error'):
             raw = json.dumps(self.server.search_error).encode()
             self.send_response(500)
@@ -108,7 +120,7 @@ class Peer(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def gateway(name, engine='gpt', mixed=False, moderation=False, nested=False, algorithm='fixed_priority', mismatch=False, provider_preferences=None, wire_chat=False, blocking_moderator=False, first_exclude_endpoints=None, runtime_env=None):
+def gateway(name, engine='gpt', mixed=False, moderation=False, nested=False, algorithm='fixed_priority', mismatch=False, provider_preferences=None, wire_chat=False, blocking_moderator=False, first_exclude_endpoints=None, runtime_env=None, configure=None):
     root = ROOT / name
     root.mkdir(exist_ok=True)
     peer = ThreadingHTTPServer(('127.0.0.1', 0), Peer)
@@ -147,6 +159,8 @@ def gateway(name, engine='gpt', mixed=False, moderation=False, nested=False, alg
                 {'api': 'fixture-child', 'model': chain, 'preferences': {'rate_limit': '1/min'}}]
     config = {'providers': providers, 'api_keys': keys,
               'preferences': {'unknown_upstream_400_retries': 3, 'hedging': {'enabled': False}}}
+    if configure:
+        configure(config)
     (root / 'config.json').write_text(json.dumps(config))
     port = free_port()
     env = {k: v for k, v in os.environ.items() if k in ['PATH', 'HOME', 'TMPDIR', 'LANG', 'DYLD_LIBRARY_PATH']}

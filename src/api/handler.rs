@@ -87,6 +87,8 @@ pub async fn handler(State(mut state): State<AppState>, mut request: Request) ->
         if let Ok(value) = HeaderValue::from_str(&id) {
             request.headers_mut().insert("x-request-id", value);
         }
+        state.runtime.health_request =
+            Some(crate::runtime::health::Request::new(&id, request.headers()));
         Some(crate::observability::request_trace::RequestTrace::new(
             id,
             request.headers(),
