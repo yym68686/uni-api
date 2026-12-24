@@ -42,6 +42,9 @@ impl GatewayRuntime {
             if !crate::routing::catalog::visible(&snapshot, key, &model, &provider)
                 || !accepts_codex_catalog_model(&provider, &model)
                 || snapshot.routing.disabled(&key_id, &model, &provider.name)
+                || snapshot
+                    .routing
+                    .target_disabled(&controls, &key_id, &model, &provider.name)
                 || controls.disabled(if grouped { "" } else { &key_id }, &model, &provider.name)
             {
                 continue;
@@ -283,7 +286,7 @@ impl GatewayRuntime {
             let upstream = provider.models.get(&model)?;
             let route_cooling = cooldowns.get(&(provider.name.to_string(), upstream.clone())).and_then(|cooldown| cooldown.blocked(endpoint, now));
             let scope = if !internal && snapshot.routing.explicit(selected_id, &model) { "" } else { selected_id };
-            let (eligible, reason) = if (!internal && snapshot.routing.disabled(selected_id, &model, &provider.name)) || controls.disabled(scope,&model,&provider.name) {
+            let (eligible, reason) = if (!internal && (snapshot.routing.disabled(selected_id, &model, &provider.name) || snapshot.routing.target_disabled(&controls, selected_id, &model, &provider.name))) || controls.disabled(scope,&model,&provider.name) {
                 (false,"temporarily_disabled")
             } else if provider.api_keys.is_empty() && provider.client_email.is_none() {
                 (false, "no_provider_key")

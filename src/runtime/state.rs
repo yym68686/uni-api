@@ -242,6 +242,7 @@ impl GatewayRuntime {
             .map(|s| &s.routing)
             .unwrap_or(&controls.routing);
         !routing.disabled(&id, model, provider)
+            && !routing.target_disabled(&controls, &id, model, provider)
             && !controls.disabled(
                 if routing.explicit(&id, model) {
                     ""

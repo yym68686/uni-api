@@ -448,6 +448,23 @@ pub fn request_event(s: &crate::storage::database::RequestStat) -> Value {
     // Reuse the existing JSON metadata envelope: older analytics replicas can
     // store this without a schema migration. Never copy raw payload values.
     let mut detail = serde_json::Map::new();
+    #[derive(serde::Deserialize)]
+    struct Route<'a> {
+        route_group_id: Option<&'a str>,
+    }
+    if let Some(id) = serde_json::from_str::<Route>(&s.timing_spans)
+        .ok()
+        .and_then(|route| route.route_group_id)
+        .filter(|id| {
+            id.split_once('-').is_some_and(|(prefix, digest)| {
+                matches!(prefix, "default" | "group" | "imported")
+                    && digest.len() == 64
+                    && digest.bytes().all(|c| c.is_ascii_hexdigit())
+            })
+        })
+    {
+        detail.insert("route_group_id".into(), json!(id));
+    }
     if let Some(kind) = s
         .request_type
         .filter(|v| matches!(*v, "standard" | "compaction"))
@@ -614,6 +631,19 @@ mod tests {
             Some(&json!({"service_tier":"private text"})),
         );
         assert_eq!(invalid.log_service_tier(), None);
+    }
+
+    #[test]
+    fn request_facts_export_only_the_selected_group_identifier() {
+        let id = format!("default-{}", "b".repeat(64));
+        let event = |group: &str| {
+            request_event(&RequestStat {
+                timing_spans: json!({"route_group_id": group,"private":"omitted"}).to_string(),
+                ..Default::default()
+            })
+        };
+        assert_eq!(event(&id)["trace_detail"], json!({"route_group_id":id}));
+        assert!(event("group-private").get("trace_detail").is_none());
     }
 
     #[test]

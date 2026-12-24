@@ -1,4 +1,4 @@
-use crate::config::snapshot::{ApiKey, Snapshot};
+use crate::config::snapshot::{ApiKey, Provider, Snapshot};
 use crate::control::channels::Controls;
 use crate::runtime::state::GatewayRuntime;
 use axum::http::{HeaderMap, StatusCode};
@@ -63,6 +63,22 @@ struct Group {
     disabled: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     imported_owner: String,
+}
+
+impl Group {
+    // Project the group's real provider mapping onto this caller's public name.
+    // Protocol selection, request conversion and cooldowns then see the same
+    // upstream as a direct request. Never modify the shared provider catalog.
+    fn provider(&self, snapshot: &Snapshot, name: &str, public: &str) -> Option<Arc<Provider>> {
+        let provider = snapshot.providers_by_name.get(name)?;
+        let upstream = provider.models.get(&self.model)?;
+        if provider.models.get(public) == Some(upstream) {
+            return Some(provider.clone());
+        }
+        let mut projected = (**provider).clone();
+        Arc::make_mut(&mut projected.models).insert(public.to_owned(), upstream.clone());
+        Some(Arc::new(projected))
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -147,6 +163,10 @@ enum Action {
         id: String,
         model: String,
         group: Option<String>,
+        // Cross-model assignment requires an explicit target. Older clients
+        // retain the same-model invariant, including stale mutation retries.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group_model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         enabled: Option<bool>,
     },
@@ -260,10 +280,12 @@ impl Routing {
         Some(
             group
                 .into_iter()
-                .flat_map(|group| &group.channels)
-                .filter_map(|name| snapshot.providers_by_name.get(name))
-                .filter(|provider| provider.models.contains_key(model))
-                .cloned()
+                .flat_map(|group| {
+                    group
+                        .channels
+                        .iter()
+                        .filter_map(move |name| group.provider(snapshot, name, model))
+                })
                 .collect(),
         )
     }
@@ -296,11 +318,7 @@ impl Routing {
                 .filter_map(|(model, id)| self.groups.get(id.as_ref()?).map(|group| (model, group)))
                 .flat_map(move |(model, group)| {
                     group.channels.iter().filter_map(move |name| {
-                        let provider = snapshot.providers_by_name.get(name)?;
-                        provider
-                            .models
-                            .contains_key(model)
-                            .then(|| (provider.clone(), model.clone()))
+                        Some((group.provider(snapshot, name, model)?, model.clone()))
                     })
                 })
         })
@@ -310,6 +328,18 @@ impl Routing {
         self.assignment(id, model)
             .flatten()
             .is_some_and(|group| group.disabled.contains(provider))
+    }
+
+    pub(crate) fn target_disabled(
+        &self,
+        controls: &Controls,
+        id: &str,
+        model: &str,
+        provider: &str,
+    ) -> bool {
+        self.assignment(id, model).flatten().is_some_and(|group| {
+            group.model != model && controls.disabled("", &group.model, provider)
+        })
     }
 
     pub(crate) fn group_id(&self, token: &str, model: &str) -> Option<&str> {
@@ -451,11 +481,11 @@ impl Routing {
                 return Err(bad("The source administrator credential is protected"));
             }
             for (model, group) in &key.models {
-                if group.as_ref().is_some_and(|id| {
-                    self.groups
-                        .get(id)
-                        .is_none_or(|group| &group.model != model)
-                }) {
+                if !valid_label(model, 512)
+                    || group
+                        .as_ref()
+                        .is_some_and(|id| !self.groups.contains_key(id))
+                {
                     return Err(bad("API key references an unavailable model group"));
                 }
             }
@@ -774,7 +804,7 @@ fn public(base: &Snapshot, snapshot: &Snapshot, controls: &Controls) -> Value {
         .is_ok_and(|url| !url.trim().is_empty())
         && std::env::var("UNI_API_CONTROL_RESTORE_TOKEN")
             .is_ok_and(|token| !token.trim().is_empty());
-    json!({"revision":controls.revision(base),"last_operation":routing.last_operation,"groups":groups,"keys":keys,"providers":providers,"startup_restore":startup_restore})
+    json!({"cross_model_groups":true,"revision":controls.revision(base),"last_operation":routing.last_operation,"groups":groups,"keys":keys,"providers":providers,"startup_restore":startup_restore})
 }
 
 fn authorize(base: &Snapshot, snapshot: &Snapshot, headers: &HeaderMap) -> Result<(), Failure> {
@@ -1121,6 +1151,7 @@ impl GatewayRuntime {
                 id,
                 model,
                 group,
+                group_model,
                 enabled,
             } => {
                 find_key(&id)?;
@@ -1129,41 +1160,46 @@ impl GatewayRuntime {
                 }
                 let mut enabled = enabled;
                 if let Some(selected) = &group {
+                    let target = group_model.as_deref().unwrap_or(&model);
+                    if !valid_label(target, 512) {
+                        return Err(bad("Invalid routing group model"));
+                    }
                     if !next.groups.contains_key(selected)
-                        && selected == &imported_group_id(&id, &model)
+                        && selected == &imported_group_id(&id, target)
                     {
                         let mut imported = owned_imports(&snapshot, &controls)
                             .remove(&id)
-                            .and_then(|mut groups| groups.remove(&model))
+                            .and_then(|mut groups| groups.remove(target))
                             .ok_or_else(|| {
                                 bad("No imported channels for this model and API key")
                             })?;
                         imported.channels.clear();
                         imported.disabled.clear();
                         next.groups.insert(selected.clone(), imported);
-                        enabled = Some(enabled.unwrap_or(false));
-                    } else if !next.groups.contains_key(selected) {
-                        let (owner, group) = snapshot
-                            .api_keys
-                            .values()
-                            .find_map(|caller| {
-                                let owner = crate::routing::catalog::key_id(&caller.token);
-                                (selected == &legacy_group_id(&owner, &model))
-                                    .then(|| {
-                                        defaults(&base, &snapshot, &controls, caller, &owner)
-                                            .remove(&model)
-                                            .map(|group| (owner, group))
-                                    })
-                                    .flatten()
-                            })
-                            .ok_or_else(|| bad("Routing group not found"))?;
-                        next.keys
-                            .entry(owner)
-                            .or_default()
-                            .models
-                            .insert(model.clone(), Some(selected.clone()));
-                        next.legacy_names.remove(selected);
-                        next.groups.insert(selected.clone(), group);
+                        if target == model {
+                            enabled = Some(enabled.unwrap_or(false));
+                        }
+                    } else if !next.materialize(&base, &snapshot, &controls, selected, target) {
+                        return Err(bad("Routing group not found"));
+                    }
+                    if next.groups[selected].model != target {
+                        return Err(bad("Routing group model mismatch"));
+                    }
+                    if target != model
+                        && !next
+                            .keys
+                            .get(&id)
+                            .is_some_and(|k| k.models.contains_key(&model))
+                    {
+                        // The implicit source disappears from defaults after an
+                        // override. Keep its order and settings for switching back.
+                        next.materialize(
+                            &base,
+                            &snapshot,
+                            &controls,
+                            &legacy_group_id(&id, &model),
+                            &model,
+                        );
                     }
                 }
                 let key = next.keys.entry(id).or_default();
@@ -1716,6 +1752,117 @@ mod tests {
         let directory = gateway.route_groups(&admin).await.unwrap();
         assert!(!directory.to_string().contains("caller-a"));
         assert!(!directory.to_string().contains("admin-fixture"));
+    }
+
+    #[tokio::test]
+    async fn cross_model_group_projects_channels_once_and_preserves_independent_access() {
+        let gateway = fixture().await;
+        let id = key_id("caller-a");
+        let target = legacy_group_id(&id, "m");
+        let original = legacy_group_id(&id, "n");
+        let assignment = |group: &str, model: &str| {
+            json!({
+                "action":"assign","id":id,"model":"n","group":group,"group_model":model
+            })
+        };
+        // A mismatched/stale target must never materialize the wrong group.
+        assert!(mutate(&gateway, "wrong", assignment(&target, "n"))
+            .await
+            .is_err());
+        let shared = mutate(&gateway, "share", assignment(&target, "m"))
+            .await
+            .unwrap();
+        assert_eq!(shared["cross_model_groups"], true);
+        let key = shared["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["id"] == id)
+            .unwrap();
+        assert_eq!(key["models"]["n"], target);
+        assert_eq!(key["models"]["m"], target);
+        assert!(shared["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|g| g["id"] == original && g["channels"] == json!(["first"])));
+        let live = gateway.snapshot().await.unwrap();
+        let caller = live.caller("caller-a").unwrap();
+        let routes = crate::routing::planner::matching_providers(
+            &live,
+            caller,
+            "n",
+            0,
+            None,
+            None,
+            "/v1/chat/completions",
+        )
+        .unwrap();
+        assert_eq!(
+            routes
+                .iter()
+                .map(|p| (p.name.as_ref(), p.models["n"].as_str()))
+                .collect::<Vec<_>>(),
+            [("second", "m"), ("first", "m")]
+        );
+        assert_eq!(live.providers_by_name["first"].models["n"], "n");
+        assert!(!live.providers_by_name["second"].models.contains_key("n"));
+        assert_eq!(
+            live.routing.group_id("caller-a", "n"),
+            Some(target.as_str())
+        );
+        assert!(!live.routing.explicit(&key_id("caller-b"), "n"));
+        let (catalog, _, _) = gateway
+            .channel_catalog(&auth("admin-fixture"), "all", false, Some(&id))
+            .await
+            .unwrap();
+        assert_eq!(
+            catalog
+                .iter()
+                .filter(|row| row["model"] == "n" && row["upstream_model"] == "m")
+                .count(),
+            2
+        );
+        mutate(
+            &gateway,
+            "pause-target",
+            json!({"action":"model_status","id":id,"model":"m","enabled":false}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            gateway.models_for_headers(&auth("caller-a")).await.unwrap(),
+            ["n"]
+        );
+        mutate(&gateway, "edit", json!({"action":"save_group","id":target,"model":"m","name":"shared","channels":["first","second"],"disabled":["first"]})).await.unwrap();
+        let fresh = fixture().await;
+        let base = fresh.base_snapshot().await.unwrap();
+        let revision = fresh.channel_controls.read().await.revision(&base);
+        fresh
+            .restore_controls_authorized(crate::control::channels::RestoreMutation {
+                revision,
+                snapshot: gateway.channel_controls.read().await.retained(),
+            })
+            .await
+            .unwrap();
+        assert!(!fresh.channel_enabled("caller-a", "n", "first").await);
+        assert!(fresh.channel_enabled("caller-a", "n", "second").await);
+        assert_eq!(
+            fresh.models_for_headers(&auth("caller-a")).await.unwrap(),
+            ["n"]
+        );
+        mutate(&fresh, "restore", assignment(&original, "n"))
+            .await
+            .unwrap();
+        let restored = fresh.snapshot().await.unwrap();
+        assert_eq!(
+            restored
+                .routing
+                .providers(&restored, restored.caller("caller-a").unwrap(), "n")
+                .unwrap()[0]
+                .models["n"],
+            "n"
+        );
     }
 
     #[tokio::test]

@@ -267,11 +267,18 @@ impl GatewayRuntime {
         let all_disabled = {
             let controls = self.channel_controls.read().await;
             providers.iter().all(|provider| {
-                controls.disabled(
-                    if grouped { "" } else { &key_id },
-                    &facts.model,
-                    &provider.name,
-                )
+                (grouped
+                    && snapshot.routing.target_disabled(
+                        &controls,
+                        &key_id,
+                        &facts.model,
+                        &provider.name,
+                    ))
+                    || controls.disabled(
+                        if grouped { "" } else { &key_id },
+                        &facts.model,
+                        &provider.name,
+                    )
             })
         };
         if providers.is_empty() || all_disabled {
