@@ -367,7 +367,7 @@ preferences:
 - 省略 `engine` 时，网关根据 `base_url` 推断。已识别的特殊渠道规则优先，标准 `/v1/responses` 地址使用 `codex`，其他未匹配地址使用 `gpt`。`/v1/model-channels` 的 `engine_mode` 会标记为 `auto` 或 `explicit`。
 - 标准 HTTP API Key 渠道可通过 `model_upstream_protocols` 将真实上游模型 ID 映射到 `responses`、`chat`、`messages` 或 `gemini`。同一上游模型的别名共享协议选择，保留原地址和部署前缀。未列出的模型继承渠道设置。目录通过 `upstream_protocol` 返回显式覆盖值。
 - [冷却范围和熔断规则](docs/cooldown.md)说明哪些失败只影响本次请求、何时切换同渠道的 Key，以及如何关联冷却写入和跳过记录。
-- `api_keys[].preferences.AUTO_RETRY` 控制重试预算。输出提交前遇到上游 HTTP 413，可用一次剩余重试预算切换到尚未尝试的其他渠道。优先选择 `max_request_body_bytes` 足够的渠道，其次选择未知上限的渠道。此类回退不冷却原渠道，网关本地或模型上下文、字段长度限制也不会触发此回退。
+- 输出提交前遇到上游 HTTP 413，网关会等待已发出的请求结束，再按 `api_keys[].preferences.AUTO_RETRY` 的剩余预算逐个尝试其他渠道，直到成功、预算用完或没有可用渠道。优先选择 `max_request_body_bytes` 足够的渠道，其次选择未知上限的渠道，跳过上限不足和已尝试的渠道。413 不触发渠道冷却。网关本地大小限制、模型上下文或字段长度限制不会触发此回退。
 - 参见[请求执行契约](docs/request-contract.md)、[上游流模式](docs/upstream-stream-mode.md)、[HTTP 400 重试与服务等级](docs/unknown-upstream-400-retry.md)。
 
 ### Codex（`/v1/responses` + `engine: codex`）

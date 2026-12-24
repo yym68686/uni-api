@@ -1,4 +1,4 @@
-"""Loopback HTTP regressions for one-shot upstream payload-size failover."""
+"""Loopback HTTP regressions for budgeted upstream payload-size failover."""
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -37,16 +37,17 @@ class Upstream(BaseHTTPRequestHandler):
         shared.hits.append((name, request))
         mode = shared.mode
         status, mime, data = 413, 'text/html', HTML_413
-        if mode == 'hedge':
+        if mode == 'hedge' and name in ('first', 'unknown'):
             if name == 'first':
                 assert shared.hedged.wait(4), 'ordinary hedge never started'
                 time.sleep(0.06)
             elif name == 'unknown':
                 shared.hedged.set()
                 time.sleep(0.14)
+                shared.hedge_done.set()
         elif mode == 'heartbeat' and name == 'first':
             time.sleep(0.15)
-        elif mode == 'model_limit' and name == 'first':
+        elif (mode == 'model_limit' and name == 'first') or (mode == 'late_limit' and name == 'known'):
             mime = 'application/json'
             data = b'{"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}'
         elif mode == 'remapped' and name == 'first':
@@ -55,9 +56,15 @@ class Upstream(BaseHTTPRequestHandler):
         elif mode == 'semantic' and name == 'first':
             status, mime = 200, 'text/event-stream'
             data = frame('error', error={'message': 'payload too large', 'status_code': 413})
-        elif mode == 'third_not_allowed' and name == 'known':
+        elif mode == 'mixed' and name == 'known':
             status, mime, data = 503, 'application/json', b'{"error":{"message":"offline"}}'
-        elif mode != 'all_413' and name != 'first':
+        elif mode == 'bad_request' and name == 'known':
+            status, mime, data = 400, 'application/json', b'{"error":{"message":"invalid input"}}'
+        elif name != 'first' and mode != 'all_413' and not (mode == 'two_413' and name == 'known'):
+            if mode == 'hedge':
+                assert shared.hedge_done.is_set(), 'large request was sent alongside a pending hedge'
+            if mode == 'slow' and name == 'known':
+                time.sleep(0.45)  # Cross the hedge trigger while a 413 fallback is active.
             status, mime = 200, 'application/json'
             value = RESPONSES if self.path.endswith('/responses') else CHAT
             data = json.dumps(value).encode()
@@ -98,6 +105,7 @@ def verify(binary, native, stream, hedging, heartbeat=False):
                              **({'max_request_body_bytes': limits[name]} if name in limits else {})}))
         for key, order, retry in (
             ('full', providers, True), ('disabled', providers, False),
+            ('one', providers, 1), ('two', providers, 2),
             ('unknown-limit-key', ('first', 'unknown', 'tail'), True),
             ('tiny-limit-key', ('first', 'tiny'), True), ('single', ('first',), True),
             ('admin', providers, True),
@@ -132,14 +140,25 @@ def verify(binary, native, stream, hedging, heartbeat=False):
         def check(mode, names, expected, key='full', target=False, size=800):
             upstream.mode, upstream.hits = mode, []
             upstream.hedged = threading.Event()
+            upstream.hedge_done = threading.Event()
             body = {'model': 'm', 'stream': stream,
                     ('input' if native else 'messages'): [{'role': 'user', 'content': 'x'*size}]}
+            log_start = (root/'log').stat().st_size
             status, data = call(body, key, target)
             context = (native, stream, hedging, heartbeat, mode, key)
             assert status == expected, (context, status, data[:250])
-            assert [name for name, _ in upstream.hits] == list(names), (context, upstream.hits)
+            hits = [name for name, _ in upstream.hits]
+            assert hits == list(names), (context, hits, names)
             if len(names) > 1:
                 assert all(wire == upstream.hits[0][1] for _, wire in upstream.hits), context
+            if mode in ('two_413', 'mixed'):
+                lines = (root/'log').read_bytes()[log_start:].splitlines()
+                events = [json.loads(line) for line in lines if b'"event":"upstream_413_failover"' in line]
+                expected_fallbacks = names[1:] if mode == 'two_413' else names[1:2]
+                assert [e['provider'] for e in events] == list(expected_fallbacks), context
+                for n, event in enumerate(events, 1):
+                    assert event['original_attempt_id'] == f"{event['request_id']}-r{n}", context
+                    assert event['attempt_id'] == f"{event['request_id']}-r{n+1}", context
             if status == 200:
                 assert (b'"status_code":413' if heartbeat else b'OK') in data, (context, data[:250])
 
@@ -161,7 +180,12 @@ def verify(binary, native, stream, hedging, heartbeat=False):
                 check('ok', ('first', 'known'), 200)
                 check('ok', ('first', 'known'), 200)  # no cooldown on the first channel
                 check('ok', ('first', 'unknown'), 200, key='unknown-limit-key')
-                check('all_413', ('first', 'known'), 413)
+                check('two_413', ('first', 'known', 'unknown'), 200)
+                check('two_413', ('first', 'known'), 413, key='one')
+                check('all_413', ('first', 'known', 'unknown'), 413, key='two')
+                check('all_413', ('first', 'known', 'unknown', 'tail'), 413)
+                check('late_limit', ('first', 'known'), 413)
+                check('bad_request', ('first', 'known'), 400)
                 check('ok', ('first',), 413, key='disabled')
                 check('ok', ('first',), 413, key='tiny-limit-key')
                 check('ok', ('first',), 413, key='single')
@@ -172,8 +196,9 @@ def verify(binary, native, stream, hedging, heartbeat=False):
                 if native and stream:
                     check('semantic', ('first',), 413)
                 if hedging:
-                    check('hedge', ('first', 'unknown'), 413)
-                check('third_not_allowed', ('first', 'known'), 503)
+                    check('hedge', ('first', 'unknown', 'known'), 200)
+                    check('slow', ('first', 'known'), 200)
+                check('mixed', ('first', 'known', 'unknown'), 200)
             except Exception:
                 log.seek(0)
                 print(log.read()[-9000:], file=sys.stderr)
@@ -190,7 +215,7 @@ if __name__ == '__main__':
     binary = Path(sys.argv[1]).resolve()
     for native, stream, hedging in (
         (True, True, False), (True, True, True), (True, False, False),
-        (False, False, False), (False, False, True),
+        (False, False, False), (False, False, True), (False, True, False),
     ):
         verify(binary, native, stream, hedging)
     verify(binary, False, True, False, heartbeat=True)

@@ -553,7 +553,7 @@ pub(crate) async fn run_hedged_attempt_loop(
             HedgeEvent::Triggered { key } => {
                 debug_assert!(pending.contains_key(&key));
                 trigger_count = trigger_count.saturating_add(1);
-                if scheduler.has_capacity() {
+                if scheduler.has_capacity() && !payload_413.active() {
                     if let Some(plan) = next_generic_hedge_plan(
                         &execution,
                         &mut unknown_400,
@@ -841,9 +841,8 @@ pub(crate) async fn run_hedged_attempt_loop(
                     false
                 } else if failure.wire_http_413() {
                     unknown_400.failure(false, false);
-                    payload_413.begin(
-                        scheduler.is_empty()
-                            && execution.auto_retry
+                    payload_413.on_rejection(
+                        execution.auto_retry
                             && unknown_400.can_attempt(execution.max_attempts)
                             && !execution
                                 .headers
@@ -862,6 +861,7 @@ pub(crate) async fn run_hedged_attempt_loop(
                 retried_buffer |= local;
                 if retryable
                     && allow_buffer_retry
+                    && (!payload_413.active() || scheduler.is_empty())
                     && !matches!(
                         failure.failure_reason.as_str(),
                         "stream_collection_after_output" | "local_collection_after_output"
@@ -2063,7 +2063,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     false
                 } else if failure.wire_http_413() {
                     unknown_400.failure(false, false);
-                    payload_413.begin(
+                    payload_413.on_rejection(
                         auto_retry
                             && !interactions
                             && video_task_route.is_none()

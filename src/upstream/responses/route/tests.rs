@@ -231,6 +231,33 @@ async fn compaction_does_not_revisit_channels_beyond_the_trace_ledger_limit() {
 }
 
 #[tokio::test]
+async fn upstream_413_counts_prior_sends_and_deduplicates_weighted_channels() {
+    let mut route = native_route_for_test(named_provider("initial"), 4).await;
+    route.providers = [
+        "initial",
+        "large",
+        "initial",
+        "other",
+        "other",
+        "last",
+        "over-budget",
+    ]
+    .map(named_provider)
+    .to_vec();
+    for (index, name) in ["initial", "large", "other", "last"].iter().enumerate() {
+        let plan = route.next_plan().await.unwrap().unwrap();
+        assert_eq!(plan.provider_name.as_deref(), Some(*name));
+        let status = if index == 0 { 503 } else { 413 };
+        let failure = json!({"kind":"http_error", "status_code":status,
+            "upstream_status_code":status, "committed":false});
+        assert_eq!(route.record_plan_failure(plan, &failure).await, index < 3);
+    }
+    assert!(route.next_plan().await.unwrap().is_none());
+    assert_eq!(route.upstream_attempts, 4);
+    assert_eq!(route.last_status(), 413);
+}
+
+#[tokio::test]
 async fn upstream_413_cannot_start_failover_after_downstream_response() {
     let mut route = native_route_for_test(named_provider("first"), 6).await;
     route.providers = vec![named_provider("first"), named_provider("second")];

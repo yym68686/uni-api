@@ -320,7 +320,7 @@ async fn preflight_native_hedged(
         match scheduler.next_event().await {
             HedgeEvent::Triggered { key: _ } => {
                 route.record_hedge_trigger();
-                if scheduler.has_capacity() {
+                if scheduler.has_capacity() && !route.payload_413.active() {
                     if let Some(next) = route.next_plan().await? {
                         spawn_hedge_attempt(&mut scheduler, state.clone(), next);
                     }
@@ -339,10 +339,9 @@ async fn preflight_native_hedged(
                 failure: (plan, outcome),
             } => {
                 let retryable = route.record_plan_failure(plan, &outcome).await;
-                // An existing hedge already serves as the alternative. Don't
-                // upload another body just because one hedge rejected the size.
-                if !scheduler.is_empty() {
-                    route.payload_413.preserve_inflight();
+                // Let existing hedges finish before resending a large body.
+                if route.payload_413.active() && !scheduler.is_empty() {
+                    continue;
                 }
                 let local = crate::protocols::responses::is_precommit_limit(
                     outcome["failure_reason"].as_str(),

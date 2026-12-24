@@ -270,7 +270,7 @@ impl ResponsesRoute {
                 && !self.request_headers.contains_key(TARGET_PROVIDER_HEADER)
                 && !crate::routing::failure::is_model_size_rejection(detail);
             self.unknown_400.failure(false, false);
-            return self.payload_413.begin(
+            return self.payload_413.on_rejection(
                 allowed,
                 &self.providers,
                 self.request_body_bytes,
@@ -306,6 +306,7 @@ impl ResponsesRoute {
         // never rewrites history or gets an independent special-case resend.
         if !self.auto_retry()
             || !self.has_attempts_remaining()
+            || self.payload_413.active()
             || self.request_headers.contains_key(TARGET_PROVIDER_HEADER)
             || self.endpoint != "/v1/responses"
         {
@@ -409,15 +410,17 @@ impl ResponsesRoute {
     }
 
     pub fn has_attempts_remaining(&self) -> bool {
-        if self.payload_413.active() {
-            return self.payload_413.has_candidate();
-        }
-        self.upstream_attempts < crate::routing::unknown_400::MAX_UPSTREAM_ATTEMPTS
-            && self.cursor.available(
+        let available = if self.payload_413.active() {
+            !self.downstream_started && self.payload_413.has_candidate()
+        } else {
+            self.cursor.available(
                 self.context
                     .route
                     .scan_limit(self.max_attempts, self.providers.len()),
             )
+        };
+        available
+            && self.upstream_attempts < crate::routing::unknown_400::MAX_UPSTREAM_ATTEMPTS
             && (self.upstream_attempts
                 < self
                     .max_attempts
