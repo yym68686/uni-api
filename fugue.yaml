@@ -1,0 +1,13 @@
+version: 2
+
+# Keep the self-hosted Compose example separate from the internal gateway.
+# Production credentials and configuration are managed on the Fugue app.
+services:
+  uni-api:
+    role: api
+    public: false
+    port: 8000
+    build:
+      strategy: dockerfile
+      context: .
+      dockerfile: Dockerfile
