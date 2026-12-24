@@ -186,6 +186,16 @@ def verify(binary):
                         assert status == 200, (status, raw)
                         assert server.hits[-1]['contents'] == wire
                         cases += 1
+                        # Only the unsigned call should gain the client-supplied nested value.
+                        camel = copy.deepcopy(calls)
+                        for item in camel:
+                            item['extra_content'] = {'google': {'thoughtSignature': 'skip_thought_signature_validator'}}
+                        status, raw = call(endpoint, {**history(endpoint, camel), 'stream': stream})
+                        assert status == 200, (status, raw)
+                        expected = copy.deepcopy(wire)
+                        expected[1]['parts'][1]['thoughtSignature'] = 'skip_thought_signature_validator'
+                        assert server.hits[-1]['contents'] == expected
+                        cases += 1
                         underscored = underscore_ordinal_history(endpoint, calls)
                         status, raw = call(endpoint, {**underscored, 'stream': stream})
                         assert status == 200, (status, raw)

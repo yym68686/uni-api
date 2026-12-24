@@ -2,20 +2,69 @@ use crate::protocols::content::content_text;
 use crate::runtime::clock::unix_seconds;
 use serde_json::{json, Map, Value};
 
-// Bedrock rejects whitespace-only text blocks, including assistant placeholders
-// next to tool calls. Remove only plain placeholders from valid tool turns;
-// never alter signed thinking, tool arguments, or an otherwise empty message.
-pub(crate) fn strip_blank_tool_turn_text(payload: &mut Value) {
+// Only convert inline Responses screenshots inside a Messages tool result.
+// Never fetch a URL or discard malformed blocks, file references or extensions.
+fn normalize_tool_image(block: &mut Value) {
+    let Some(fields) = block.as_object_mut() else {
+        return;
+    };
+    if fields.get("type").and_then(Value::as_str) != Some("input_image")
+        || fields.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "type" | "image_url" | "detail" | "cache_control"
+            )
+        })
+        || fields
+            .get("detail")
+            .is_some_and(|v| !matches!(v.as_str(), Some("auto" | "low" | "high" | "original")))
+    {
+        return;
+    }
+    let Some(url) = fields.get("image_url").and_then(Value::as_str) else {
+        return;
+    };
+    let Ok((mime, data)) = super::gemini::validated_image_data_url(url) else {
+        return;
+    };
+    if !matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    ) {
+        return;
+    }
+    let source = json!({"type":"base64","media_type":mime,"data":data});
+    fields.remove("image_url");
+    fields.remove("detail");
+    fields.insert("type".into(), json!("image"));
+    fields.insert("source".into(), source);
+}
+
+pub(crate) fn normalize_tool_turns(payload: &mut Value) {
     let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
     for message in messages {
-        if message.get("role").and_then(Value::as_str) != Some("assistant") {
-            continue;
-        }
+        let user = match message.get("role").and_then(Value::as_str) {
+            Some("user") => true,
+            Some("assistant") => false,
+            _ => continue,
+        };
         let Some(blocks) = message.get_mut("content").and_then(Value::as_array_mut) else {
             continue;
         };
+        if user {
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+                    if let Some(parts) = block.get_mut("content").and_then(Value::as_array_mut) {
+                        parts.iter_mut().for_each(normalize_tool_image);
+                    }
+                }
+            }
+            continue;
+        }
+        // Bedrock rejects whitespace-only placeholders next to tool calls.
+        // Preserve signed thinking, tool arguments and otherwise empty messages.
         let has_tool = blocks.iter().any(|block| {
             block.get("type").and_then(Value::as_str) == Some("tool_use")
                 && ["id", "name"].iter().all(|field| {
@@ -362,9 +411,39 @@ pub(crate) fn claude_to_chat(value: &Value, model: &str) -> Value {
 }
 
 #[cfg(test)]
-mod blank_tool_text_tests {
-    use super::strip_blank_tool_turn_text;
+mod tool_turn_tests {
+    use super::normalize_tool_turns;
     use serde_json::json;
+
+    #[test]
+    fn converts_only_inline_tool_images_and_preserves_other_content() {
+        let url = "data:image/png;base64,AQID";
+        let image = json!({"type":"input_image","image_url":url,"detail":"high",
+            "cache_control":{"type":"ephemeral"}});
+        let result = json!({"type":"tool_result","tool_use_id":"call","content":[
+            image,
+            {"type":"input_image","image_url":"https://example.invalid/p.png"},
+            {"type":"input_image","image_url":"data:image/png;base64,invalid!"},
+            {"type":"input_image","image_url":"data:image/svg+xml;base64,AQID"},
+            {"type":"input_image","image_url":url,"file_id":"keep"},
+            {"type":"input_image","image_url":url,"detail":false},
+            {"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"BAUG"}},
+            {"type":"text","text":"after"}
+        ]});
+        let mut payload = json!({"messages":[
+            {"role":"assistant","content":[{"type":"tool_use","id":"call","name":"read","input":{"arg":image}}]},
+            {"role":"user","content":[result, image]}
+        ]});
+        let mut expected = payload.clone();
+        expected["messages"][1]["content"][0]["content"][0] = json!({
+            "type":"image","source":{"type":"base64","media_type":"image/png","data":"AQID"},
+            "cache_control":{"type":"ephemeral"}
+        });
+        normalize_tool_turns(&mut payload);
+        assert_eq!(payload, expected);
+        normalize_tool_turns(&mut payload);
+        assert_eq!(payload, expected);
+    }
 
     #[test]
     fn removes_only_plain_blank_assistant_tool_turn_text() {
@@ -379,7 +458,7 @@ mod blank_tool_text_tests {
             {"role":"user","content":[{"type":"tool_result","tool_use_id":"tool_1","content":" "}]}
         ]});
         let before = payload.clone();
-        strip_blank_tool_turn_text(&mut payload);
+        normalize_tool_turns(&mut payload);
         assert_eq!(
             payload["messages"][0]["content"],
             json!([thinking, tool, meaningful, cache])
@@ -387,7 +466,7 @@ mod blank_tool_text_tests {
         assert_eq!(payload["system"], before["system"]);
         assert_eq!(payload["messages"][1], before["messages"][1]);
         let once = payload.clone();
-        strip_blank_tool_turn_text(&mut payload);
+        normalize_tool_turns(&mut payload);
         assert_eq!(payload, once);
     }
 
@@ -402,7 +481,7 @@ mod blank_tool_text_tests {
         ] {
             let mut payload = json!({"messages":[message]});
             let before = payload.clone();
-            strip_blank_tool_turn_text(&mut payload);
+            normalize_tool_turns(&mut payload);
             assert_eq!(payload, before);
         }
     }

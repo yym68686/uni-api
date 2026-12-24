@@ -111,6 +111,7 @@ pub(crate) fn call_part(tool: &Value, field: &str) -> Result<Value, String> {
         tool.get("thoughtSignature"),
         tool.get("thought_signature"),
         tool.pointer("/extra_content/google/thought_signature"),
+        tool.pointer("/extra_content/google/thoughtSignature"),
     ]
     .into_iter()
     .flatten()
@@ -365,6 +366,10 @@ mod tests {
                 "extra_content",
                 json!({"google":{"thought_signature":"opaque"}}),
             ),
+            (
+                "extra_content",
+                json!({"google":{"thoughtSignature":"opaque"}}),
+            ),
         ] {
             let mut call = tool("native-1");
             call[field] = value;
@@ -373,6 +378,12 @@ mod tests {
                 "opaque"
             );
         }
+        let mut nested = tool("native-1");
+        nested["extra_content"] =
+            json!({"google":{"thought_signature":"one","thoughtSignature":"two"}});
+        assert!(call_part(&nested, "tool_calls[0]")
+            .unwrap_err()
+            .contains("conflicting"));
         let mut call = tool(&call_id(Some("native"), Some("opaque"), 1).unwrap());
         call["thoughtSignature"] = json!("different");
         assert!(call_part(&call, "tool_calls[0]")

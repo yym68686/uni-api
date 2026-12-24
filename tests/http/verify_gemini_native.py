@@ -318,24 +318,38 @@ def verify(binary):
                     except OSError: pass
                     time.sleep(.05)
                 body={'contents':[{'role':'user','parts':[{'text':'hello'}]}]}
+                client_ids = {'session_id': 'session', 'thread_id': 'thread',
+                              'x-codex-installation-id': 'install', 'x-codex-window-id': 'window'}
                 for version, action in [('v1beta', 'generateContent'), ('v1', 'streamGenerateContent?alt=sse')]:
-                    for name in ['public-model', 'chat', 'gemini']:
+                    for name in ['public-model', 'chat', 'claude', 'gemini']:
                         path = f'/{version}/models/{name}:{action}'
                         upstream.hits.clear()
-                        status, _, raw = call(path, {**body, 'model': name, 'generationConfig': {'maxOutputTokens': 16}})
+                        status, _, raw = call(path, {**body, 'model': name, 'client_metadata': client_ids,
+                                                     'generationConfig': {'maxOutputTokens': 16}})
                         assert status == 200 and len(upstream.hits) == 1, (name, status, raw)
                         wire = upstream.hits[0][1]
+                        assert 'client_metadata' not in wire
                         if name == 'public-model':
                             assert wire['model'] == 'actual-model' and wire['max_output_tokens'] == 16, wire
-                        elif name == 'chat':
-                            assert wire['model'] == 'chat' and wire['max_tokens'] == 16, wire
+                        elif name in ('chat', 'claude'):
+                            assert wire['model'] == name and wire['max_tokens'] == 16, wire
                         else:
                             assert 'model' not in wire and wire['contents'] == body['contents'], wire
+                            assert wire['generationConfig']['maxOutputTokens'] == 16
                         upstream.hits.clear()
                         for mismatch in ['actual-model', name + ' ', None, 7]:
                             status, _, raw = call(path, {**body, 'model': mismatch})
                             assert status == 400 and json.loads(raw)['error']['status'] == 'INVALID_ARGUMENT', raw
                             assert not upstream.hits
+                # Unknown client fields still require a native provider.
+                mixed = {**body, 'client_metadata': {**client_ids, 'other': 'keep'}}
+                status, _, _ = call('/v1beta/models/chat:generateContent', mixed)
+                assert status == 400 and not upstream.hits
+                status, _, _ = call('/v1beta/models/gemini:generateContent', mixed)
+                assert status == 200 and upstream.hits[-1][1]['client_metadata'] == mixed['client_metadata']
+                status, _, _ = call('/v1/responses', {'model': 'responses', 'input': 'hello',
+                                                       'client_metadata': client_ids}, 'bearer')
+                assert status == 200 and upstream.hits[-1][1]['client_metadata'] == client_ids
                 search_headers = {'Authorization': 'Bearer gemini-search'}
                 search_path = '/v1beta/models/gemini-search:generateContent'
                 strict = search_path + '?requireGrounding=true'

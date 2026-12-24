@@ -48,6 +48,28 @@ use url::Url;
 
 pub(crate) const ALPHA_SEARCH_ENDPOINT: &str = "/v1/alpha/search";
 
+// Codex attaches these local identifiers even to non-OpenAI requests. Leave
+// unfamiliar shapes intact so normal protocol validation still applies.
+fn strip_client_identifiers(payload: &mut Value) {
+    let Some(root) = payload.as_object_mut() else {
+        return;
+    };
+    let Some(ids) = root.get("client_metadata").and_then(Value::as_object) else {
+        return;
+    };
+    if !ids.is_empty()
+        && ids.iter().all(|(key, value)| {
+            value.is_string()
+                && matches!(
+                    key.as_str(),
+                    "session_id" | "thread_id" | "x-codex-installation-id" | "x-codex-window-id"
+                )
+        })
+    {
+        root.remove("client_metadata");
+    }
+}
+
 // Pure request preparation for the administrator preview. No send, OAuth
 // refresh, key scheduling or model invocation occurs here.
 pub(crate) fn preview_channel_request(
@@ -318,6 +340,14 @@ pub(crate) fn build_attempt(
     }
 
     let mut payload = input.payload.clone().unwrap_or_else(|| json!({}));
+    let exact_fingerprint = incoming_headers
+        .get(crate::routing::planner::FINGERPRINT_PROTOCOL_HEADER)
+        .is_some_and(|p| crate::routing::planner::discovery_protocol(p).is_none());
+    if !exact_fingerprint
+        && (path == "/v1/messages" || gemini.is_some_and(|(_, action)| action != "countTokens"))
+    {
+        strip_client_identifiers(&mut payload);
+    }
     let mut summary_parts = None;
     if prompt_compaction {
         compaction::restore_history(&mut payload)?;
@@ -849,10 +879,7 @@ pub(crate) fn build_attempt(
             }
         }
     }
-    if incoming_headers
-        .get(crate::routing::planner::FINGERPRINT_PROTOCOL_HEADER)
-        .is_some_and(|p| crate::routing::planner::discovery_protocol(p).is_none())
-    {
+    if exact_fingerprint {
         // Reject overrides/conversion that would score a different request. The
         // channel's configured model alias is the only intentional body change.
         let mut expected = input.payload.clone().ok_or("Missing fingerprint payload")?;
@@ -869,7 +896,7 @@ pub(crate) fn build_attempt(
             ResponseAdapter::ClaudeToChat | ResponseAdapter::AwsToChat
         )
     {
-        crate::providers::anthropic::strip_blank_tool_turn_text(&mut payload);
+        crate::providers::anthropic::normalize_tool_turns(&mut payload);
         if let Some(root) = payload.as_object_mut() {
             let target_model = if engine == "aws" || engine == "vertex-claude" {
                 // Cloud adapters put the actual target in the URL.

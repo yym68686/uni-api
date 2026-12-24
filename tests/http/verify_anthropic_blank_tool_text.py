@@ -169,6 +169,27 @@ def main(binary):
                         assert b'ValidationException' not in raw, raw
                         assert len(server.hits) == 1 and server.hits[0][1]['messages'] == body['messages']
                         count += 1
+                # A Messages tool result may contain Responses-formatted inline screenshots.
+                text = {'type': 'text', 'text': 'before'}
+                images = [('image/png', 'AQID'), ('image/jpeg', '/9j/2Q==')]
+                mixed = [text, *[{'type': 'input_image', 'image_url': f'data:{mime};base64,{data}',
+                                  'detail': 'high'} for mime, data in images], text]
+                expected = [text, *[{'type': 'image', 'source': {'type': 'base64', 'media_type': mime,
+                                                                  'data': data}} for mime, data in images], text]
+                for streaming in [False, True]:
+                    body = {'model': 'test-model', 'max_tokens': 16, 'stream': streaming,
+                            'metadata': {'user_id': 'keep'}, 'client_metadata': {'session_id': 'fixture'},
+                            'messages': [{'role': 'assistant', 'content': [THINKING, TOOL]},
+                                         {'role': 'user', 'content': [{**RESULT, 'content': mixed, 'is_error': False}]}]}
+                    server.hits, server.fail_first = [], True
+                    status, raw = request('/v1/messages', body)
+                    assert status == 200 and [k for k, _ in server.hits] == ['first', 'fallback'], (status, raw)
+                    wanted = copy.deepcopy(body)
+                    del wanted['client_metadata']
+                    wanted['messages'][1]['content'][0]['content'] = expected
+                    for _, sent in server.hits:
+                        assert sent == wanted, sent
+                    count += 1
                 # Converted OpenAI tool turns are cleaned only at the Claude wire boundary.
                 for streaming in [False, True]:
                     server.hits, server.fail_first = [], False
