@@ -270,7 +270,20 @@ pub(crate) fn has_real_output(event_type: &str, payload: &Value) -> bool {
         event_type,
         "response.output_item.added" | "response.output_item.done"
     ) {
-        return payload.get("item").is_some_and(item_has_output);
+        let Some(item) = payload.get("item") else {
+            return false;
+        };
+        // A name and call_id can arrive before the first argument. Keep that
+        // prefix private so a malformed stream can still fail over. A finished
+        // custom call may legitimately have empty input.
+        if event_type == "response.output_item.added" && item["status"] == "in_progress" {
+            match item["type"].as_str() {
+                Some("function_call") => return output_value(&item["arguments"]),
+                Some("custom_tool_call") => return output_value(&item["input"]),
+                _ => {}
+            }
+        }
+        return item_has_output(item);
     }
     if event_type.starts_with("response.") && event_type.ends_with(".done") {
         return ["text", "refusal", "arguments", "input"]
@@ -546,6 +559,29 @@ pub(crate) fn encode_event(event_type: &str, payload: &Value) -> Result<Bytes, S
 mod tests {
     use super::has_real_output;
     use serde_json::json;
+
+    #[test]
+    fn pending_tool_metadata_waits_for_input_or_completion() {
+        for (kind, field, value) in [
+            ("function_call", "arguments", "{}"),
+            ("custom_tool_call", "input", "x"),
+        ] {
+            let mut event = json!({"item": {
+                "type": kind, "name": "lookup", "call_id": "call_1", "status": "in_progress"
+            }});
+            let added = "response.output_item.added";
+            assert!(!has_real_output(added, &event));
+            for empty in [json!(null), json!(""), json!("  ")] {
+                event["item"][field] = empty;
+                assert!(!has_real_output(added, &event));
+            }
+            event["item"][field] = json!(value);
+            assert!(has_real_output(added, &event));
+        }
+        let done = json!({"item": {"type":"custom_tool_call", "name":"lookup",
+            "call_id":"call_1", "status":"completed", "input":""}});
+        assert!(has_real_output("response.output_item.done", &done));
+    }
 
     #[test]
     fn video_stream_commits_only_an_actionable_call() {

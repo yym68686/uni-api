@@ -13,16 +13,17 @@ import tempfile
 import threading
 import time
 
-RETRY = {"failed", "coalesced", "eof", "whitespace-failed", "empty-completed",
+EMPTY_TOOL_RETRY = {"empty-function-mismatch", "empty-custom-mismatch", "empty-function-eof", "empty-custom-completed"}
+RETRY = EMPTY_TOOL_RETRY | {"failed", "coalesced", "eof", "whitespace-failed", "empty-completed",
          "whitespace-completed", "empty-incomplete", "malformed", "wrong-type",
          "wrong-content-type", "done-only", "multiline-failed", "timeout", "overflow", "flat-error",
          "reasoning-failed", "reasoning-eof", "reasoning-read-error", "reasoning-timeout",
          "audio-marker-eof", "audio-marker-completed"}
-NO_RETRY = {"text-failed", "tool-failed", "custom-tool-failed", "partial-incomplete", "flat-error-after-output",
+NO_RETRY = {"function-delta-failed", "custom-delta-failed", "text-failed", "tool-failed", "custom-tool-failed", "partial-incomplete", "flat-error-after-output",
             "reasoning-then-text-failed", "reasoning-then-tool-failed", "real-audio-failed"}
 RETRYABLE_TERMINALS = {"agent-unavailable-split", "agent-unavailable-coalesced"}
 PRESERVED_TERMINALS = {"agent-unavailable-tool", "agent-unavailable-disabled", "agent-unavailable-receipt"}
-SUCCESS = {"completed-prefix", "tool-only", "terminal-only", "whitespace-success", "opaque-reasoning", "refusal", "long-reasoning-success"}
+SUCCESS = {"completed-prefix", "tool-only", "empty-custom-success", "terminal-only", "whitespace-success", "opaque-reasoning", "refusal", "long-reasoning-success"}
 SEMANTIC_400 = {"semantic-400", "flat-400", "audio-marker-400", "audio-marker-coalesced-400"}
 CASES = sorted(RETRY | NO_RETRY | SUCCESS | SEMANTIC_400 | RETRYABLE_TERMINALS | PRESERVED_TERMINALS | {"exhausted"})
 VARIANTS = [("gpt", False, 0, False), ("codex", False, 0, True),
@@ -57,6 +58,25 @@ def fixture(case, role):
     ok = created + event("response.output_text.delta", delta="OK") + complete([text])
     if role != "first" and case != "exhausted":
         return [ok]
+    if case in EMPTY_TOOL_RETRY or case in {"function-delta-failed", "custom-delta-failed", "empty-custom-success"}:
+        is_custom = "custom" in case
+        item = (dict(custom, id="ctc_probe", input="") if is_custom else dict(tool, id="fc_probe", arguments=""))
+        kind = "response.custom_tool_call_input.delta" if is_custom else "response.function_call_arguments.delta"
+        loc = dict(item_id=item["id"], output_index=0)
+        start = event("response.output_item.added", output_index=0, item=dict(item, status="in_progress"))
+        prefix = [created, start + event(kind, **loc, delta="")]
+        if case.endswith("-mismatch"):
+            # The SSE event claims text, but the JSON payload is a tool delta.
+            bad = event(kind, **loc, delta="x").replace(kind.encode(), b"response.output_text.delta", 1)
+            return [*prefix, bad]
+        if case.endswith("-eof"):
+            return prefix
+        if case.endswith("-completed"):
+            return [*prefix, complete([])]
+        if case == "empty-custom-success":
+            done = dict(item, status="completed")
+            return [*prefix, event("response.output_item.done", output_index=0, item=done), complete([done])]
+        return [*prefix, event(kind, **loc, delta="x" if is_custom else "{"), failure]
     if case == "completed-prefix":
         loc = dict(output_index=0, item_id="msg_prime", content_index=0)
         msg = dict(type="message", id="msg_prime", role="assistant", status="in_progress", content=[])
@@ -268,6 +288,11 @@ def verify(binary, engine, mixed, budget, hedging, converted=False):
                         if retried:
                             assert f"resp_first_{case}".encode() not in wire, (label, case, "failed metadata leaked", wire)
                             assert b"fixture-private-reasoning" not in wire and b"opaque-fixture" not in wire, (label, case)
+                        if case in EMPTY_TOOL_RETRY:
+                            assert b"call_fixture" not in wire and b"response.output_item.added" not in wire, (label, case, wire)
+                            assert wire.count(b"event: response.completed\n") == 1, (label, case, wire)
+                        if case in {"empty-custom-success", "function-delta-failed", "custom-delta-failed"}:
+                            assert wire.count(b"event: response.output_item.added\n") == 1, (label, case, wire)
                         if case.startswith("audio-marker-"):
                             assert b"response.audio.delta" not in wire, (label, case, "placeholder leaked", wire)
                         if not converted and case in {"text-failed", "tool-failed", "custom-tool-failed", "real-audio-failed"}:
@@ -317,7 +342,7 @@ def verify(binary, engine, mixed, budget, hedging, converted=False):
                         assert any(r.get("disk_input_bytes", 0) > 256 * 1024 for r in records), label
                     deadline = time.monotonic() + 8
                     while time.monotonic() < deadline and sum(f.get("kind") == "request" for f in server.facts) < len(cases): time.sleep(.1)
-                    for case in [c for c in cases if c.startswith("audio-marker-") or c in
+                    for case in [c for c in cases if c in EMPTY_TOOL_RETRY or c.startswith("audio-marker-") or c in
                                  ("whitespace-failed", "whitespace-completed", "empty-completed", "failed")]:
                         fact = next(f for f in server.facts if f.get("kind") == "attempt" and f.get("request_id") == case and f.get("provider") == "first")
                         assert fact.get("first_output_ms") is None and fact.get("first_text_ms") is None, (label, case, fact)
