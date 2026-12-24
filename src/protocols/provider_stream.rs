@@ -929,10 +929,9 @@ fn responses_event_precommit_decision(event_type: &str, payload: &Value) -> Prec
     if crate::protocols::responses::events::is_reasoning_progress(event_type, payload) {
         PrecommitDecision::Retain {
             reasoning: true,
-            progress: matches!(
-                event_type,
-                "response.reasoning_summary_text.delta" | "response.reasoning_text.delta"
-            ) && responses_event_has_real_output(event_type, payload),
+            // Match first_output_ms even when the upstream sends an entire
+            // summary or opaque reasoning item instead of text deltas.
+            progress: responses_event_has_real_output(event_type, payload),
         }
     } else if responses_event_has_real_output(event_type, payload) {
         PrecommitDecision::Commit
@@ -3332,13 +3331,6 @@ mod tests {
         );
         assert_eq!(
             classify_responses_precommit_event(
-                b"data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking\"}"
-            )
-            .unwrap(),
-            PrecommitDecision::Retain {reasoning:true, progress:true}
-        );
-        assert_eq!(
-            classify_responses_precommit_event(
                 b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\" \\n\\t\"}"
             )
             .unwrap(),
@@ -3352,6 +3344,49 @@ mod tests {
             .status_code,
             502
         );
+    }
+
+    #[test]
+    fn retained_reasoning_signals_only_substantive_output() {
+        for (event, progress) in [
+            (
+                json!({"type":"response.reasoning_summary_text.delta","delta":"thinking"}),
+                true,
+            ),
+            (
+                json!({"type":"response.reasoning_text.done","text":"thinking"}),
+                true,
+            ),
+            (
+                json!({"type":"response.content_part.added","part":{"type":"summary_text","text":"thinking"}}),
+                true,
+            ),
+            (
+                json!({"type":"response.output_item.added","item":{"type":"reasoning","encrypted_content":"opaque"}}),
+                true,
+            ),
+            (
+                json!({"type":"response.output_item.added","item":{"type":"reasoning","id":"rs_1","encrypted_content":" ","summary":[]}}),
+                false,
+            ),
+            (
+                json!({"type":"response.reasoning_summary_text.delta","delta":" \n"}),
+                false,
+            ),
+            (
+                json!({"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":""}}),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                classify_responses_precommit_event(format!("data: {event}").as_bytes()).unwrap(),
+                PrecommitDecision::Retain {
+                    reasoning: true,
+                    progress
+                },
+                "{event}"
+            );
+        }
     }
 
     #[tokio::test]

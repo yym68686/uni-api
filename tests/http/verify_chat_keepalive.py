@@ -40,9 +40,15 @@ class Upstream(BaseHTTPRequestHandler):
             if scenario == 'reasoning_empty':
                 time.sleep(.05)
                 return True
-            kind = 'response.reasoning_summary_text.delta' if winning else 'response.reasoning_text.delta'
-            for _ in range(3):
-                send(kind, delta='winner' if winning else 'discard-me')
+            if bad and scenario == 'reasoning_encrypted':
+                send('response.output_item.added', item={'type': 'reasoning', 'encrypted_content': 'discard-me'})
+            elif bad and scenario == 'reasoning_summary':
+                send('response.output_item.done', item={'type': 'reasoning',
+                     'summary': [{'type': 'summary_text', 'text': 'discard-me'}]})
+            else:
+                kind = 'response.reasoning_summary_text.delta' if winning else 'response.reasoning_text.delta'
+                for _ in range(3):
+                    send(kind, delta='winner' if winning else 'discard-me')
         else:
             self.wfile.write(b'data: {"choices":[{"delta":{"reasoning_content":"discard-me"}}]}\n\n')
             self.wfile.flush()
@@ -249,7 +255,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('binary', type=Path)
     binary = parser.parse_args().binary.resolve()
-    for scenario in ['reasoning_success', 'reasoning_retry', 'reasoning_empty', 'reasoning_timeout']:
+    for scenario in ['reasoning_success', 'reasoning_retry', 'reasoning_empty', 'reasoning_timeout',
+                     'reasoning_encrypted', 'reasoning_summary']:
         verify(binary, 'responses', scenario, 0)
     verify(binary, 'responses', 'reasoning_retry', 0, all_fail=True)
     verify(binary, 'responses', 'reasoning_timeout', KEEPALIVE)
