@@ -190,6 +190,26 @@ def main(binary):
                     for _, sent in server.hits:
                         assert sent == wanted, sent
                     count += 1
+                # The last nested text ends at the same cache boundary as its
+                # parent. Keep all four cache points on both attempts.
+                for streaming in (False, True):
+                    marker = {'type': 'ephemeral', 'ttl': '5m'}
+                    prefix = [{'type': 'text', 'text': f'context {i}', 'cache_control': marker}
+                              for i in range(3)]
+                    result = {**RESULT, 'is_error': False, 'content': [
+                        {'type': 'text', 'text': 'first'},
+                        {'type': 'text', 'text': ' final ', 'cache_control': marker}]}
+                    body = {'model': 'test-model', 'max_tokens': 16, 'stream': streaming, 'system': prefix,
+                            'messages': [{'role': 'assistant', 'content': [THINKING, TOOL]},
+                                         {'role': 'user', 'content': [result]}]}
+                    wanted = copy.deepcopy(body)
+                    outer = wanted['messages'][1]['content'][0]
+                    outer['cache_control'] = outer['content'][-1].pop('cache_control')
+                    server.hits, server.fail_first = [], True
+                    status, raw = request('/v1/messages', body)
+                    assert status == 200 and [k for k, _ in server.hits] == ['first', 'fallback'], (status, raw)
+                    assert all(sent == wanted for _, sent in server.hits), server.hits
+                    count += 1
                 # Converted OpenAI tool turns are cleaned only at the Claude wire boundary.
                 for streaming in [False, True]:
                     server.hits, server.fail_first = [], False

@@ -24,7 +24,10 @@ class Upstream(BaseHTTPRequestHandler):
         thinking = payload.get('thinking', {})
         invalid = 'output_config' in payload and (not isinstance(config, dict) or
                   ('effort' in config and config['effort'] not in ['low', 'medium', 'high']))
-        if isinstance(thinking, dict) and thinking.get('type') == 'enabled' and payload['model'] == 'claude-sonnet-5':
+        if isinstance(thinking, dict) and thinking.get('type') == 'enabled' and payload['model'] in (
+                'claude-sonnet-5', 'claude-opus-5-5', 'claude-opus-5-6'):
+            invalid = True
+        if payload['model'] == 'claude-opus-5-6' and 'temperature' in payload:
             invalid = True
         if payload['model'] == 'claude-haiku-5-5':
             invalid = invalid or any(k in payload for k in ['temperature', 'top_p', 'top_k'])
@@ -85,6 +88,10 @@ def main(binary):
             ('override-haiku', 'claude-haiku-4-5-20251001', 'claude-haiku-5-5'),
             ('override-old-haiku', 'claude-haiku-5-5', 'claude-haiku-4-5-20251001'),
             ('haiku-manual-override', 'claude-haiku-5-5', None),
+            ('opus55', 'claude-opus-5-5', None),
+            ('opus56', 'claude-opus-5-6', None),
+            ('override-opus56', 'claude-opus-4-5', 'claude-opus-5-6'),
+            ('override-old-opus', 'claude-opus-5-6', 'claude-opus-4-5'),
         ]:
             prefs = {'cooldown_period': 0}
             if override:
@@ -142,6 +149,10 @@ def main(binary):
                     ('legacy', {'thinking':{'type':'enabled','budget_tokens':1024},'reasoning_effort':'high'}, 'enabled', None, 2048),
                     ('override-adaptive', {'reasoning_effort':'high'}, 'adaptive', 'high', 256),
                     ('override-legacy', {'reasoning_effort':'high'}, 'enabled', None, 9216),
+                    ('opus55', {'reasoning': {'effort': 'medium'}}, 'adaptive', 'medium', 256),
+                    ('opus56', {'reasoning_effort': 'high'}, 'adaptive', 'high', 256),
+                    ('override-opus56', {'reasoning': {'effort': 'medium'}}, 'adaptive', 'medium', 256),
+                    ('override-old-opus', {'reasoning_effort': 'high'}, 'enabled', None, 9216),
                 ]
                 for endpoint in ['/v1/chat/completions','/v1/responses']:
                     for stream in [False,True]:
@@ -168,6 +179,46 @@ def main(binary):
                             if mode=='disabled' and 'temperature' in fields:assert wire['temperature']==.4 and wire['top_p']==.8
                             assert body==before
                             count+=1
+                # Exercise the Responses -> Chat -> Messages path with interleaved
+                # tools, text and screenshots. Verify every result and argument.
+                history = [{'role': 'user', 'content': 'fixture'}]
+                expected = []
+                for i in range(64):
+                    call_id = f'call_{i}'
+                    args = {'index': i, 'literal': {'type': 'input_text', 'text': 'unchanged'}}
+                    output = f'result {i}'
+                    converted = output
+                    if i in (1, 63):
+                        text = f'  output {i}\n'
+                        output = [{'type': 'input_text', 'text': text}]
+                        converted = [{'type': 'text', 'text': text}]
+                        for j in range(10):
+                            data = f'AQ{j}D'
+                            output.append({'type': 'input_image', 'image_url': f'data:image/png;base64,{data}'})
+                            converted.append({'type': 'image', 'source': {'type': 'base64',
+                                              'media_type': 'image/png', 'data': data}})
+                    history.extend([{'type': 'function_call', 'name': 'read', 'call_id': call_id,
+                                     'arguments': json.dumps(args)},
+                                    {'type': 'function_call_output', 'call_id': call_id, 'output': output}])
+                    expected.extend([{'type': 'tool_use', 'id': call_id, 'name': 'read', 'input': args},
+                                     {'type': 'tool_result', 'tool_use_id': call_id, 'content': converted}])
+                for stream in (False, True):
+                    for effort in ('medium', 'high'):
+                        upstream.hits = []
+                        status, raw = request('/v1/responses', {
+                            'model': 'client-alias', 'stream': stream, 'input': history,
+                            'reasoning': {'effort': effort}, 'client_metadata': {'session_id': 'fixture'},
+                            'tools': [{'type': 'function', 'name': 'read', 'parameters': {'type': 'object'}}],
+                        }, 'opus56')
+                        assert status == 200 and len(upstream.hits) == 1, (status, raw)
+                        assert b'response.completed' in raw if stream else json.loads(raw)['status'] == 'completed'
+                        wire = upstream.hits[0]
+                        assert wire['thinking'] == {'type': 'adaptive'} and wire['max_tokens'] == 4096
+                        assert wire['output_config'] == {'effort': effort}
+                        assert 'temperature' not in wire and 'client_metadata' not in wire
+                        assert [b for m in wire['messages'] for b in m['content']
+                                if b['type'] in ('tool_use', 'tool_result')] == expected
+                        count += 1
                 # Explicit invalid parameters are preserved and still return a single 400.
                 for fields in [{'thinking':{'type':'enabled','budget_tokens':1024}},
                                {'reasoning_effort':'high','output_config':{'effort':None}},

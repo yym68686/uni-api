@@ -42,6 +42,53 @@ fn normalize_tool_image(block: &mut Value) {
     fields.insert("source".into(), source);
 }
 
+fn plain_tool_text(part: &Value) -> bool {
+    part.get("text").is_some_and(Value::is_string)
+        && part.as_object().is_some_and(|fields| {
+            fields
+                .keys()
+                .all(|k| matches!(k.as_str(), "type" | "text" | "cache_control"))
+        })
+}
+
+fn normalize_tool_result(result: &mut Value) {
+    let has_cache = result.get("cache_control").is_some();
+    let Some(parts) = result.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for part in parts.iter_mut() {
+        match part.get("type").and_then(Value::as_str) {
+            Some("input_image") => normalize_tool_image(part),
+            Some("input_text") if plain_tool_text(part) => part["type"] = json!("text"),
+            _ => {}
+        }
+    }
+
+    // Only the last part ends at the same boundary as the entire tool result.
+    // Leave conflicting, malformed and extended cache directives untouched.
+    let Some((last, earlier)) = parts.split_last_mut() else {
+        return;
+    };
+    let Some(cache) = last.get("cache_control").and_then(Value::as_object) else {
+        return;
+    };
+    if has_cache
+        || last.get("type").and_then(Value::as_str) != Some("text")
+        || !plain_tool_text(last)
+        || earlier.iter().any(|p| p.get("cache_control").is_some())
+        || cache.get("type").and_then(Value::as_str) != Some("ephemeral")
+        || cache.keys().any(|k| !matches!(k.as_str(), "type" | "ttl"))
+        || cache
+            .get("ttl")
+            .is_some_and(|v| !matches!(v.as_str(), Some("5m" | "1h")))
+    {
+        return;
+    }
+    if let Some(control) = last.as_object_mut().and_then(|m| m.remove("cache_control")) {
+        result["cache_control"] = control;
+    }
+}
+
 pub(crate) fn normalize_tool_turns(payload: &mut Value) {
     let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
@@ -58,9 +105,7 @@ pub(crate) fn normalize_tool_turns(payload: &mut Value) {
         if user {
             for block in blocks {
                 if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-                    if let Some(parts) = block.get_mut("content").and_then(Value::as_array_mut) {
-                        parts.iter_mut().for_each(normalize_tool_image);
-                    }
+                    normalize_tool_result(block);
                 }
             }
             continue;
@@ -224,7 +269,10 @@ pub(crate) fn chat_to_claude(input: &Value, original_model: &str) -> Result<Valu
 // Capability is deliberately exact: aliases are resolved by the caller. Do not
 // infer new model capabilities from prefixes or silently change older models.
 fn uses_adaptive_thinking(model: &str) -> bool {
-    matches!(model, "claude-sonnet-5" | "claude-haiku-5-5")
+    matches!(
+        model,
+        "claude-sonnet-5" | "claude-haiku-5-5" | "claude-opus-5-5" | "claude-opus-5-6"
+    )
 }
 
 // Haiku 5.5 rejects the legacy manual-thinking shape even on native Messages.
@@ -322,9 +370,11 @@ fn apply_thinking(root: &Map<String, Value>, output: &mut Map<String, Value>, mo
             output.insert("max_tokens".into(), json!(max_tokens));
         }
     }
-    // Do not invent sampling parameters for Haiku 5.5. Explicit unsupported
-    // values must remain visible to upstream validation, not silently removed.
-    if model != "claude-haiku-5-5" && matches!(mode.as_deref(), Some("enabled" | "adaptive")) {
+    // Haiku 5.5 and Opus 5.6 reject injected sampling parameters. Preserve
+    // explicit client values for upstream validation.
+    if !matches!(model, "claude-haiku-5-5" | "claude-opus-5-6")
+        && matches!(mode.as_deref(), Some("enabled" | "adaptive"))
+    {
         output.insert("temperature".into(), json!(1));
         output.remove("top_p");
         output.remove("top_k");
@@ -448,6 +498,52 @@ mod tool_turn_tests {
     }
 
     #[test]
+    fn converts_only_plain_tool_text_and_moves_the_final_cache_point_once() {
+        let marker = json!({"type":"ephemeral","ttl":"1h"});
+        let part = json!({"type":"input_text","text":"  exact\n","cache_control":marker});
+        let mut payload = json!({"messages":[
+            {"role":"assistant","content":[{"type":"tool_use","id":"id","name":"run","input":part}]},
+            {"role":"user","content":[part,{"type":"tool_result","tool_use_id":"id","content":[
+                {"type":"input_text","text":false},
+                {"type":"input_text","text":"keep","extension":true},
+                {"type":"input_text","text":"before"},
+                part
+            ]}]}
+        ]});
+        let mut expected = payload.clone();
+        let result = &mut expected["messages"][1]["content"][1];
+        result["content"][2]["type"] = json!("text");
+        result["content"][3] = json!({"type":"text","text":"  exact\n"});
+        result["cache_control"] = marker;
+        for _ in 0..2 {
+            normalize_tool_turns(&mut payload);
+            assert_eq!(payload, expected);
+        }
+    }
+
+    #[test]
+    fn preserves_conflicting_nonfinal_and_unknown_cache_markers() {
+        let marker = json!({"type":"ephemeral"});
+        let text = json!({"type":"text","text":"a","cache_control":marker});
+        let result = json!({"type":"tool_result","tool_use_id":"id","content":[text]});
+        let mut payload = json!({"messages":[{"role":"user","content":[
+            result, result, result, result, result, result, result, result
+        ]}]});
+        let results = &mut payload["messages"][0]["content"];
+        results[0]["cache_control"] = marker.clone();
+        results[1]["content"] = json!([text,{"type":"text","text":"later"}]);
+        results[2]["content"] = json!([text, text]);
+        results[3]["content"][0]["cache_control"]["ttl"] = json!("invalid");
+        results[4]["content"][0]["cache_control"]["extension"] = json!(true);
+        results[5]["content"][0]["cache_control"]["type"] = json!("unknown");
+        results[6]["content"][0]["citations"] = json!([]);
+        results[7]["content"][0] = json!({"type":"image","cache_control":marker});
+        let original = payload.clone();
+        normalize_tool_turns(&mut payload);
+        assert_eq!(payload, original);
+    }
+
+    #[test]
     fn removes_only_plain_blank_assistant_tool_turn_text() {
         let thinking =
             json!({"type":"thinking","thinking":"signed content","signature":"signature"});
@@ -518,8 +614,47 @@ mod adaptive_thinking_tests {
     }
 
     #[test]
+    fn opus_keeps_explicit_thinking_output_and_sampling_choices() {
+        for model in ["claude-opus-5-5", "claude-opus-5-6"] {
+            let config = json!({"effort":"low","format":{"type":"text"}});
+            let body = convert(
+                json!({"reasoning":{"effort":"high"},"output_config":config}),
+                model,
+            );
+            assert_eq!(body["thinking"], json!({"type":"adaptive"}));
+            assert_eq!(body["output_config"], config);
+            assert_eq!(body["max_tokens"], 256);
+            assert_eq!(
+                body.get("temperature").is_none(),
+                model == "claude-opus-5-6"
+            );
+            let disabled = convert(json!({"reasoning_effort":"none"}), model);
+            assert_eq!(disabled["thinking"], json!({"type":"disabled"}));
+            assert!(disabled.get("output_config").is_none());
+            assert!(convert(json!({}), model).get("thinking").is_none());
+        }
+        for thinking in [
+            json!({"type":"enabled","budget_tokens":1024}),
+            json!({"type":"adaptive","display":"omitted"}),
+            json!({"type":"disabled"}),
+        ] {
+            let body = convert(
+                json!({"thinking":thinking,"reasoning_effort":"high",
+                "temperature":0.35,"top_p":0.7,"top_k":10}),
+                "claude-opus-5-6",
+            );
+            assert_eq!(body["thinking"], thinking);
+            assert_eq!(body["temperature"], 0.35);
+            assert_eq!(body["top_p"], 0.7);
+            assert_eq!(body["top_k"], 10);
+        }
+    }
+
+    #[test]
     fn older_and_unknown_models_keep_manual_budget() {
         for model in [
+            "claude-opus-5-6-custom",
+            "claude-opus-5",
             "claude-sonnet-4-6",
             "claude-sonnet-5-5",
             "claude-sonnet-5-custom",

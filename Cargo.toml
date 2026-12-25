@@ -1,6 +1,6 @@
 [package]
 name = "uni-api-native"
-version = "0.1.258"
+version = "0.1.259"
 edition = "2021"
 rust-version = "1.84"
 
