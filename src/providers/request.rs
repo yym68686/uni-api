@@ -407,7 +407,12 @@ pub(crate) fn build_attempt(
             crate::routing::service_tier::strip_for_standard(root, provider);
         }
     }
+    let mut repaired_calls = Default::default();
     if downstream_protocol == DownstreamProtocol::ResponsesCompat {
+        if matches!(engine.as_str(), "claude" | "vertex-claude" | "aws") {
+            // The original Responses item IDs are lost during Chat conversion.
+            repaired_calls = super::anthropic::split_calls::repair(&mut payload);
+        }
         payload = if matches!(engine.as_str(), "gemini" | "vertex" | "vertex-gemini") {
             crate::protocols::conversion::responses_to_gemini_chat_request(
                 &payload,
@@ -772,6 +777,7 @@ pub(crate) fn build_attempt(
             )
         }
     };
+    super::anthropic::split_calls::mark_failures(&mut payload, &repaired_calls);
     if !matches!(
         adapter,
         ResponseAdapter::GeminiToChat

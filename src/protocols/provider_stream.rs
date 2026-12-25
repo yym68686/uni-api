@@ -1311,6 +1311,18 @@ enum GeminiResponseTail {
     Tool(usize),
 }
 
+enum ClaudeToolBlock {
+    // Server tools execute upstream. Their JSON deltas must never become
+    // client calls, even when their block index matches a client tool index.
+    Server,
+    Client {
+        tool_index: usize,
+        // Some relays send the entire input in the start frame. Standard
+        // Messages streams send {} there and the real JSON in later deltas.
+        initial_input: Option<String>,
+    },
+}
+
 struct StreamState {
     source_protocol: Option<Protocol>,
     id: String,
@@ -1318,6 +1330,7 @@ struct StreamState {
     created: u64,
     next_tool_index: usize,
     tools: HashMap<String, usize>,
+    claude_tool_blocks: HashMap<u64, ClaudeToolBlock>,
     gemini_tools: crate::providers::gemini_tools::StreamTools,
     gemini_response_tail: Vec<GeminiResponseTail>,
     gemini_response_tail_bytes: usize,
@@ -1344,6 +1357,8 @@ struct StreamState {
 impl StreamState {
     fn stop_reading(&self, protocol: Protocol) -> bool {
         (protocol == Protocol::Responses && self.terminal)
+            || (matches!(protocol, Protocol::Claude | Protocol::VertexClaude)
+                && self.failure.is_some())
             || self
                 .interactions_output
                 .as_ref()
@@ -1362,6 +1377,7 @@ impl StreamState {
             created,
             next_tool_index: 0,
             tools: HashMap::new(),
+            claude_tool_blocks: HashMap::new(),
             gemini_tools: Default::default(),
             gemini_response_tail: Vec::new(),
             gemini_response_tail_bytes: 0,
@@ -1971,7 +1987,68 @@ impl StreamState {
         ]
     }
 
+    fn claude_tool_error(&mut self) -> Vec<Value> {
+        let detail = "Invalid Messages tool block sequence";
+        self.terminal = true;
+        self.failure = Some(PrecommitFailure {
+            status_code: 502,
+            detail: detail.into(),
+            failure_reason: Some("protocol_error"),
+        });
+        vec![json!({"error":{"message":detail,"type":"upstream_protocol_error","status_code":502}})]
+    }
+
+    fn claude_tool_start(&mut self, value: &Value) -> Vec<Value> {
+        let block = &value["content_block"];
+        let Some(block_index) = value["index"].as_u64() else {
+            return self.claude_tool_error();
+        };
+        if self.claude_tool_blocks.contains_key(&block_index) {
+            return self.claude_tool_error();
+        }
+        if block["type"] == "server_tool_use" {
+            self.claude_tool_blocks
+                .insert(block_index, ClaudeToolBlock::Server);
+            return Vec::new();
+        }
+        let (Some(call_id), Some(name)) = (block["id"].as_str(), block["name"].as_str()) else {
+            return self.claude_tool_error();
+        };
+        if call_id.trim().is_empty() || name.trim().is_empty() || self.tools.contains_key(call_id) {
+            return self.claude_tool_error();
+        }
+        // Claude counts every content block, including text and thinking.
+        // Chat and Responses count only client tool calls.
+        let index = self.tool_index(call_id);
+        self.claude_tool_blocks.insert(
+            block_index,
+            ClaudeToolBlock::Client {
+                tool_index: index,
+                initial_input: block
+                    .get("input")
+                    .filter(|v| v.is_object())
+                    .map(Value::to_string),
+            },
+        );
+        vec![self.chunk(
+            json!({"tool_calls":[{"index":index,"id":call_id,"type":"function","function":{"name":name,"arguments":""}}]}),
+            None,
+            None,
+        )]
+    }
+
+    fn claude_arguments(&self, index: usize, arguments: &str) -> Vec<Value> {
+        vec![self.chunk(
+            json!({"tool_calls":[{"index":index,"function":{"arguments":arguments}}]}),
+            None,
+            None,
+        )]
+    }
+
     fn claude(&mut self, value: &Value) -> Vec<Value> {
+        if self.failure.is_some() {
+            return Vec::new();
+        }
         let event = value
             .get("type")
             .and_then(Value::as_str)
@@ -2005,18 +2082,7 @@ impl StreamState {
             }
             "content_block_start" => {
                 match value.pointer("/content_block/type").and_then(Value::as_str) {
-                    Some("tool_use") => {
-                        let call_id = value
-                            .pointer("/content_block/id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("call");
-                        let index = self.tool_index(call_id);
-                        vec![self.chunk(
-                        json!({"tool_calls":[{"index":index,"id":call_id,"type":"function","function":{"name":value.pointer("/content_block/name").cloned().unwrap_or(Value::Null),"arguments":""}}]}),
-                        None,
-                        None,
-                    )]
-                    }
+                    Some("tool_use" | "server_tool_use") => self.claude_tool_start(value),
                     Some("thinking") => value
                         .pointer("/content_block/thinking")
                         .and_then(Value::as_str)
@@ -2043,15 +2109,42 @@ impl StreamState {
                     .map(|text| vec![self.chunk(json!({"reasoning_content":text}), None, None)])
                     .unwrap_or_default(),
                 Some("input_json_delta") => {
-                    let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
-                    vec![self.chunk(
-                        json!({"tool_calls":[{"index":index,"function":{"arguments":value.pointer("/delta/partial_json").cloned().unwrap_or(Value::String(String::new()))}}]}),
-                        None,
-                        None,
-                    )]
+                    let Some(block) = value["index"]
+                        .as_u64()
+                        .and_then(|i| self.claude_tool_blocks.get_mut(&i))
+                    else {
+                        return self.claude_tool_error();
+                    };
+                    let ClaudeToolBlock::Client {
+                        tool_index,
+                        initial_input,
+                    } = block
+                    else {
+                        return Vec::new();
+                    };
+                    let Some(part) = value["delta"]["partial_json"].as_str() else {
+                        return self.claude_tool_error();
+                    };
+                    if !part.is_empty() {
+                        *initial_input = None;
+                    }
+                    let index = *tool_index;
+                    self.claude_arguments(index, part)
                 }
                 _ => Vec::new(),
             },
+            "content_block_stop" => {
+                match value["index"]
+                    .as_u64()
+                    .and_then(|i| self.claude_tool_blocks.remove(&i))
+                {
+                    Some(ClaudeToolBlock::Client {
+                        tool_index,
+                        initial_input: Some(input),
+                    }) => self.claude_arguments(tool_index, &input),
+                    _ => Vec::new(),
+                }
+            }
             "message_delta" => {
                 self.update_claude_usage(value.get("usage"));
                 value
@@ -3734,6 +3827,133 @@ mod tests {
             chunks.last().unwrap().pointer("/usage/total_tokens"),
             Some(&json!(7))
         );
+    }
+
+    fn claude_start(index: u64, id: &str, name: &str) -> Value {
+        json!({"type":"content_block_start","index":index,"content_block":{"type":"tool_use","id":id,"name":name,"input":{}}})
+    }
+
+    fn claude_part(index: u64, part: &str) -> Value {
+        json!({"type":"content_block_delta","index":index,"delta":{"type":"input_json_delta","partial_json":part}})
+    }
+
+    #[test]
+    fn claude_responses_keep_tool_deltas_on_the_named_call_after_text_and_thinking() {
+        for protocol in [Protocol::Claude, Protocol::VertexClaude] {
+            let mut state =
+                StreamState::new_with_options("model", OutputProtocol::Responses, false);
+            let mut events = state.start_chunks();
+            for event in [
+                json!({"type":"message_start","message":{"id":"msg_test"}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"checking"}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":"Looking up"}}),
+                json!({"type":"content_block_stop","index":1}),
+                claude_start(2, "toolu_first", "lookup"),
+                claude_part(2, "{\"value\":"),
+                claude_part(2, "1}"),
+                json!({"type":"content_block_stop","index":2}),
+                json!({"type":"content_block_start","index":3,"content_block":{"type":"text","text":"Then"}}),
+                json!({"type":"content_block_stop","index":3}),
+                claude_start(4, "toolu_second", "read"),
+                claude_part(4, "{\"value\":2}"),
+                json!({"type":"content_block_stop","index":4}),
+                json!({"type":"message_delta","delta":{"stop_reason":"tool_use"}}),
+                json!({"type":"message_stop"}),
+            ] {
+                events.extend(state.convert(protocol, &event));
+            }
+            events.extend(state.responses.finish(state.terminal));
+            let response = &events.last().unwrap()["response"];
+            assert_eq!(response["status"], "completed");
+            let calls: Vec<_> = response["output"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|x| x["type"] == "function_call")
+                .collect();
+            assert_eq!(calls.len(), 2);
+            for (i, (id, name)) in [("toolu_first", "lookup"), ("toolu_second", "read")]
+                .iter()
+                .enumerate()
+            {
+                let call = calls[i];
+                assert_eq!(call["call_id"], *id);
+                assert_eq!(call["name"], *name);
+                let args = json!({"value":i+1}).to_string();
+                assert_eq!(call["arguments"], args);
+                let deltas: String = events
+                    .iter()
+                    .filter(|e| {
+                        e["type"] == "response.function_call_arguments.delta"
+                            && e["item_id"] == call["id"]
+                    })
+                    .map(|e| e["delta"].as_str().unwrap())
+                    .collect();
+                assert_eq!(deltas, args);
+                assert!(events
+                    .iter()
+                    .any(|e| e["type"] == "response.output_item.done" && e["item"] == *call));
+            }
+        }
+    }
+
+    #[test]
+    fn claude_chat_routes_interleaved_blocks_and_ignores_server_tools() {
+        let mut state = StreamState::new_with_options("model", OutputProtocol::Chat, false);
+        assert!(state.claude(&json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","name":"web_search"}})).is_empty());
+        assert!(state.claude(&claude_part(0, "{}")).is_empty());
+        for (block, index, id) in [(1, 0, "toolu_a"), (3, 1, "toolu_b")] {
+            let chunks = state.claude(&claude_start(block, id, "lookup"));
+            let tool = &chunks[0]["choices"][0]["delta"]["tool_calls"][0];
+            assert_eq!(tool["index"], index);
+            assert_eq!(tool["id"], id);
+        }
+        for (block, index, arguments) in [(3, 1, "{"), (1, 0, "{}"), (3, 1, "}")] {
+            let chunks = state.claude(&claude_part(block, arguments));
+            let tool = &chunks[0]["choices"][0]["delta"]["tool_calls"][0];
+            assert_eq!(tool["index"], index);
+            assert_eq!(tool["function"]["arguments"], arguments);
+        }
+        assert!(state
+            .claude(&json!({"type":"content_block_stop","index":3}))
+            .is_empty());
+    }
+
+    #[test]
+    fn claude_start_input_is_used_only_without_argument_fragments() {
+        for input in [json!({}), json!({"value":1})] {
+            let mut state = StreamState::new_with_options("model", OutputProtocol::Chat, false);
+            let mut start = claude_start(2, "toolu_a", "lookup");
+            start["content_block"]["input"] = input.clone();
+            state.claude(&start);
+            state.claude(&claude_part(2, ""));
+            let chunks = state.claude(&json!({"type":"content_block_stop","index":2}));
+            let tool = &chunks[0]["choices"][0]["delta"]["tool_calls"][0];
+            assert_eq!(tool["index"], 0);
+            assert_eq!(tool["function"]["arguments"], input.to_string());
+        }
+    }
+
+    #[test]
+    fn claude_orphan_or_duplicate_blocks_fail_without_creating_phantom_calls() {
+        for invalid in [
+            claude_part(99, "{}"),
+            claude_start(1, "toolu_other", "second"),
+            claude_start(2, "toolu_first", "second"),
+            claude_start(2, "toolu_other", ""),
+            json!({"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{}"}}),
+        ] {
+            let mut state =
+                StreamState::new_with_options("model", OutputProtocol::Responses, false);
+            state.convert(Protocol::Claude, &claude_start(1, "toolu_first", "lookup"));
+            let events = state.convert(Protocol::Claude, &invalid);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["type"], "response.failed");
+            assert_eq!(state.responses.tools.len(), 1);
+            assert!(state.responses.finish(true).is_empty());
+            assert_eq!(state.outcome().failure_reason, Some("protocol_error"));
+        }
     }
 
     #[test]

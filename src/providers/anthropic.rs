@@ -2,6 +2,8 @@ use crate::protocols::content::content_text;
 use crate::runtime::clock::unix_seconds;
 use serde_json::{json, Map, Value};
 
+pub(crate) mod split_calls;
+
 // Only convert inline Responses screenshots inside a Messages tool result.
 // Never fetch a URL or discard malformed blocks, file references or extensions.
 fn normalize_tool_image(block: &mut Value) {
