@@ -104,13 +104,13 @@ pub async fn handle(state: AppState, request: Request, resource_wait: Duration) 
     let trace_id = trace_id(&headers, &request_id);
     let client_ip = client_ip(&headers);
     let api_key = extract_api_key(&headers).unwrap_or_default();
-    let api_key_role = state
-        .runtime
-        .authorize(&headers)
-        .await
-        .ok()
-        .map(|auth| auth.api_key.role.to_string())
-        .unwrap_or_default();
+    let api_key_role = match state.runtime.authorize(&headers).await {
+        Ok(auth) => auth.api_key.role.to_string(),
+        Err(error) if path.starts_with("/v1/video/tasks/") => {
+            return json_error(error.status, &error.message)
+        }
+        Err(_) => String::new(),
+    };
 
     let mut input = match prepare_input(&state, request, &method, &uri, &path, resource_wait).await
     {
@@ -145,7 +145,26 @@ pub async fn handle(state: AppState, request: Request, resource_wait: Duration) 
         }
     }
     let query_model = query_value(&uri, "model");
-    let video_task_route = video_task_route_for_path(&path);
+    let video_task_route = if path.starts_with("/v1/video/tasks/") {
+        match video_task_route_for_path(
+            &path,
+            &state.runtime,
+            &crate::routing::catalog::key_id(&api_key),
+        )
+        .await
+        {
+            Ok(route) => route,
+            Err(404) => return json_error(StatusCode::NOT_FOUND, "Video task not found"),
+            Err(_) => {
+                return json_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Video task route unavailable",
+                )
+            }
+        }
+    } else {
+        None
+    };
     let gemini_route = crate::protocols::gemini::route(&path);
     // Compare the client's model names before resolving provider aliases.
     // Gemini carries the model in the URL, not in the generation body.

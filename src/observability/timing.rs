@@ -54,7 +54,7 @@ pub(crate) struct AttemptDispatch {
     key: MetricKey,
     request_id: String,
     attempt_id: String,
-    key_id: String,
+    pub(crate) key_id: String,
     recorded: Arc<OnceLock<f64>>,
     pub(crate) billing: Arc<crate::observability::billing::BillingAttempt>,
 }

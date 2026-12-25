@@ -37,3 +37,43 @@ rules, then validate a no-YAML replacement using a real business probe.
 Confirm the replacement's `managed_config_revision` on
 `/v1/channel-controls` using authorized credentials. Do not remove the old
 storage or change routing based only on the process starting.
+
+## Route checks before publication
+
+The gateway rejects a draft or local managed commit with no mapped routes
+with credentials. It reports reductions in mapped provider counts through
+`route_capacity_reduced`. Set `UNI_API_PROTECTED_MODELS` to a comma-separated
+list of public model names to reject removal of the last such route for an
+existing protected model. These checks use configuration, not network
+probes. On startup the published version is installed before evaluating a
+pending draft. The guard cannot roll back an already published revocation.
+
+## Optional offline boot
+
+Leave this disabled unless the deployment has an independent source for
+the current authorization and configuration revisions. Set all three
+variables to enable recovery.
+
+| Variable | Required value |
+| --- | --- |
+| `UNI_API_MANAGED_RECOVERY_DIR` | Absolute path to an existing private, writable persistent directory reserved for this deployment |
+| `UNI_API_MANAGED_RECOVERY_KEY` | Dedicated random 32-byte key encoded as 64 hex characters, stored in the deployment secret manager |
+| `UNI_API_MANAGED_RECOVERY_AUTHORITY` | Absolute path to a read-only file outside the cache, maintained independently of the gateway and its cache |
+
+The authority file contains a JSON object with exactly three unsigned
+integers. For example, `{"revision":2,"credential_revision":0,"upstream_generation":0}`
+identifies published configuration 2 with both credential generations at 0.
+Use actual current values. The independent publisher must invalidate or
+advance this file on changes, including revocations, and withdraw the file
+if it cannot attest the current state. A static copy of the cache's own
+version would allow a stale authorization to survive a revocation.
+
+A successful synchronization writes an atomic AES-256-GCM checkpoint in
+`managed.v1`, bound to the managed URL and its credential. An unavailable
+control plane during boot permits recovery only after authentication of
+the checkpoint, an exact version match and validation of the restored
+configuration. Rejected credentials, mismatched versions, corruption and
+in-progress upstream rotation prevent offline recovery. While serving
+from this checkpoint the gateway checks the independent authority on
+requests and continues polling for a live synchronization. Missing or
+changed authority blocks traffic until authorization is confirmed.

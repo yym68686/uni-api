@@ -469,9 +469,14 @@ impl GatewayRuntime {
             );
         } else if algorithm != "fixed_priority" && scheduled.len() > 1 {
             let mut cursors = self.scheduling.routing_cursors.lock().await;
-            let cursor = cursors
-                .entry((api_key.token.to_string(), request_model.to_owned()))
-                .or_insert(0);
+            let now = tokio::time::Instant::now();
+            let (cursor, used) = cursors
+                .entry((
+                    crate::routing::catalog::key_id(&api_key.token),
+                    request_model.to_owned(),
+                ))
+                .or_insert((0, now));
+            *used = now;
             let start = *cursor % scheduled.len();
             *cursor = (start + 1) % scheduled.len();
             scheduled.rotate_left(start);

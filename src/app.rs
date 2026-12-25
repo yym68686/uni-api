@@ -31,6 +31,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         state.runtime.restore_controls_on_start().await?;
     }
 
+    state.runtime.scheduling.start_sweeper();
     let app = Router::new()
         .fallback(any(crate::api::handler::handler))
         .with_state(state);

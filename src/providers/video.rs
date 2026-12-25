@@ -2,22 +2,13 @@ use crate::config::snapshot::Provider;
 use crate::runtime::clock::unix_seconds;
 use axum::http::Method;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
 use url::Url;
 
-#[derive(Clone)]
-pub(crate) struct VideoTaskRoute {
-    pub(crate) provider_name: String,
-    pub(crate) request_model: String,
-    pub(crate) provider_key: String,
-    pub(crate) video_tokens: Option<i64>,
-    pub(crate) created_at: Instant,
-}
-
-pub(crate) static VIDEO_TASK_ROUTES: OnceLock<Mutex<HashMap<String, VideoTaskRoute>>> =
-    OnceLock::new();
+mod tasks;
+pub(crate) use tasks::{
+    active_video_tasks, remember_video_task, video_task_route_for_path, VideoTaskEvent,
+    VideoTaskRoute,
+};
 
 pub(crate) fn callxyq_video_url(
     provider: &Provider,
@@ -586,6 +577,7 @@ pub(crate) fn normalize_lingjing_video_response(
     request_model: &str,
     url: &str,
     upstream: &Value,
+    estimated: Option<i64>,
 ) -> Value {
     let Some(root) = upstream.as_object() else {
         return upstream.clone();
@@ -657,9 +649,7 @@ pub(crate) fn normalize_lingjing_video_response(
         normalized["error"] = json!({"message":error});
     }
     if normalized["status"] == "succeeded" {
-        let video_tokens = video_task_route(&task_id)
-            .and_then(|route| route.video_tokens)
-            .unwrap_or(108_900);
+        let video_tokens = estimated.unwrap_or(108_900);
         normalized["usage"] = json!({
             "video_tokens":video_tokens,
             "completion_tokens":video_tokens,
@@ -689,55 +679,6 @@ pub(crate) fn estimate_video_tokens(payload: &Value) -> Option<i64> {
         .unwrap_or(720);
     let scale = (resolution as f64 / 720.0).powi(2);
     Some((duration as f64 * fps as f64 * 907.5 * scale).round() as i64)
-}
-
-pub(crate) fn video_task_routes() -> &'static Mutex<HashMap<String, VideoTaskRoute>> {
-    VIDEO_TASK_ROUTES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub(crate) fn video_task_route_for_path(path: &str) -> Option<VideoTaskRoute> {
-    let task_id = path.strip_prefix("/v1/video/tasks/")?;
-    video_task_route(task_id)
-}
-
-pub(crate) fn video_task_route(task_id: &str) -> Option<VideoTaskRoute> {
-    let mut routes = video_task_routes()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let now = Instant::now();
-    routes.retain(|_, route| now.duration_since(route.created_at) < Duration::from_secs(86_400));
-    routes.get(task_id).cloned()
-}
-
-pub(crate) fn remember_video_task(
-    task_id: &str,
-    provider_name: &str,
-    request_model: &str,
-    provider_key: &str,
-    video_tokens: Option<i64>,
-) {
-    let mut routes = video_task_routes()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if routes.len() >= 4096 {
-        if let Some(oldest) = routes
-            .iter()
-            .min_by_key(|(_, route)| route.created_at)
-            .map(|(task_id, _)| task_id.clone())
-        {
-            routes.remove(&oldest);
-        }
-    }
-    routes.insert(
-        task_id.to_owned(),
-        VideoTaskRoute {
-            provider_name: provider_name.to_owned(),
-            request_model: request_model.to_owned(),
-            provider_key: provider_key.to_owned(),
-            video_tokens,
-            created_at: Instant::now(),
-        },
-    );
 }
 
 pub(crate) fn lingjing_url(

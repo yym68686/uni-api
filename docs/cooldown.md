@@ -60,6 +60,22 @@ retain the configured credential bucket.
   not start or clear business cooldowns or votes. They still use real
   dispatch and rate accounting.
 
+### Recovery when no peer can dispatch
+
+When selection encounters a soft service cooldown, it checks other eligible
+providers for a live route, a usable credential and available rate capacity
+without consuming an admission. If none is ready, new business traffic may
+try the affected route after two seconds. Each process admits at most one
+such request per provider and upstream model at a time, no more often than
+once every two seconds. A request can claim at most one trial. Success
+clears that soft block. Cancellation releases the slot. No periodic paid
+probes are scheduled.
+
+This does not bypass model circuits, endpoint restrictions, authorization,
+quota, rate limits, key rotation or the original retry and output rules.
+A free-text rate hint longer than one day falls back to the configured
+timer. The gateway still respects explicit upstream throttling.
+
 ## Investigation
 
 Filter trace facts by `stage = 'cooldown_hit'`. Join

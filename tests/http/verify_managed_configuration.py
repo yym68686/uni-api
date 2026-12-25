@@ -219,6 +219,22 @@ def main():
                 finally:
                     replacement.terminate()
                     replacement.wait(timeout=6)
+            # A pending draft arriving while the gateway is down must still be
+            # checked against the published graph, including missing credentials.
+            pending = {"revision": 4, "bundle": {
+                **bundle, "controls": {"version": 2, "rules": [], "temporary_channels": []},
+                "base": {**bundle["base"], "providers": [
+                    {**provider, "api": []},
+                    {**provider, "provider": "unrelated", "model": ["other"]},
+                ]}}}
+            with subprocess.Popen([binary], cwd=root, env=env, stdout=log, stderr=log) as fresh:
+                try:
+                    eventually(lambda: pending is None)
+                    assert serving(2)
+                    assert call("GET", "/v1/models", key="fixture-business")[0] == 200
+                finally:
+                    fresh.terminate()
+                    fresh.wait(timeout=6)
     manager.shutdown()
     manager.server_close()
     print("PASS: fresh PVC-free boot, TCP gate, admin export, rejected draft and durable channel edit across replacement")

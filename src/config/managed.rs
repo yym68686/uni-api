@@ -250,9 +250,13 @@ impl ManagedConfig {
         let _writer = self.serial.lock().await;
         let active = self.applied_revision().unwrap_or(0);
         let snapshot = state.runtime.snapshot().await;
-        let report =
-            self.credentials
-                .report(snapshot.as_deref(), active, state.runtime.upstream.report());
+        let registry = state.runtime.upstream.clone();
+        let upstream_report = tokio::task::spawn_blocking(move || registry.report())
+            .await
+            .map_err(|_| SyncError::Unavailable)?;
+        let report = self
+            .credentials
+            .report(snapshot.as_deref(), active, upstream_report);
         let response = self
             .exchange::<Versions>(
                 self.client
@@ -292,7 +296,9 @@ impl ManagedConfig {
         if !state.runtime.upstream.accepts(&policy) {
             return Err(SyncError::Invalid);
         }
-        if let Some(pending) = versions.pending {
+        // On cold start or after missing a publication, install the authorized
+        // baseline before comparing a draft's capacity against it.
+        if let Some(pending) = versions.pending.filter(|_| versions.revision == active) {
             if pending.revision <= versions.revision {
                 return Err(SyncError::Invalid);
             }
@@ -619,8 +625,13 @@ fn check_routes(
     let counts = |snapshot: &Snapshot| {
         let mut result = std::collections::BTreeMap::<String, usize>::new();
         for p in snapshot.providers.iter() {
-            for model in p.models.keys().filter(|m| !m.is_empty()) {
-                *result.entry(model.clone()).or_default() += 1;
+            if p.api_keys.is_empty() && (p.client_email.is_none() || p.private_key.is_none()) {
+                continue;
+            }
+            for (model, upstream) in p.models.iter() {
+                if !model.trim().is_empty() && !upstream.trim().is_empty() {
+                    *result.entry(model.clone()).or_default() += 1;
+                }
             }
         }
         result

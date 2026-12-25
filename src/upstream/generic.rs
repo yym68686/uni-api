@@ -23,8 +23,8 @@ use crate::providers::types::ResponseAdapter;
 use crate::providers::vertex::vertex_access_token;
 use crate::providers::video::normalize_callxyq_video_response;
 use crate::providers::video::normalize_lingjing_video_response;
-use crate::providers::video::remember_video_task;
 use crate::providers::video::VideoTaskRoute;
+use crate::providers::video::{remember_video_task, VideoTaskEvent};
 use crate::routing::failure::classify_provider_failure;
 use crate::routing::model_refusal;
 use crate::routing::payload_413;
@@ -282,6 +282,9 @@ pub(crate) async fn next_generic_hedge_plan(
                 continue;
             }
         };
+        if let Some(task) = execution.video_task_route.as_ref() {
+            prepared.estimated_video_tokens = task.video_tokens;
+        }
         prepared.provider_rate = provider_rate;
         if let Some(account_id) = codex_account_id {
             if let Ok(value) = HeaderValue::from_str(&account_id) {
@@ -1293,6 +1296,9 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                 None,
             );
             continue;
+        }
+        if let Some(task) = video_task_route.as_ref() {
+            prepared.estimated_video_tokens = task.video_tokens;
         }
         prepared.provider_rate = provider_rate;
         if let Some(account_id) = codex_account_id {
@@ -3717,6 +3723,7 @@ async fn dispatch_upstream_attempt(
             &prepared.request_model,
             &prepared.url,
             &upstream,
+            prepared.estimated_video_tokens,
         ),
         ResponseAdapter::CallxyqVideo => normalize_callxyq_video_response(
             &prepared.method,
@@ -3828,16 +3835,31 @@ async fn dispatch_upstream_attempt(
     if matches!(
         prepared.adapter,
         ResponseAdapter::LingjingVideo | ResponseAdapter::CallxyqVideo
-    ) && prepared.method == Method::POST
-    {
-        if let Some(task_id) = normalized.get("id").and_then(Value::as_str) {
+    ) {
+        let task = if prepared.method == Method::POST {
+            normalized.get("id").and_then(Value::as_str)
+        } else {
+            endpoint.strip_prefix("/v1/video/tasks/")
+        };
+        if let (Some(task_id), Some(dispatch)) = (task, prepared.dispatch.as_ref()) {
+            let finished = matches!(
+                normalized["status"].as_str(),
+                Some("succeeded" | "failed" | "cancelled")
+            );
             remember_video_task(
                 task_id,
-                provider.name.as_ref(),
+                provider,
                 &prepared.request_model,
                 &prepared.provider_key,
+                &dispatch.key_id,
                 prepared.estimated_video_tokens,
-            );
+                if prepared.method == Method::POST {
+                    VideoTaskEvent::Created(finished)
+                } else {
+                    VideoTaskEvent::Polled(finished)
+                },
+            )
+            .await;
         }
     }
     let usage = measured_usage;

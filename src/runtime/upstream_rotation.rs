@@ -101,23 +101,20 @@ impl Registry {
     pub fn report(&self) -> Value {
         let mut s = self.0.lock().unwrap();
         s.seq += 1;
-        let mut active: u64 = s.active.range(..s.policy.generation).map(|(_, n)| n).sum();
+        let active: u64 = s.active.range(..s.policy.generation).map(|(_, n)| n).sum();
         let current = s.policy.rollout.as_ref();
-        if let Some(rollout) = current.filter(|r| r.weight == 100) {
-            active += crate::providers::video::video_task_routes()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .values()
-                .filter(|r| {
-                    r.created_at.elapsed() < Duration::from_secs(86400)
-                        && fingerprint(&r.provider_key) == rollout.previous
-                })
-                .count() as u64;
-        }
-        json!({"protocol":1,"generation":s.policy.generation,"seq":s.seq,
+        let slot = current
+            .filter(|r| r.weight == 100)
+            .map(|r| r.previous.clone());
+        let mut report = json!({"protocol":1,"generation":s.policy.generation,"seq":s.seq,
             "operation":current.map(|r|r.operation.as_str()).unwrap_or(""),
             "weight":current.map(|r|r.weight).unwrap_or(0),
-            "check":s.check,"draining":active,"last_drained_ms":s.last_drained,"sample_ms":now_ms()})
+            "check":s.check,"draining":active,"last_drained_ms":s.last_drained,"sample_ms":now_ms()});
+        drop(s);
+        if let Some(slot) = slot {
+            report["draining"] = json!(active + crate::providers::video::active_video_tasks(&slot));
+        }
+        report
     }
     // Stop assigning *new* canary work on this instance immediately. The
     // original attempt keeps its existing retry and billing semantics.
@@ -199,6 +196,25 @@ impl Registry {
             true
         });
         Some(if selected { candidate } else { key.to_owned() })
+    }
+
+    pub(crate) fn bound_video_key(&self, provider: &Provider, slot: &str) -> Option<String> {
+        let s = self.0.lock().unwrap();
+        if s.policy.retired.contains(slot) {
+            return None;
+        }
+        if let Some(key) = provider
+            .api_keys
+            .iter()
+            .find(|key| fingerprint(key) == slot)
+        {
+            return Some(key.clone());
+        }
+        let rollout = s.policy.rollout.as_ref()?;
+        (rollout.providers.contains_key(provider.name.as_ref())
+            && billing_base(&provider.base_url) == rollout.site
+            && fingerprint(&rollout.candidate) == slot)
+            .then(|| rollout.candidate.clone())
     }
 
     pub(crate) fn policy(&self) -> Policy {

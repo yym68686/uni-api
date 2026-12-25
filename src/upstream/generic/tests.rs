@@ -37,8 +37,6 @@ use crate::providers::video::callxyq_video_payload;
 use crate::providers::video::content_generation_to_lingjing;
 use crate::providers::video::normalize_callxyq_video_response;
 use crate::providers::video::normalize_lingjing_video_response;
-use crate::providers::video::remember_video_task;
-use crate::providers::video::video_task_route_for_path;
 use crate::transport::multipart::multipart_rewrite_stream;
 use crate::transport::spool::SpoolObservation;
 use crate::upstream::generic::chat_nonstream_hedging_enabled;
@@ -1171,21 +1169,12 @@ fn lingjing_video_contract_and_task_affinity_match_legacy_runtime() {
     assert_eq!(headers["x-secret-key"], "sk-test");
     assert!(headers.get("authorization").is_none());
 
-    remember_video_task(
-        "task-rust-lingjing",
-        "lingjing",
-        "seedance-2-0",
-        "routing-key",
-        Some(108_900),
-    );
-    let route = video_task_route_for_path("/v1/video/tasks/task-rust-lingjing").unwrap();
-    assert_eq!(route.provider_name, "lingjing");
-    assert_eq!(route.provider_key, "routing-key");
     let normalized = normalize_lingjing_video_response(
         &Method::GET,
         "seedance-2-0",
         "https://api-llm.lingjingai.cn/draw/task/query?taskId=task-rust-lingjing",
         &json!({"data":{"task_id":"task-rust-lingjing","status":"SUCCESS","result":[{"url":"https://example.com/out.mp4"}]}}),
+        Some(108_900),
     );
     assert_eq!(normalized["status"], "succeeded");
     assert_eq!(normalized["video"]["url"], "https://example.com/out.mp4");

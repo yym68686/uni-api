@@ -126,6 +126,50 @@ mod admission_tests {
     }
 
     #[tokio::test]
+    async fn idle_sweep_reclaims_churn_without_resetting_pending_or_yearly_limits() {
+        let rt = GatewayRuntime::new();
+        let s = &rt.scheduling;
+        let now = tokio::time::Instant::now();
+        for i in 0..1024 {
+            let k = i.to_string();
+            s.routing_cursors
+                .lock()
+                .await
+                .insert((k.clone(), "model".into()), (0, now));
+            s.provider_cursors
+                .lock()
+                .await
+                .insert(k.clone(), Arc::default());
+            s.client_windows
+                .lock()
+                .await
+                .insert((k, 60), VecDeque::from([now]));
+        }
+        let long = ("long".into(), vec![(1, 31536000)]);
+        assert!(rt.admit_rate_batch(std::slice::from_ref(&long)).await);
+        let p = crate::config::snapshot::runtime_provider(
+            serde_json::from_value(
+                serde_json::json!({"name":"p","base_url":"https://example.invalid","api":"a"}),
+            )
+            .unwrap(),
+            Arc::default(),
+        );
+        let held = rt
+            .reserve_provider_rate(&p, "a", &[(1, 60)])
+            .unwrap()
+            .unwrap();
+        s.sweep_idle(now + Duration::from_secs(86401)).await;
+        assert!(s.routing_cursors.lock().await.is_empty());
+        assert!(s.provider_cursors.lock().await.is_empty());
+        assert_eq!(s.client_windows.lock().await.len(), 1);
+        assert!(!rt.admit_rate_batch(&[long]).await);
+        assert!(rt.reserve_provider_rate(&p, "a", &[(1, 60)]).is_err());
+        held.commit();
+        s.sweep_idle(now + Duration::from_secs(86402)).await;
+        assert!(s.provider_windows_empty());
+    }
+
+    #[tokio::test]
     async fn rejected_nested_admission_does_not_charge_other_request_buckets() {
         let runtime = GatewayRuntime::new();
         let child = ("child".into(), vec![(1, 60)]);
@@ -345,19 +389,23 @@ impl GatewayRuntime {
                     format!("provider:{}:{}", p.name, self.upstream.bucket(key)).into();
                 let windows = self.scheduling.provider_windows.lock().unwrap();
                 if rules.iter().flatten().all(|&(limit, seconds)| {
-                    seconds == 0
-                        || windows.get(&(bucket.clone(), seconds)).map_or(0, |w| {
-                            w.pending
-                                + w.dispatched
-                                    .iter()
-                                    .rev()
-                                    .take_while(|at| {
-                                        now.saturating_duration_since(**at)
-                                            < Duration::from_secs(seconds)
-                                    })
-                                    .take(limit)
-                                    .count()
-                        }) < limit
+                    if seconds == 0 {
+                        return true;
+                    }
+                    if limit == 0 {
+                        return false;
+                    }
+                    windows.get(&(bucket.clone(), seconds)).is_none_or(|w| {
+                        if w.pending >= limit {
+                            return false;
+                        }
+                        // Ordered dispatches let us check even annual windows in constant time.
+                        let required = limit - w.pending;
+                        w.dispatched.len() < required
+                            || now.saturating_duration_since(
+                                w.dispatched[w.dispatched.len() - required],
+                            ) >= Duration::from_secs(seconds)
+                    })
                 }) {
                     return true;
                 }
@@ -697,7 +745,63 @@ pub(crate) struct SchedulingState {
     pub(crate) health: Arc<Mutex<super::health::Health>>,
     pub(crate) client_windows: Arc<Mutex<RateWindows>>,
     provider_windows: Arc<ProviderRateWindows>,
-    pub(crate) routing_cursors: Arc<Mutex<HashMap<(String, String), usize>>>,
+    pub(crate) routing_cursors: Arc<Mutex<RoutingCursors>>,
+}
+
+type RoutingCursors = HashMap<(String, String), (usize, tokio::time::Instant)>;
+
+impl SchedulingState {
+    pub(crate) fn start_sweeper(&self) {
+        let state = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                state.sweep_idle(tokio::time::Instant::now()).await;
+            }
+        });
+    }
+
+    async fn sweep_idle(&self, now: tokio::time::Instant) {
+        fn prune(
+            queue: &mut VecDeque<tokio::time::Instant>,
+            period: u64,
+            now: tokio::time::Instant,
+        ) {
+            while queue
+                .front()
+                .is_some_and(|at| now.saturating_duration_since(*at) >= Duration::from_secs(period))
+            {
+                queue.pop_front();
+            }
+            if queue.capacity() > 128 && queue.len() < queue.capacity() / 4 {
+                queue.shrink_to_fit();
+            }
+        }
+        // Do not nest these locks. A reservation can still be committed from
+        // an in-flight request after the corresponding provider was deleted.
+        self.provider_windows
+            .lock()
+            .unwrap()
+            .retain(|(_, period), w| {
+                prune(&mut w.dispatched, *period, now);
+                w.pending != 0 || !w.dispatched.is_empty()
+            });
+        self.client_windows
+            .lock()
+            .await
+            .retain(|(_, period), queue| {
+                prune(queue, *period, now);
+                !queue.is_empty()
+            });
+        self.routing_cursors.lock().await.retain(|_, (_, used)| {
+            now.saturating_duration_since(*used) < Duration::from_secs(86400)
+        });
+        self.provider_cursors
+            .lock()
+            .await
+            .retain(|_, cursor| Arc::strong_count(cursor) > 1);
+        self.health.lock().await.prune_idle(now);
+    }
 }
 
 #[cfg(test)]

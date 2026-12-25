@@ -157,9 +157,12 @@ impl Health {
     fn sweep(&mut self, now: Instant) {
         self.writes = self.writes.wrapping_add(1);
         if self.writes % 256 == 0 {
-            self.routes.retain(|_, v| v.prune(now));
-            self.credentials.retain(|_, v| v.live(now));
+            self.prune_idle(now);
         }
+    }
+    pub(super) fn prune_idle(&mut self, now: Instant) {
+        self.routes.retain(|_, v| v.prune(now));
+        self.credentials.retain(|_, v| v.live(now));
     }
     fn key_block(&self, route: &Route, bucket: String, now: Instant) -> Option<&Block> {
         let specific = self.routes.get(route).and_then(|r| r.keys.get(&bucket));
