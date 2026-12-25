@@ -72,6 +72,33 @@ pub(crate) struct RouteResolutionError {
     pub(crate) message: String,
 }
 
+impl RouteResolutionError {
+    // Only gateway-owned categories leave the planner, never the message body.
+    pub(crate) fn route_failure(&self, matched: usize) -> Option<&'static str> {
+        Some(match self.message.as_str() {
+            "No verified route for Persistent reasoning is available" => "persistent_unverified",
+            "No verified route for the requested service tier is available" => "tier_unverified",
+            "All matching channels are temporarily disabled" => "channels_disabled",
+            "Runtime configuration is not ready"
+            | "API key contains an unsupported model rule"
+            | "Invalid global rate-limit configuration"
+            | "Invalid client rate-limit configuration"
+            | "Invalid nested API-key rate-limit configuration"
+            | "Nested runtime provider is not available" => "routing_configuration",
+            "No available channel supports audio for this request (input_audio)." => {
+                "audio_unavailable"
+            }
+            _ if self.status == StatusCode::NOT_FOUND && matched == 0 => "no_matching_channel",
+            _ if matched > 0
+                && matches!(self.status, StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST) =>
+            {
+                "capability_unavailable"
+            }
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct AuthContext {
     pub(crate) api_key: Arc<ApiKey>,

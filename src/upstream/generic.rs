@@ -923,7 +923,13 @@ pub(crate) async fn run_hedged_attempt_loop(
             .and_then(Value::as_bool)
             .unwrap_or(false),
         is_flagged: true,
-        failure_reason: Some("no_successful_channel".into()),
+        failure_reason: Some(
+            execution
+                .state
+                .runtime
+                .exhausted_reason(unknown_400.sent() > 0, response.status().as_u16())
+                .into(),
+        ),
         status: response.status().as_u16(),
         request_id: execution.request_id,
         trace_id: execution.trace_id,
@@ -2196,7 +2202,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         provider: last_response_route.as_ref().map(|route| route.0.clone()).unwrap_or_default(),
         upstream_model: last_response_route.as_ref().map(|route| route.1.clone()).unwrap_or_default(),
         is_flagged: true,
-        failure_reason: Some("no_successful_channel".into()),
+        failure_reason: Some(state.runtime.exhausted_reason(dispatched>0, response.status().as_u16()).into()),
         status: response.status().as_u16(),
         stream: input
             .payload

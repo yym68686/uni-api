@@ -48,6 +48,14 @@ pub async fn handler(State(mut state): State<AppState>, mut request: Request) ->
         .map(|_| state.runtime.upstream.enter());
     state.runtime.upstream_guard = upstream_guard.clone();
     if let Some(managed) = &state.managed_config {
+        if !managed.recovery_authorized().await {
+            let mut response = json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Recovery authorization unavailable",
+            );
+            cors.apply(&mut response);
+            return response;
+        }
         if crate::api::gateway::supports(
             request.method(),
             request.uri().path().trim_end_matches('/'),

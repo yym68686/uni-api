@@ -21,6 +21,8 @@ use std::sync::{
 use std::time::Duration;
 use tokio::sync::{Mutex, RwLock};
 
+mod recovery;
+
 const POLL: Duration = Duration::from_secs(5);
 
 #[derive(Clone)]
@@ -33,6 +35,7 @@ pub(crate) struct ManagedConfig {
     anchor: Option<String>,
     serial: Arc<Mutex<()>>,
     allow_local_seed: bool,
+    recovery: Option<Arc<recovery::Store>>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -147,7 +150,9 @@ impl ManagedConfig {
             .no_proxy()
             .build()
             .map_err(|_| "managed configuration client unavailable")?;
+        let recovery = recovery::Store::from_env(&url, &token)?.map(Arc::new);
         Ok(Some(Self {
+            recovery,
             url,
             credentials,
             anchor,
@@ -160,6 +165,13 @@ impl ManagedConfig {
                 true,
             ),
         }))
+    }
+
+    pub(crate) async fn recovery_authorized(&self) -> bool {
+        match &self.recovery {
+            Some(store) => store.authorized().await,
+            None => true,
+        }
     }
 
     pub(crate) fn applied_revision(&self) -> Option<u64> {
@@ -185,7 +197,8 @@ impl ManagedConfig {
             401 | 403 => return Err(SyncError::Unauthorized),
             409 => return Err(SyncError::Changed),
             400 | 413 | 422 => return Err(SyncError::Invalid),
-            _ => return Err(SyncError::Unavailable),
+            500 | 502..=504 => return Err(SyncError::Unavailable),
+            _ => return Err(SyncError::Invalid),
         }
         let mut stream = response.bytes_stream();
         let mut bytes = Vec::new();
@@ -240,14 +253,32 @@ impl ManagedConfig {
         let report =
             self.credentials
                 .report(snapshot.as_deref(), active, state.runtime.upstream.report());
-        let versions: Versions = self
-            .exchange(
+        let response = self
+            .exchange::<Versions>(
                 self.client
                     .get(self.url.clone())
                     .header("X-Uni-Credential-Report", report)
                     .query(&[("applied_revision", active)]),
             )
-            .await?;
+            .await;
+        let versions = match response {
+            Ok(versions) => versions,
+            Err(error) => {
+                if let Some(store) = &self.recovery {
+                    if error == SyncError::Unavailable
+                        && active == 0
+                        && !state.runtime.is_ready().await
+                    {
+                        if store.restore(self, state).await.is_ok() {
+                            return Ok(());
+                        }
+                    } else if error != SyncError::Unavailable {
+                        store.deny().await;
+                    }
+                }
+                return Err(error);
+            }
+        };
         if versions.revision < active {
             return Err(SyncError::Changed);
         }
@@ -268,7 +299,9 @@ impl ManagedConfig {
             let mut candidate = build_candidate(state, pending.bundle, false).await;
             if let Ok(staged) = &candidate {
                 let snap = staged.snapshot().await.ok_or(SyncError::Invalid)?;
-                if policy.verify(&snap, pending.revision).is_err() {
+                if policy.verify(&snap, pending.revision).is_err()
+                    || !check_routes(snapshot.as_deref(), &snap)
+                {
                     candidate = Err(SyncError::Invalid)
                 }
             }
@@ -282,7 +315,10 @@ impl ManagedConfig {
                 if committed.revision != pending.revision {
                     return Err(SyncError::Invalid);
                 }
-                return self.install(state, candidate, committed.revision).await;
+                self.install(state, candidate, committed.revision).await?;
+                state.runtime.upstream.install(policy, "staging");
+                self.save_recovery(state).await;
+                return Ok(());
             }
         }
         if versions.revision > active {
@@ -353,7 +389,14 @@ impl ManagedConfig {
                 );
             }
         }
+        self.save_recovery(state).await;
         Ok(())
+    }
+
+    async fn save_recovery(&self, state: &AppState) {
+        if let (Some(store), Some(revision)) = (&self.recovery, self.applied_revision()) {
+            store.save(self, state, revision).await;
+        }
     }
 
     pub(crate) async fn wait_for_first_configuration(&self, state: &AppState) {
@@ -509,6 +552,18 @@ impl ManagedConfig {
                 )
             }
         };
+        let Some(candidate_snapshot) = candidate.snapshot().await else {
+            return json_error(StatusCode::BAD_REQUEST, "No usable route configuration");
+        };
+        if !check_routes(
+            state.runtime.snapshot().await.as_deref(),
+            &candidate_snapshot,
+        ) {
+            return json_error(
+                StatusCode::CONFLICT,
+                "Configuration would remove all routes for a protected model",
+            );
+        }
         let committed = self
             .post(
                 json!({"action":"commit","expected_revision":expected,"bundle":bundle,
@@ -531,6 +586,9 @@ impl ManagedConfig {
                         "Configuration committed; refresh before retrying",
                     );
                 }
+                if !result.duplicate {
+                    self.save_recovery(state).await;
+                }
                 if let Some((_, _, _, paid_key)) = op {
                     return json_response(
                         StatusCode::OK,
@@ -549,6 +607,46 @@ impl ManagedConfig {
             ),
         }
     }
+}
+
+// Check the actual compiled mappings before promotion. Never undo a published
+// revocation or silently override the operator's explicit routing switches.
+fn check_routes(
+    current: Option<&crate::config::snapshot::Snapshot>,
+    next: &crate::config::snapshot::Snapshot,
+) -> bool {
+    use crate::config::snapshot::Snapshot;
+    let counts = |snapshot: &Snapshot| {
+        let mut result = std::collections::BTreeMap::<String, usize>::new();
+        for p in snapshot.providers.iter() {
+            for model in p.models.keys().filter(|m| !m.is_empty()) {
+                *result.entry(model.clone()).or_default() += 1;
+            }
+        }
+        result
+    };
+    let after = counts(next);
+    if after.is_empty() {
+        return false;
+    }
+    let Some(current) = current else {
+        return true;
+    };
+    let before = counts(current);
+    let protected = std::env::var("UNI_API_PROTECTED_MODELS").unwrap_or_default();
+    let mut blocked = false;
+    for (model, n) in before {
+        let remaining = after.get(&model).copied().unwrap_or(0);
+        if remaining < n {
+            let required = protected.split(',').any(|v| v.trim() == model);
+            blocked |= required && remaining == 0;
+            eprintln!(
+                "{}",
+                json!({"event_type":"route_capacity_reduced","model":model,"before":n,"after":remaining,"protected":required})
+            );
+        }
+    }
+    !blocked
 }
 
 fn config_limit() -> usize {

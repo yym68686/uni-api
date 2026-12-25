@@ -32,6 +32,58 @@ impl GatewayRuntime {
         facts: crate::routing::context::RequestFacts,
         admit_rate: bool,
     ) -> Result<Arc<crate::routing::context::RequestContext>, RouteResolutionError> {
+        let mut matched = 0;
+        let result = self
+            .plan_route(persistence, headers, &facts, admit_rate, &mut matched)
+            .await;
+        if let (Err(error), Some(req)) = (&result, &self.health_request) {
+            if admit_rate && !self.is_diagnostic() {
+                if let Some(reason) = error.route_failure(matched) {
+                    let key = extract_api_key(headers).unwrap_or_default();
+                    let duration = req.started.elapsed().as_secs_f64();
+                    crate::observability::request_trace::emit(json!({
+                        "request_id":req.id,"trace_id":req.trace,"stage":"route_rejected",
+                        "status":error.status.as_u16(),"endpoint":facts.endpoint,"model":facts.model,
+                        "duration_ms":duration*1000.,"trace_detail":{"error_code":reason,
+                        "matched_channels":matched,"dispatch_count":0,"status_origin":"gateway_routing"}
+                    }));
+                    // No attempt, billing, upstream model or usage is inferred.
+                    if let Some(writer) = persistence.fact_writer() {
+                        let mut event = crate::storage::facts::request_event(
+                            &crate::storage::database::RequestStat {
+                                request_id: req.id.clone(),
+                                trace_id: req.trace.clone(),
+                                endpoint: facts.endpoint.clone(),
+                                model: facts.model.clone(),
+                                stream: facts.stream,
+                                api_key: key,
+                                process_time: duration,
+                                request_type: facts.log_request_type(),
+                                requested_service_tier: facts.log_service_tier(),
+                                is_flagged: true,
+                                status: error.status.as_u16(),
+                                failure_reason: Some(reason.into()),
+                                ..Default::default()
+                            },
+                        );
+                        event["provider"] = Value::Null;
+                        event["upstream_model"] = Value::Null;
+                        writer.enqueue(event);
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    async fn plan_route(
+        &self,
+        persistence: &Persistence,
+        headers: &HeaderMap,
+        facts: &crate::routing::context::RequestFacts,
+        admit_rate: bool,
+        matched: &mut usize,
+    ) -> Result<Arc<crate::routing::context::RequestContext>, RouteResolutionError> {
         use crate::routing::context::{AdmissionReceipt, RequestContext};
         let reject = |status, message: &str| RouteResolutionError {
             status,
@@ -120,6 +172,7 @@ impl GatewayRuntime {
                 "Nested runtime provider is not available",
             )
         })?;
+        *matched = providers.len();
         let mut providers = providers;
         if facts.audio && !providers.is_empty() {
             let controls = self.channel_controls.read().await;
@@ -136,12 +189,12 @@ impl GatewayRuntime {
         }
         let persistent = providers
             .iter()
-            .any(|provider| service_tier::persistent_request(&facts, provider));
+            .any(|provider| service_tier::persistent_request(facts, provider));
         let requested_tier = facts.requested_service_tier.and_then(Tier::from_wire);
         let mut providers: Vec<_> = providers
             .into_iter()
             .filter(|provider| {
-                crate::routing::filters::provider_accepts_capabilities(provider, &facts, persistent)
+                crate::routing::filters::provider_accepts_capabilities(provider, facts, persistent)
                     && crate::routing::filters::provider_accepts_requested_tier(
                         provider,
                         facts.request_type,
@@ -347,7 +400,7 @@ impl GatewayRuntime {
         Ok(Arc::new(RequestContext {
             snapshot,
             caller: api_key,
-            facts,
+            facts: facts.clone(),
             admission: if admit_rate {
                 AdmissionReceipt::Request
             } else {

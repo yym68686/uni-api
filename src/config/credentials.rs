@@ -22,7 +22,7 @@ use std::{
     task::{Context, Poll},
 };
 
-#[derive(Clone, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Default, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Policy {
     pub revision: u64,
@@ -33,7 +33,7 @@ pub(crate) struct Policy {
     retired: BTreeSet<String>,
 }
 
-#[derive(Clone, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Version {
     binding: String,
@@ -110,6 +110,10 @@ impl Credentials {
         }
         self.configuration = Some((id, digest));
         Ok(self)
+    }
+
+    pub(super) fn policy(&self) -> Policy {
+        self.inner.lock().unwrap().policy.clone()
     }
 
     pub fn install(&self, policy: Policy) -> Result<(), ()> {

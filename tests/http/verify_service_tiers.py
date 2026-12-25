@@ -11,6 +11,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from verify_dispatch_timing import free_port
+from fact_sink import accept_facts
 
 
 class Upstream(BaseHTTPRequestHandler):
@@ -18,6 +19,8 @@ class Upstream(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        if self.path == "/facts":
+            return accept_facts(self, self.server.facts)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         tier = body.get("service_tier")
         self.server.hits.append((self.path, self.headers["Authorization"], body))
@@ -76,6 +79,7 @@ def main():
     binary = Path(sys.argv[1]).resolve()
     upstream = ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
     upstream.hits = []
+    upstream.facts = []
     upstream.faults = {}
     upstream.fail_after_output = set()
     threading.Thread(target=upstream.serve_forever, daemon=True).start()
@@ -117,7 +121,9 @@ def main():
         ]}
         (root / "config.json").write_text(json.dumps(config))
         env = {k: v for k, v in os.environ.items() if k in ("PATH", "TMPDIR", "LANG", "DYLD_LIBRARY_PATH")}
-        env.update(PORT=str(port), DISABLE_DATABASE="true", UNI_API_CONFIG_PATH=str(root / "config.json"),
+        env.update(FACTS_INGEST_URL=f"http://127.0.0.1:{upstream.server_port}/facts",
+                   FACTS_INGEST_TOKEN="fixture", FACTS_SPOOL_DIR=str(root/"facts-spool"),
+                   PORT=str(port), DISABLE_DATABASE="true", UNI_API_CONFIG_PATH=str(root / "config.json"),
                    RUST_RESPONSES_CONFIG_SNAPSHOT_PATH=str(root / "snapshot.json"),
                    UNI_API_SHARED_MEMORY_RESERVATION_PATH=str(root / "ledger"),
                    RUST_REQUEST_SPOOL_DIRECTORY=str(root / "spool"), NO_PROXY="127.0.0.1,localhost",
@@ -211,6 +217,23 @@ def main():
                 upstream.hits.clear()
                 assert call("POST", "/v1/responses", as_request, "persistent-caller")[0] == 503
                 assert not upstream.hits
+                for _ in range(100):
+                    rejects = [f for f in upstream.facts if f.get("stage")=="route_rejected"
+                               and f["trace_detail"]["error_code"]=="persistent_unverified"]
+                    if rejects:
+                        break
+                    time.sleep(.05)
+                assert rejects and rejects[0]["trace_detail"]["matched_channels"] > 0
+                request_id = rejects[0]["request_id"]
+                for _ in range(100):
+                    records = [f for f in upstream.facts if f.get("request_id")==request_id]
+                    if any(f["kind"]=="request" for f in records):
+                        break
+                    time.sleep(.05)
+                final, = [f for f in records if f["kind"]=="request"]
+                assert final["failure_reason"] == "persistent_unverified" and final["status"]==503
+                assert not final.get("provider") and final.get("input_tokens") is None
+                assert not any(f["kind"] in ("attempt","dispatch","billing") for f in records)
                 setting(as_probe["provider"], {receipt: probe["checked_at"] - 365 * 86400}, "restore-old-persistent")
                 upstream.hits.clear()
                 assert call("POST", "/v1/responses", dict(as_request, reasoning={"effort": "low"}), "persistent-caller")[0] == 200

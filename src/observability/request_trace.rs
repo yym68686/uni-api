@@ -252,7 +252,16 @@ impl RequestTrace {
     }
     pub(crate) fn response(mut self, response: Response<Body>) -> Response<Body> {
         self.status = response.status().as_u16();
-        self.record("response_headers", json!({}));
+        let detail = if response
+            .headers()
+            .get("x-uni-api-status-origin")
+            .is_some_and(|v| v == "rust_local_admission")
+        {
+            json!({"error_code":"local_overload","status_origin":"rust_local_admission"})
+        } else {
+            json!({})
+        };
+        self.record("response_headers", detail);
         let (parts, inner) = response.into_parts();
         if inner.is_end_stream() {
             self.finish("response_body_finished");

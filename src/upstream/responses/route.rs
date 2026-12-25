@@ -1341,7 +1341,11 @@ impl ResponsesRoute {
             request_type: self.context.facts.log_request_type(),
             requested_service_tier: self.context.facts.log_service_tier(),
             terminal_kind: Some(final_facts.terminal.label().to_owned()),
-            failure_reason: metric_failure_reason(kind, outcome),
+            failure_reason: if self.upstream_attempts == 0 && !success {
+                Some(self.store.exhausted_reason(false, status).into())
+            } else {
+                metric_failure_reason(kind, outcome)
+            },
             response_completed: final_facts.response_completed,
             fact_usage: crate::observability::usage::FactUsage::from_usage(outcome.get("usage")),
             stream: self.stream,

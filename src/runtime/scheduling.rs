@@ -388,14 +388,19 @@ impl GatewayRuntime {
                 .has_live_alternative(providers, provider, caller, model, endpoint)
                 .await
         {
+            self.note_unavailable(&selection);
             return selection;
         }
         let route = super::health::route_key(provider, original_model);
         if !self.claim_service_trial(&route, endpoint).await {
+            self.note_unavailable(&selection);
             return selection;
         }
-        self.select_admitted_key(provider, original_model, endpoint, route)
-            .await
+        let trial = self
+            .select_admitted_key(provider, original_model, endpoint, route)
+            .await;
+        self.note_unavailable(&trial);
+        trial
     }
 
     pub(crate) async fn select_provider_key(

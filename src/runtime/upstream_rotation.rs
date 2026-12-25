@@ -12,7 +12,7 @@ use crate::storage::facts::now_ms;
 use axum::body::Body;
 use bytes::Bytes;
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -23,7 +23,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Clone, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Policy {
     generation: u64,
@@ -34,7 +34,7 @@ pub(crate) struct Policy {
     rollout: Option<Rollout>,
 }
 
-#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Rollout {
     operation: String,
@@ -201,6 +201,10 @@ impl Registry {
         Some(if selected { candidate } else { key.to_owned() })
     }
 
+    pub(crate) fn policy(&self) -> Policy {
+        self.0.lock().unwrap().policy.clone()
+    }
+
     pub fn accepts(&self, policy: &Policy) -> bool {
         let s = self.0.lock().unwrap();
         if s.policy.generation == policy.generation {
@@ -244,6 +248,10 @@ impl Registry {
 }
 
 impl Policy {
+    pub(crate) fn recovery_generation(&self) -> Option<u64> {
+        self.rollout.is_none().then_some(self.generation)
+    }
+
     pub fn staged(&self) -> Option<Self> {
         if self.rollout.as_ref()?.weight != 0 {
             return None;

@@ -21,8 +21,10 @@ use std::{
 use tokio::time::Instant;
 
 pub(crate) struct Request {
-    id: String,
-    trace: String,
+    pub(crate) id: String,
+    pub(crate) trace: String,
+    pub(crate) started: Instant,
+    unavailable: std::sync::atomic::AtomicU8,
     diagnostic: bool,
     trial_used: std::sync::atomic::AtomicBool,
     votes: Mutex<HashSet<Route>>,
@@ -33,6 +35,8 @@ impl Request {
         Arc::new(Self {
             id: id.to_owned(),
             trace: crate::upstream::generic::trace_id(headers, id),
+            started: Instant::now(),
+            unavailable: Default::default(),
             diagnostic: headers.contains_key(crate::routing::planner::TARGET_PROVIDER_HEADER),
             trial_used: Default::default(),
             votes: Mutex::default(),
@@ -198,6 +202,41 @@ impl Health {
 }
 
 impl GatewayRuntime {
+    pub(super) fn note_unavailable(&self, selection: &super::scheduling::ProviderKeySelection) {
+        use super::scheduling::ProviderKeySelection::*;
+        let Some(request) = &self.health_request else {
+            return;
+        };
+        let flag = match selection {
+            Cooling(_) => 1,
+            NoProviderKey | AllKeysCooling => 2,
+            KeysRateLimited => 4,
+            Selected(..) => return,
+        };
+        request
+            .unavailable
+            .fetch_or(flag, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub(crate) fn exhausted_reason(&self, attempted: bool, status: u16) -> &'static str {
+        if attempted {
+            return if status == 429 {
+                "upstream_http_429"
+            } else {
+                "no_successful_channel"
+            };
+        }
+        match self
+            .health_request
+            .as_ref()
+            .map(|r| r.unavailable.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            Some(1) => "channels_cooling",
+            Some(2) => "keys_unavailable",
+            Some(4) => "keys_rate_limited",
+            _ => "no_successful_channel",
+        }
+    }
+
     pub(crate) fn observe_credential(
         &self,
         secret: &str,
