@@ -240,9 +240,23 @@ impl ResponsesRoute {
                         .is_some_and(|text| crate::routing::audio::rejected_detail(text, status))
                 }) || crate::routing::audio::rejected(&outcome["payload"], status)
                 {
-                    self.store
-                        .record_audio_denial(&self.context.snapshot, name)
-                        .await;
+                    if let Some(provider) = self
+                        .context
+                        .route
+                        .providers
+                        .iter()
+                        .find(|p| p.name.as_ref() == name)
+                    {
+                        self.store
+                            .observe_audio(
+                                &self.context.snapshot,
+                                provider,
+                                &self.context.facts.model,
+                                false,
+                                None,
+                            )
+                            .await;
+                    }
                 }
             }
         }

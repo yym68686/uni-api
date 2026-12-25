@@ -47,7 +47,7 @@ class Peer(BaseHTTPRequestHandler):
 def verify(binary, root, peer):
     port = free_port()
     config = {
-        "providers": [{"provider": name, "engine": "gpt", "api": "fixture", "model": [MODEL],
+        "providers": [{"provider": name, "engine": "gpt", "api": "fixture", "model": [MODEL, "other"],
                        "base_url": f"http://127.0.0.1:{peer.server_port}/{name}/v1/{path}",
                        "preferences": {"allow_audio": False} if name == "off" else {}}
                       for name, path in [("off", "responses"), ("chat", "chat/completions"), ("native", "responses")]],
@@ -106,6 +106,7 @@ def verify(binary, root, peer):
                 peer.fault = (400, "Invalid request")
                 assert call(PROBE, probe)["observed"] == "audio_control" and len(peer.hits) == 3
             peer.fault = None
+            assert call(PROBE, probe)["status"] == "supported"
         for path, field, key, name in [("/v1/chat/completions", "messages", "chat-only", "chat"),
                                        ("/v1/responses", "input", "direct", "native")]:
             payload = {"model": MODEL, field: [{"role": "user", "content": [CLIP]}]}
@@ -118,21 +119,28 @@ def verify(binary, root, peer):
             peer.fault = (400, "This model does not support audio inputs.")
             call(path, payload, key, 400)
             controls = call("/v1/channel-controls")
-            assert name in controls.get("audio_denials", []), controls
+            assert not controls.get("audio_denials")
+            assert any(q["provider"] == name and q["model"] == MODEL for q in controls["audio_quarantines"])
             peer.fault = None
             call(path, payload, key, 400)
             assert not peer.hits
             call(path, {"model": MODEL, field: [{"role": "user", "content": "input_audio"}]}, key)
             assert len(peer.hits) == 1
+            call(path, dict(payload, model="other"), key)
+            assert len(peer.hits) == 1
+            assert call(PROBE, {"provider":name, "model":MODEL, "tier":"audio"})["status"] == "supported"
+            call(path, payload, key)
+            assert len(peer.hits) == 1
         controls = call("/v1/channel-controls")
-        assert controls["audio_denials"] == ["chat", "native"]
+        assert not controls.get("audio_quarantines")
         mutation = {"operation_id": "test-audio", "revision": controls["revision"], "changes": [
-            {"provider": name, "set": {"/preferences/allow_audio": False}} for name in controls["audio_denials"]]}
+            {"provider": name, "set": {"/preferences/allow_audio": False}} for name in ["chat", "native"]]}
         call("/v1/channel-settings", mutation, method="PATCH")
         assert not call("/v1/channel-controls").get("audio_denials")
         for name in ["chat", "native"]:
             view = call("/v1/channel-settings?provider=" + name)
             assert view["effective"]["preferences"]["allow_audio"] is False
+        assert call(PROBE, {"provider":"native", "model":MODEL, "tier":"audio"})["status"] == "supported"
         call(path, payload, key, 400)
         assert not peer.hits
         mutation.update(operation_id="reopen", revision=view["revision"], changes=[

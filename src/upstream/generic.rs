@@ -2003,7 +2003,13 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                 {
                     state
                         .runtime
-                        .record_audio_denial(&context.snapshot, &provider.name)
+                        .observe_audio(
+                            &context.snapshot,
+                            &provider,
+                            &context.facts.model,
+                            false,
+                            None,
+                        )
                         .await;
                 }
                 let upstream_400 = failure.unknown_400();

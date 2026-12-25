@@ -12,7 +12,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +50,23 @@ struct BootstrapReceipt {
     applied_revision: String,
 }
 
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+struct AudioTarget {
+    provider: String,
+    model: String,
+    native: bool,
+}
+
+impl AudioTarget {
+    fn new(provider: &Provider, model: &str) -> Self {
+        Self {
+            provider: provider.name.to_string(),
+            model: model.to_owned(),
+            native: crate::protocols::responses::media::native(provider),
+        }
+    }
+}
+
 pub(crate) struct Controls {
     pub(crate) routing: Arc<crate::control::route_groups::Routing>,
     instance: String,
@@ -61,8 +78,8 @@ pub(crate) struct Controls {
     pub(crate) temporary_documents: BTreeMap<String, Value>,
     pub(crate) settings_operations: BTreeMap<String, (String, Arc<Value>)>,
     bootstrap_restore: Option<BootstrapReceipt>,
-    // Temporary, revision-bound quarantine until the console saves allow_audio.
-    audio_denials: (String, BTreeSet<String>),
+    // Runtime observations are never channel settings. A new revision drops them.
+    audio_denials: (String, BTreeMap<AudioTarget, Instant>),
 }
 
 // A validation candidate must never poison the serving snapshot cache.
@@ -110,9 +127,19 @@ impl Default for Controls {
 }
 
 impl Controls {
-    pub(crate) fn audio_denials(&self, snapshot: &Snapshot) -> Option<&BTreeSet<String>> {
-        (!self.audio_denials.1.is_empty() && self.audio_denials.0 == self.revision(snapshot))
-            .then_some(&self.audio_denials.1)
+    pub(crate) fn audio_denied(
+        &self,
+        snapshot: &Snapshot,
+        provider: &Provider,
+        model: &str,
+    ) -> bool {
+        !self.audio_denials.1.is_empty()
+            && self.audio_denials.0 == self.revision(snapshot)
+            && self
+                .audio_denials
+                .1
+                .get(&AudioTarget::new(provider, model))
+                .is_some_and(|until| *until > Instant::now())
     }
 
     pub(crate) fn routing_intent(&self) -> Self {
@@ -417,30 +444,44 @@ impl Controls {
 }
 
 impl GatewayRuntime {
-    pub(crate) async fn record_audio_denial(&self, snapshot: &Snapshot, provider: &str) {
-        if self.is_diagnostic() {
-            return;
-        }
-        let Some(pinned) = &self.request_rules else {
+    pub(crate) async fn observe_audio(
+        &self,
+        snapshot: &Snapshot,
+        provider: &Provider,
+        model: &str,
+        supported: bool,
+        probe_revision: Option<&str>,
+    ) {
+        let Some(expected) = probe_revision.map(str::to_owned).or_else(|| {
+            self.request_rules
+                .as_ref()
+                .filter(|_| !self.is_diagnostic())
+                .map(|pinned| pinned.revision(snapshot))
+        }) else {
             return;
         };
         let mut controls = self.channel_controls.write().await;
-        if pinned.revision(snapshot) != controls.revision(snapshot)
-            || !snapshot.providers_by_name.contains_key(provider)
+        let revision = controls.revision(snapshot);
+        if expected != revision
+            || self
+                .base_snapshot()
+                .await
+                .is_none_or(|base| base.revision != snapshot.revision)
         {
             return;
         }
-        let Some(base) = self.base_snapshot().await else {
-            return;
-        };
-        if base.revision != snapshot.revision {
-            return;
-        }
-        let revision = controls.revision(snapshot);
         if controls.audio_denials.0 != revision {
-            controls.audio_denials = (revision, BTreeSet::new());
+            controls.audio_denials = (revision, BTreeMap::new());
         }
-        controls.audio_denials.1.insert(provider.to_owned());
+        let now = Instant::now();
+        let denied = &mut controls.audio_denials.1;
+        denied.retain(|_, until| *until > now);
+        let target = AudioTarget::new(provider, model);
+        if supported {
+            denied.remove(&target);
+        } else {
+            denied.insert(target, now + Duration::from_secs(300));
+        }
     }
 
     pub(crate) async fn controls_view(&self, headers: &HeaderMap) -> Result<Value, u16> {
@@ -448,8 +489,21 @@ impl GatewayRuntime {
         let snapshot = self.snapshot().await.ok_or(503u16)?;
         let controls = self.channel_controls.read().await;
         let mut view = controls.view(&snapshot);
-        if let Some(denied) = controls.audio_denials(&snapshot) {
-            view["audio_denials"] = json!(denied);
+        // Never send legacy audio_denials, which old consoles persist as manual opt-outs.
+        if controls.audio_denials.0 == controls.revision(&snapshot) {
+            let now = Instant::now();
+            view["audio_quarantines"] = json!(controls
+                .audio_denials
+                .1
+                .iter()
+                .filter_map(|(target, until)| until.checked_duration_since(now).map(
+                    |remaining| json!({
+                        "provider":target.provider, "model":target.model,
+                        "protocol":if target.native {"responses"} else {"chat"},
+                        "remaining_ms":remaining.as_millis()
+                    })
+                ))
+                .collect::<Vec<_>>());
         }
         Ok(view)
     }

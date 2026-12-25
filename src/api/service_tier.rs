@@ -153,6 +153,18 @@ pub(crate) async fn handle(state: &AppState, request: Request) -> Response<Body>
     };
     let persistent = input.tier == Tier::Persistent;
     let audio = input.tier == Tier::Audio;
+    let audio_revision = if audio {
+        Some(
+            state
+                .runtime
+                .channel_controls
+                .read()
+                .await
+                .revision(&snapshot),
+        )
+    } else {
+        None
+    };
     let chat = audio && !crate::protocols::responses::media::native(&provider);
     let url = if chat && crate::routing::filters::provider_accepts_request_type(&provider, None) {
         tiers::probe_endpoint(&provider, &input.model, "/v1/chat/completions")
@@ -267,6 +279,18 @@ pub(crate) async fn handle(state: &AppState, request: Request) -> Response<Body>
     .ok()
     .flatten()
     .unwrap_or(("inconclusive", None));
+    if audio && matches!(result.0, "supported" | "unsupported") {
+        state
+            .runtime
+            .observe_audio(
+                &snapshot,
+                &provider,
+                &input.model,
+                result.0 == "supported",
+                audio_revision.as_deref(),
+            )
+            .await;
+    }
     json_response(
         StatusCode::OK,
         json!({

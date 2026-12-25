@@ -257,9 +257,9 @@ def main():
                 check_route("ultrafast", [("peer", None)])
                 check_route("fast", [("peer", None)])
                 path = "/preferences/service_tier_evidence/" + result["binding"] + "/fast"
-                setting("verified", {path: result["checked_at"] - 7 * 86400}, "expired")
-                check_route("fast", [("peer", None)])
-                assert_catalog([])
+                setting("verified", {path: result["checked_at"] - 7 * 86400}, "week-old")
+                check_route("fast", [("verified", "fast")])
+                assert_catalog(["priority"])
                 setting("verified", {path: result["checked_at"]}, "publish")
                 assert_catalog(["priority"])
                 assert_catalog([], "peer-only")

@@ -78,9 +78,7 @@ impl GatewayRuntime {
                     &provider,
                     crate::routing::filters::ALLOW_AUDIO,
                 )
-                && !controls
-                    .audio_denials(&snapshot)
-                    .is_some_and(|names| names.contains(provider.name.as_ref()))
+                && !controls.audio_denied(&snapshot, &provider, &model)
                 && provider
                     .models
                     .get(&model)

@@ -15,7 +15,6 @@ pub(crate) const PERSISTENT_SWITCH: &str = "persistent_routing";
 pub(crate) const PERSISTENT: &str = "persistent";
 pub(crate) const PERSISTENT_MODEL: &str = "gpt-6.3-astra";
 pub(crate) const PERSISTENT_EFFORT: &str = "disabled";
-const SPEED_TIER_TTL: i64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -59,15 +58,9 @@ impl Tier {
     }
 
     fn accepts_evidence(self, at: i64, now: i64) -> bool {
-        if at <= 0 || at > now {
-            return false;
-        }
-        match self {
-            // A matching Persistent receipt is valid until revoked or replaced.
-            Self::Persistent => true,
-            Self::Fast | Self::Ultrafast => now - at < SPEED_TIER_TTL,
-            Self::Audio => false,
-        }
+        // Eligibility is revoked by a binding change, removal or explicit policy.
+        // Clock age alone conveys no new evidence about upstream capability.
+        self != Self::Audio && at > 0 && at <= now
     }
 }
 
@@ -515,15 +508,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn persistent_receipts_do_not_age_out_with_speed_tiers() {
+    fn bound_receipts_survive_a_century_without_probes() {
         let now = 1_798_184_163;
         for tier in [Tier::Persistent, Tier::Fast, Tier::Ultrafast] {
             assert!(!tier.accepts_evidence(0, now));
             assert!(!tier.accepts_evidence(now + 1, now));
             assert!(tier.accepts_evidence(now, now));
-            assert!(tier.accepts_evidence(now - SPEED_TIER_TTL + 1, now));
-            for at in [now - SPEED_TIER_TTL, 1] {
-                assert_eq!(tier.accepts_evidence(at, now), tier == Tier::Persistent);
+            for days in [7, 365, 36525] {
+                assert!(tier.accepts_evidence(now, now + days * 86400));
             }
         }
     }

@@ -123,10 +123,9 @@ impl GatewayRuntime {
         let mut providers = providers;
         if facts.audio && !providers.is_empty() {
             let controls = self.channel_controls.read().await;
-            let denied = controls.audio_denials(&snapshot);
             providers.retain(|p| {
                 crate::routing::filters::capability_enabled(p, crate::routing::filters::ALLOW_AUDIO)
-                    && !denied.is_some_and(|names| names.contains(p.name.as_ref()))
+                    && !controls.audio_denied(&snapshot, p, &facts.model)
             });
             if providers.is_empty() {
                 return Err(reject(
