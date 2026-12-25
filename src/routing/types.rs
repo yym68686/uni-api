@@ -60,7 +60,7 @@ impl ResolvedRoute {
         }
     }
 
-    pub(crate) fn has_alternative(&self, provider: &Provider) -> bool {
+    pub(crate) fn has_distinct_provider(&self, provider: &Provider) -> bool {
         self.providers
             .iter()
             .any(|other| other.name != provider.name)

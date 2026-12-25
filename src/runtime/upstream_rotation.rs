@@ -146,6 +146,18 @@ impl Registry {
             .unwrap_or(id)
     }
 
+    // Availability checks must not consume a rollout sample or pin a request.
+    pub(crate) fn eligible(&self, provider: &Provider, key: &str) -> bool {
+        let s = self.0.lock().unwrap();
+        let id = fingerprint(key);
+        !s.policy.retired.contains(&id)
+            && s.policy.rollout.as_ref().is_none_or(|r| {
+                id != r.previous
+                    || (r.providers.contains_key(provider.name.as_ref())
+                        && billing_base(&provider.base_url) == r.site)
+            })
+    }
+
     // Called only inside the already chosen slot. Do not add scheduling weight,
     // or change the identity used for rate admission on a same-key repair.
     pub fn select(&self, provider: &Provider, key: &str, guard: Option<&Guard>) -> Option<String> {

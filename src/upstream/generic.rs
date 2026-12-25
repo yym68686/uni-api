@@ -184,7 +184,14 @@ pub(crate) async fn next_generic_hedge_plan(
             execution
                 .state
                 .runtime
-                .select_provider_key(&provider, &original_model, &execution.path)
+                .select_route_key(
+                    &provider,
+                    &original_model,
+                    &execution.path,
+                    &execution.route.providers,
+                    &execution.api_key,
+                    &execution.request_model,
+                )
                 .await
         };
         let (provider_key_raw, provider_rate) = match key_selection {
@@ -1150,7 +1157,14 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
         } else {
             state
                 .runtime
-                .select_provider_key(&provider, &original_model, &path)
+                .select_route_key(
+                    &provider,
+                    &original_model,
+                    &path,
+                    providers,
+                    &api_key,
+                    &request_model,
+                )
                 .await
         };
         let (provider_key_raw, provider_rate) = match key_selection {
@@ -1545,7 +1559,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                     let stream_route_group_id = route_group_id.map(str::to_owned);
                     let stream_routing_revision = routing_revision.map(str::to_owned);
                     let has_alternative = if route.preferred_count > 0 {
-                        route.has_alternative(&provider)
+                        route.has_distinct_provider(&provider)
                     } else {
                         providers.len() > 1
                     };
@@ -1943,7 +1957,7 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                             key: &provider_key_raw,
                             original_model: &original_model,
                             has_alternative: if route.preferred_count > 0 {
-                                route.has_alternative(&provider)
+                                route.has_distinct_provider(&provider)
                             } else {
                                 providers.len() > 1
                             },

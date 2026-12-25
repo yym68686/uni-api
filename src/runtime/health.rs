@@ -16,7 +16,7 @@ use serde_json::json;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     hash::{DefaultHasher, Hash, Hasher},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 use tokio::time::Instant;
 
@@ -24,6 +24,7 @@ pub(crate) struct Request {
     id: String,
     trace: String,
     diagnostic: bool,
+    trial_used: std::sync::atomic::AtomicBool,
     votes: Mutex<HashSet<Route>>,
     failed_keys: Mutex<HashSet<(u64, String)>>,
 }
@@ -33,6 +34,7 @@ impl Request {
             id: id.to_owned(),
             trace: crate::upstream::generic::trace_id(headers, id),
             diagnostic: headers.contains_key(crate::routing::planner::TARGET_PROVIDER_HEADER),
+            trial_used: Default::default(),
             votes: Mutex::default(),
             failed_keys: Mutex::default(),
         })
@@ -81,6 +83,9 @@ impl Block {
 #[derive(Default, Clone)]
 struct RouteState {
     shared: Option<Block>,
+    // The weak owner releases the single trial on cancellation as well as completion.
+    trial: Weak<Request>,
+    retry_at: Option<Instant>,
     circuit: Option<Block>,
     endpoints: HashMap<String, Block>,
     keys: HashMap<String, Block>,
@@ -242,6 +247,61 @@ impl GatewayRuntime {
         }));
     }
 
+    // A last-resort trial may bypass only a soft service failure. Endpoint,
+    // model, quota and key restrictions remain in force, including concurrent ones.
+    pub(super) async fn trial_due(&self, route: &Route) -> bool {
+        if self
+            .health_request
+            .as_ref()
+            .is_none_or(|r| r.diagnostic || r.trial_used.load(std::sync::atomic::Ordering::Relaxed))
+        {
+            return false;
+        }
+        let health = self.scheduling.health.lock().await;
+        let now = Instant::now();
+        health.routes.get(route).is_some_and(|r| {
+            r.shared
+                .as_ref()
+                .is_some_and(|b| b.live(now) && b.class == Fault::Service.label())
+                && r.retry_at.is_some_and(|at| at <= now)
+                && r.trial.upgrade().is_none()
+        })
+    }
+
+    pub(super) async fn claim_service_trial(&self, route: &Route, endpoint: &str) -> bool {
+        let Some(request) = self.health_request.as_ref().filter(|r| !r.diagnostic) else {
+            return false;
+        };
+        let mut health = self.scheduling.health.lock().await;
+        let Some(entry) = health.routes.get_mut(route) else {
+            return false;
+        };
+        let now = Instant::now();
+        if !entry
+            .shared
+            .as_ref()
+            .is_some_and(|b| b.live(now) && b.class == Fault::Service.label())
+            || entry.circuit.as_ref().is_some_and(|b| b.live(now))
+            || entry
+                .endpoints
+                .get(endpoint.trim_end_matches('/'))
+                .is_some_and(|b| b.live(now))
+            || entry.retry_at.is_some_and(|at| at > now)
+            || entry.trial.upgrade().is_some()
+        {
+            return false;
+        }
+        if request
+            .trial_used
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
+        entry.trial = Arc::downgrade(request);
+        entry.retry_at = Some(now + std::time::Duration::from_secs(2));
+        true
+    }
+
     pub(super) async fn channel_block(
         &self,
         p: &Provider,
@@ -292,6 +352,15 @@ impl GatewayRuntime {
         if !state.routes.is_empty() {
             if let Some(route) = state.routes.get_mut(&(identity(p), model.to_owned())) {
                 route.history.clear();
+                if self
+                    .health_request
+                    .as_ref()
+                    .is_some_and(|request| route.trial.ptr_eq(&Arc::downgrade(request)))
+                {
+                    route.shared = None;
+                    route.trial = Weak::new();
+                    route.retry_at = None;
+                }
             }
         }
     }
@@ -299,6 +368,12 @@ impl GatewayRuntime {
     pub(crate) async fn cool_failed_route(&self, failure: FailedRoute<'_>) -> bool {
         if self.is_diagnostic() {
             return false;
+        }
+        // Half-open is for new traffic only, never a replay of a failed attempt.
+        if let Some(request) = &self.health_request {
+            request
+                .trial_used
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         let f = &failure;
         let p = f.provider;
@@ -415,8 +490,19 @@ impl GatewayRuntime {
                             .endpoints
                             .insert(name.to_owned(), issue("endpoint", until, 1));
                     }
-                } else if entry.shared.as_ref().is_none_or(|b| b.until < until) {
+                } else {
+                    if let Some(active) = entry.shared.as_ref().filter(|b| b.live(now)) {
+                        // A longer soft failure must never hide a hard denial.
+                        let hard = active.class != Fault::Service.label();
+                        if (hard && class == Fault::Service)
+                            || (hard == (class != Fault::Service) && active.until >= until)
+                        {
+                            return false;
+                        }
+                    }
                     entry.shared = Some(issue("provider_model", until, entry.history.len().max(1)));
+                    entry.trial = Weak::new();
+                    entry.retry_at = Some(now + std::time::Duration::from_secs(2));
                 }
             }
         }
@@ -425,5 +511,126 @@ impl GatewayRuntime {
             self.health_trace(p, f.original_model, f.endpoint, &block, Some((f, votes)));
         }
         retry_key
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::runtime::scheduling::ProviderKeySelection::*;
+    use std::sync::atomic::AtomicUsize;
+    fn provider(n: usize) -> Arc<Provider> {
+        crate::config::snapshot::runtime_provider(
+            serde_json::from_value(json!({"name":format!("p{n}"),"base_url":"https://example.invalid",
+                "models":{"public":"wire"},"api":["a"],"preferences":{"cooldown_period":60,"api_key_rate_limit":"1/min"}})).unwrap(),
+            Arc::new(AtomicUsize::new(0)))
+    }
+    fn request(base: &GatewayRuntime) -> GatewayRuntime {
+        let mut rt = base.clone();
+        rt.health_request = Some(Request::new("same-client-id", &HeaderMap::new()));
+        rt
+    }
+    #[tokio::test]
+    async fn only_one_new_request_can_probe_when_all_99_peers_are_unavailable() {
+        let rt = GatewayRuntime::new();
+        let providers: Vec<_> = (0..100).map(provider).collect();
+        let path = "/v1/responses";
+        let p = &providers[0];
+        let fail = request(&rt);
+        fail.cool_failed_route(FailedRoute {
+            provider: p,
+            key: "a",
+            original_model: "wire",
+            endpoint: path,
+            has_alternative: true,
+            status: 503,
+            detail: "",
+            provider_model_unavailable: false,
+            reason: "",
+            attempt_id: "first",
+        })
+        .await;
+        let route = route_key(p, "wire");
+        let one = request(&rt);
+        let two = request(&rt);
+        let select = |r: &GatewayRuntime| {
+            let r = r.clone();
+            let providers = &providers;
+            async move {
+                r.select_route_key(p, "wire", path, providers, "client", "public")
+                    .await
+            }
+        };
+        assert!(matches!(select(&one).await, Cooling(_)));
+        rt.scheduling
+            .health
+            .lock()
+            .await
+            .routes
+            .get_mut(&route)
+            .unwrap()
+            .retry_at = Some(Instant::now());
+        assert!(matches!(select(&one).await, Cooling(_))); // healthy peers
+        for peer in &providers[1..99] {
+            rt.scheduling
+                .health
+                .lock()
+                .await
+                .block_test_key(peer, rt.upstream.bucket("a"));
+        }
+        let Selected(_, Some(held)) = rt.select_provider_key(&providers[99], "wire", path).await
+        else {
+            panic!()
+        };
+        assert!(matches!(select(&fail).await, Cooling(_)));
+        let (a, b) = tokio::join!(select(&one), select(&two));
+        let owner = match (&a, &b) {
+            (Selected(..), Cooling(_)) => &one,
+            (Cooling(_), Selected(..)) => &two,
+            _ => panic!("expected exactly one trial"),
+        };
+        drop((a, b));
+        owner.reset_route_failure(p, "wire").await;
+        assert!(matches!(select(&two).await, Selected(..)));
+        drop(held);
+        assert!(
+            rt.has_live_alternative(&providers, p, "client", "public", path)
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn quota_auth_and_rate_cooldowns_cannot_be_probed() {
+        for status in [401, 402, 429] {
+            let rt = GatewayRuntime::new();
+            let p = provider(0);
+            rt.cool_failed_route(FailedRoute {
+                provider: &p,
+                key: "a",
+                original_model: "wire",
+                endpoint: "/v1/responses",
+                has_alternative: true,
+                status,
+                detail: "",
+                provider_model_unavailable: false,
+                reason: "",
+                attempt_id: "test",
+            })
+            .await;
+            let route = route_key(&p, "wire");
+            rt.scheduling
+                .health
+                .lock()
+                .await
+                .routes
+                .get_mut(&route)
+                .unwrap()
+                .retry_at = Some(Instant::now());
+            assert!(
+                !request(&rt)
+                    .claim_service_trial(&route, "/v1/responses")
+                    .await
+            );
+        }
     }
 }

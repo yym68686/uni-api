@@ -533,7 +533,14 @@ impl ResponsesRoute {
             };
             let (provider_key_raw, provider_rate) = match self
                 .store
-                .select_provider_key(&provider, &original_model, &self.endpoint)
+                .select_route_key(
+                    &provider,
+                    &original_model,
+                    &self.endpoint,
+                    &self.providers,
+                    &self.api_key.token,
+                    &self.request_model,
+                )
                 .await
             {
                 ProviderKeySelection::Selected(key, rate) => (key, rate),
@@ -891,7 +898,7 @@ impl ResponsesRoute {
                         key,
                         original_model,
                         has_alternative: if self.context.route.preferred_count > 0 {
-                            self.context.route.has_alternative(provider)
+                            self.context.route.has_distinct_provider(provider)
                         } else {
                             self.providers.len() > 1
                         },

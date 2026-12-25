@@ -39,6 +39,7 @@ mod admission_tests {
             assert!(!runtime.key_blocked(&provider,&key("other"),"/v1/responses","a").await);
             assert!(!runtime.key_blocked(&provider,&key("m"),"/v1/responses","b").await);
         }
+        assert_eq!(retry_after_seconds("try again in 3153600000 seconds"), None);
         assert_eq!(retry_after_seconds("try again in 1500 ms"), Some(2.0));
         assert_eq!(retry_after_seconds("try again in 2 minutes"), Some(120.0));
         for invalid in [f64::MAX, f64::INFINITY, f64::NAN, -1.0] {
@@ -301,6 +302,102 @@ impl GatewayRuntime {
         }
     }
 
+    /// Read-only admission preview. Never rotate a key, consume a rollout sample
+    /// or reserve RPM merely to decide whether a peer can carry new traffic.
+    pub(crate) async fn has_live_alternative(
+        &self,
+        providers: &[Arc<Provider>],
+        failed: &Provider,
+        caller: &str,
+        model: &str,
+        endpoint: &str,
+    ) -> bool {
+        for p in providers {
+            if p.name == failed.name || !self.channel_enabled(caller, model, &p.name).await {
+                continue;
+            }
+            let Some(original) = p.models.get(model) else {
+                continue;
+            };
+            let now = tokio::time::Instant::now();
+            if self
+                .scheduling
+                .health
+                .lock()
+                .await
+                .catalog(self, p, original, endpoint, now)
+                .is_some()
+            {
+                continue;
+            }
+            if p.api_keys.is_empty() && p.client_email.is_some() && p.private_key.is_some() {
+                return true;
+            }
+            let rules = parse_rate_limits(p.preferences.get("api_key_rate_limit"), Some(original));
+            let route = super::health::route_key(p, original);
+            for key in p.api_keys.iter() {
+                if !self.upstream.eligible(p, key)
+                    || self.key_blocked(p, &route, endpoint, key).await
+                {
+                    continue;
+                }
+                let bucket: Arc<str> =
+                    format!("provider:{}:{}", p.name, self.upstream.bucket(key)).into();
+                let windows = self.scheduling.provider_windows.lock().unwrap();
+                if rules.iter().flatten().all(|&(limit, seconds)| {
+                    seconds == 0
+                        || windows.get(&(bucket.clone(), seconds)).map_or(0, |w| {
+                            w.pending
+                                + w.dispatched
+                                    .iter()
+                                    .rev()
+                                    .take_while(|at| {
+                                        now.saturating_duration_since(**at)
+                                            < Duration::from_secs(seconds)
+                                    })
+                                    .take(limit)
+                                    .count()
+                        }) < limit
+                }) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(crate) async fn select_route_key(
+        &self,
+        provider: &Provider,
+        original_model: &str,
+        endpoint: &str,
+        providers: &[Arc<Provider>],
+        caller: &str,
+        model: &str,
+    ) -> ProviderKeySelection {
+        let selection = self
+            .select_provider_key(provider, original_model, endpoint)
+            .await;
+        if !matches!(
+            selection,
+            ProviderKeySelection::Cooling(CooldownScope::Channel)
+        ) || !self
+            .trial_due(&super::health::route_key(provider, original_model))
+            .await
+            || self
+                .has_live_alternative(providers, provider, caller, model, endpoint)
+                .await
+        {
+            return selection;
+        }
+        let route = super::health::route_key(provider, original_model);
+        if !self.claim_service_trial(&route, endpoint).await {
+            return selection;
+        }
+        self.select_admitted_key(provider, original_model, endpoint, route)
+            .await
+    }
+
     pub(crate) async fn select_provider_key(
         &self,
         provider: &Provider,
@@ -311,6 +408,17 @@ impl GatewayRuntime {
         if let Some(scope) = self.channel_block(provider, &route, endpoint).await {
             return ProviderKeySelection::Cooling(scope);
         }
+        self.select_admitted_key(provider, original_model, endpoint, route)
+            .await
+    }
+
+    async fn select_admitted_key(
+        &self,
+        provider: &Provider,
+        original_model: &str,
+        endpoint: &str,
+        route: super::health::Route,
+    ) -> ProviderKeySelection {
         if provider.api_keys.is_empty()
             && provider.client_email.is_some()
             && provider.private_key.is_some()
@@ -512,6 +620,11 @@ pub(crate) fn retry_after_seconds(detail: &str) -> Option<f64> {
     } else {
         number.ceil()
     };
+    // A free-text hint is untrusted. Absurd values (e.g. a Unix timestamp)
+    // fall back to configured rate cooldown. Never shorten explicit policy.
+    if seconds > 86_400.0 {
+        return None;
+    }
     checked_cooldown_duration(seconds).map(|_| seconds)
 }
 
