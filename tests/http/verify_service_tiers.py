@@ -198,11 +198,28 @@ def main():
                 assert call("POST", "/v1/responses", as_request, "persistent-caller")[0] == 200
                 hit, = upstream.hits
                 assert hit[0].startswith("/persistent-verified/") and hit[1] == "Bearer first-persistent-verified" and hit[2]["reasoning"] == {"effort": "disabled"}, hit
+                # Existing receipts must keep working without a new billable probe.
+                for age in (7, 365):
+                    setting(as_probe["provider"], {receipt: probe["checked_at"] - age * 86400},
+                            f"persistent-after-{age}-days")
+                    upstream.hits.clear()
+                    code, body = call("POST", "/v1/responses", as_request, "persistent-caller")
+                    assert code == 200, (age, code, body)
+                    hit, = upstream.hits
+                    assert hit[1] == "Bearer first-persistent-verified" and hit[2]["reasoning"] == {"effort": "disabled"}
+                setting(as_probe["provider"], {receipt: probe["checked_at"] + 86400}, "future-persistent")
+                upstream.hits.clear()
+                assert call("POST", "/v1/responses", as_request, "persistent-caller")[0] == 503
+                assert not upstream.hits
+                setting(as_probe["provider"], {receipt: probe["checked_at"] - 365 * 86400}, "restore-old-persistent")
                 upstream.hits.clear()
                 assert call("POST", "/v1/responses", dict(as_request, reasoning={"effort": "low"}), "persistent-caller")[0] == 200
                 assert upstream.hits[0][0].startswith("/persistent-unverified/")
                 setting(as_probe["provider"], {}, "revoke-persistent-evidence", [receipt])
                 upstream.hits.clear()
+                assert call("POST", "/v1/responses", as_request, "persistent-caller")[0] == 503
+                assert not upstream.hits
+                setting("persistent-unverified", {receipt: probe["checked_at"]}, "mismatched-persistent")
                 assert call("POST", "/v1/responses", as_request, "persistent-caller")[0] == 503
                 assert not upstream.hits
                 req = {"provider": "verified", "model": "public", "tier": "fast"}

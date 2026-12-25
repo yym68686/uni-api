@@ -1,4 +1,4 @@
-//! Only an exact, recent Responses HTTP probe can qualify an upstream credential.
+//! Responses verification is bound to the credential and wire configuration.
 use crate::config::snapshot::{Provider, Snapshot};
 use crate::routing::attempt_policy::ResolvedAttemptPolicy;
 use serde::{Deserialize, Serialize};
@@ -15,7 +15,7 @@ pub(crate) const PERSISTENT_SWITCH: &str = "persistent_routing";
 pub(crate) const PERSISTENT: &str = "persistent";
 pub(crate) const PERSISTENT_MODEL: &str = "gpt-6.3-astra";
 pub(crate) const PERSISTENT_EFFORT: &str = "disabled";
-pub(crate) const TTL: i64 = 7 * 24 * 60 * 60;
+const SPEED_TIER_TTL: i64 = 7 * 24 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -56,6 +56,18 @@ impl Tier {
 
     pub(crate) fn served(self, actual: &str) -> bool {
         actual == self.wire() || (self == Self::Fast && actual == "priority")
+    }
+
+    fn accepts_evidence(self, at: i64, now: i64) -> bool {
+        if at <= 0 || at > now {
+            return false;
+        }
+        match self {
+            // A matching Persistent receipt is valid until revoked or replaced.
+            Self::Persistent => true,
+            Self::Fast | Self::Ultrafast => now - at < SPEED_TIER_TTL,
+            Self::Audio => false,
+        }
     }
 }
 
@@ -293,10 +305,6 @@ pub(crate) fn disabled(provider: &Provider, tier: Tier) -> bool {
         == Some(true)
 }
 
-pub(crate) fn fresh(time: i64, now: i64) -> bool {
-    time > 0 && time <= now && now.saturating_sub(time) < TTL
-}
-
 pub(crate) fn restrict(
     snapshot: &Snapshot,
     model: &str,
@@ -367,7 +375,7 @@ pub(crate) fn restrict_persistent(
                     .get(binding(snapshot, &provider, model, &url, key))
                     .and_then(|value| value.get(PERSISTENT))
                     .and_then(Value::as_i64)
-                    .is_some_and(|at| fresh(at, now))
+                    .is_some_and(|at| Tier::Persistent.accepts_evidence(at, now))
         })
         .cloned()
         .collect();
@@ -424,7 +432,7 @@ fn qualified_keys<'a>(
                 .get(binding(snapshot, provider, model, &url, key))
                 .and_then(|v| v.get(tier.wire()))
                 .and_then(Value::as_i64)
-                .is_some_and(|time| fresh(time, now))
+                .is_some_and(|at| tier.accepts_evidence(at, now))
     }))
 }
 
@@ -439,7 +447,7 @@ pub(crate) fn routing_state(snapshot: &Snapshot, provider: &Arc<Provider>, now: 
                 o.values().any(|v| {
                     v.get(tier.wire())
                         .and_then(Value::as_i64)
-                        .is_some_and(|at| fresh(at, now))
+                        .is_some_and(|at| tier.accepts_evidence(at, now))
                 })
             })
         }) && provider.models.keys().any(|model| {
@@ -500,4 +508,23 @@ pub(crate) fn compatibility(
     hash.update([0]);
     hash.update(key.as_bytes());
     Some(format!("{:x}", hash.finalize()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persistent_receipts_do_not_age_out_with_speed_tiers() {
+        let now = 1_798_184_163;
+        for tier in [Tier::Persistent, Tier::Fast, Tier::Ultrafast] {
+            assert!(!tier.accepts_evidence(0, now));
+            assert!(!tier.accepts_evidence(now + 1, now));
+            assert!(tier.accepts_evidence(now, now));
+            assert!(tier.accepts_evidence(now - SPEED_TIER_TTL + 1, now));
+            for at in [now - SPEED_TIER_TTL, 1] {
+                assert_eq!(tier.accepts_evidence(at, now), tier == Tier::Persistent);
+            }
+        }
+    }
 }
