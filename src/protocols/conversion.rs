@@ -700,6 +700,38 @@ pub(crate) fn responses_refusal(value: &Value) -> Option<&str> {
         .find(|text| !text.trim().is_empty())
 }
 
+// Use the same inline image representation as the Gemini Chat adapter.
+// Never copy arbitrary MIME strings or Markdown from a result field.
+pub(crate) fn response_image(item: &Value) -> Option<[&str; 3]> {
+    if item["type"] != "image_generation_call"
+        || !item["error"].is_null()
+        || item["status"].as_str().is_some_and(|s| s != "completed")
+    {
+        return None;
+    }
+    let data = item["result"].as_str()?.trim();
+    let unpadded = data.trim_end_matches('=');
+    if unpadded.is_empty()
+        || data.len() - unpadded.len() > 2
+        || unpadded.len() % 4 == 1
+        || (data.len() != unpadded.len() && data.len() % 4 != 0)
+        || !unpadded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    {
+        return None;
+    }
+    let prefix = match item["output_format"].as_str() {
+        Some("jpeg" | "jpg") => "\n![image](data:image/jpeg;base64,",
+        Some("webp") => "\n![image](data:image/webp;base64,",
+        Some("png") => "\n![image](data:image/png;base64,",
+        _ if data.starts_with("/9j/") => "\n![image](data:image/jpeg;base64,",
+        _ if data.starts_with("UklGR") => "\n![image](data:image/webp;base64,",
+        _ => "\n![image](data:image/png;base64,",
+    };
+    Some([prefix, data, ")"])
+}
+
 pub(crate) fn responses_to_chat(value: &Value, model: &str) -> Value {
     let mut text = String::new();
     let mut tool_calls = Vec::new();
@@ -724,6 +756,11 @@ pub(crate) fn responses_to_chat(value: &Value, model: &str) -> Value {
                     {
                         text.push_str(delta);
                     }
+                }
+            }
+            Some("image_generation_call") => {
+                if let Some(parts) = response_image(item) {
+                    text.extend(parts);
                 }
             }
             Some("function_call") => tool_calls.push(json!({

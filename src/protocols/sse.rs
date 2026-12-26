@@ -73,18 +73,14 @@ impl SseDecoder {
         self.feed_inner(chunk, false)
     }
 
-    fn feed_inner(&mut self, mut chunk: &[u8], eof: bool) -> Result<Vec<SseFrame>, String> {
-        let mut frames = Vec::new();
+    // Pull one event so crossing the commit boundary does not consume (or
+    // prematurely reject) another event that shared its transport chunk.
+    pub(crate) fn next_frame(
+        &mut self,
+        chunk: &mut &[u8],
+        eof: bool,
+    ) -> Result<Option<SseFrame>, String> {
         loop {
-            // Do not copy an arbitrarily large transport chunk before checking the
-            // bound. Leave room for the longest delimiter, including split CRLFs.
-            let room = self
-                .max_event_bytes
-                .saturating_add(4)
-                .saturating_sub(self.buffer.len());
-            let consumed = room.min(chunk.len());
-            self.buffer.extend_from_slice(&chunk[..consumed]);
-            chunk = &chunk[consumed..];
             while let Some((end, delimiter_len)) =
                 find_event_delimiter_from(&self.buffer, self.scan_from, eof)
             {
@@ -93,15 +89,14 @@ impl SseDecoder {
                 }
                 let wire = self.buffer.split_to(end + delimiter_len).freeze();
                 self.scan_from = 0;
-                if !self.preserve_empty && wire[..end].iter().all(|byte| byte.is_ascii_whitespace())
-                {
+                if !self.preserve_empty && wire[..end].iter().all(u8::is_ascii_whitespace) {
                     continue;
                 }
-                frames.push(SseFrame {
+                return Ok(Some(SseFrame {
                     wire,
                     raw_len: end,
                     terminated: true,
-                });
+                }));
             }
             self.scan_from = self.buffer.len().saturating_sub(3);
             if self.buffer.len() > self.max_event_bytes.saturating_add(3) {
@@ -110,27 +105,46 @@ impl SseDecoder {
                 );
             }
             if chunk.is_empty() {
-                return Ok(frames);
+                if eof {
+                    self.scan_from = 0;
+                    if !self.buffer.iter().all(u8::is_ascii_whitespace) {
+                        if self.exceeds_event_limit(self.buffer.len()) {
+                            return Err(
+                                "Responses upstream SSE event exceeds the configured limit".into(),
+                            );
+                        }
+                        let raw_len = self.buffer.len();
+                        return Ok(Some(SseFrame {
+                            wire: self.buffer.split().freeze(),
+                            raw_len,
+                            terminated: false,
+                        }));
+                    }
+                    self.buffer.clear();
+                }
+                return Ok(None);
             }
+            // Keep room for a split delimiter, even at the exact byte limit.
+            let room = self
+                .max_event_bytes
+                .saturating_add(4)
+                .saturating_sub(self.buffer.len());
+            let consumed = room.min(chunk.len());
+            self.buffer.extend_from_slice(&chunk[..consumed]);
+            *chunk = &chunk[consumed..];
         }
     }
 
-    pub(crate) fn finish(&mut self) -> Result<Vec<SseFrame>, String> {
-        let mut frames = self.feed_inner(&[], true)?;
-        if !self.buffer.iter().all(|byte| byte.is_ascii_whitespace()) {
-            if self.exceeds_event_limit(self.buffer.len()) {
-                return Err("Responses upstream SSE event exceeds the configured limit".into());
-            }
-            let raw_len = self.buffer.len();
-            frames.push(SseFrame {
-                wire: self.buffer.split().freeze(),
-                raw_len,
-                terminated: false,
-            });
+    fn feed_inner(&mut self, mut chunk: &[u8], eof: bool) -> Result<Vec<SseFrame>, String> {
+        let mut frames = Vec::new();
+        while let Some(frame) = self.next_frame(&mut chunk, eof)? {
+            frames.push(frame);
         }
-        self.buffer.clear();
-        self.scan_from = 0;
         Ok(frames)
+    }
+
+    pub(crate) fn finish(&mut self) -> Result<Vec<SseFrame>, String> {
+        self.feed_inner(&[], true)
     }
 }
 
@@ -229,6 +243,34 @@ mod bounded_decoder_tests {
         );
         assert!(decoder.feed(b"12345678\r\n\r").unwrap().is_empty());
         assert_eq!(decoder.feed(b"\n").unwrap()[0].raw(), b"12345678");
+    }
+
+    #[test]
+    fn single_frame_pull_preserves_commit_before_oversize_event_in_same_read() {
+        let mut decoder = SseDecoder::new(8);
+        let mut input = b"data: ok\n\ndata: 123\n\n".as_slice();
+        let first = decoder.next_frame(&mut input, false).unwrap().unwrap();
+        assert_eq!(first.raw(), b"data: ok");
+        assert!(decoder.next_frame(&mut input, false).is_err());
+    }
+
+    #[test]
+    fn single_frame_pull_handles_eof_and_all_splits() {
+        let wire = b"12345678\r\n\r\nok\n\nlast";
+        for split in 0..=wire.len() {
+            let mut decoder = SseDecoder::new(8);
+            let mut frames = decoder.feed(&wire[..split]).unwrap();
+            frames.extend(decoder.feed(&wire[split..]).unwrap());
+            frames.extend(decoder.finish().unwrap());
+            assert_eq!(frames.len(), 3);
+            assert_eq!(frames[0].raw(), b"12345678");
+            assert_eq!(frames[1].raw(), b"ok");
+            assert_eq!(frames[2].raw(), b"last");
+            assert!(!frames[2].terminated);
+        }
+        let mut decoder = SseDecoder::new(8);
+        assert!(decoder.feed(b"123456789").unwrap().is_empty());
+        assert!(decoder.finish().is_err());
     }
 
     #[test]

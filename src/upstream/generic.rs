@@ -1709,7 +1709,9 @@ pub(crate) async fn run_attempt_loop(execution: AttemptLoop) -> Response<Body> {
                             }
                             status.as_u16()
                         } else if outcome.observational_only
-                            || is_precommit_limit(outcome.failure_reason)
+                            || outcome
+                                .failure_reason
+                                .is_some_and(crate::routing::health::local)
                             || outcome.status_code < 400
                             || outcome.status_code == 499
                         {

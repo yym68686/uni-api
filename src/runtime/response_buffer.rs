@@ -63,6 +63,7 @@ struct Stats {
     resource_denied: AtomicU64,
     item_limit: AtomicU64,
     byte_limit: AtomicU64,
+    event_byte_limit: AtomicU64,
     io_errors: AtomicU64,
     io_ms: AtomicU64,
     retry_denied: AtomicU64,
@@ -223,7 +224,7 @@ impl ResponsePool {
             groups: 0,
             last_reasoning: false,
             memory: VecDeque::new(),
-            partial: Vec::new(),
+            partial: FrameBudget::new(self),
             file: None,
             discard: VecDeque::new(),
         }
@@ -246,6 +247,7 @@ impl ResponsePool {
             "spills":s.spills.load(Relaxed),"written_bytes":s.written.load(Relaxed),"read_bytes":s.replayed.load(Relaxed),
             "io_errors":s.io_errors.load(Relaxed),"io_ms":s.io_ms.load(Relaxed),
             "resource_denied":s.resource_denied.load(Relaxed),"item_limit":s.item_limit.load(Relaxed),"byte_limit":s.byte_limit.load(Relaxed),
+            "event_byte_limit":s.event_byte_limit.load(Relaxed),
             "retry_allowed":s.retry_allowed.load(Relaxed),"retry_denied":s.retry_denied.load(Relaxed),"hedge_denied":s.hedge_denied.load(Relaxed),
             "slow_clients":s.slow_clients.load(Relaxed)
         })
@@ -301,6 +303,43 @@ impl Claim {
     }
 }
 
+// A translated stream continues parsing SSE after its private prefix is
+// released. Carry only its current frame reservations across that boundary.
+pub(crate) struct FrameBudget {
+    pool: ResponsePool,
+    partial: Vec<Claim>,
+}
+
+impl FrameBudget {
+    fn new(pool: &ResponsePool) -> Self {
+        Self {
+            pool: pool.clone(),
+            partial: Vec::new(),
+        }
+    }
+
+    pub(crate) fn event_limit(&self) {
+        self.pool.0.stats.event_byte_limit.fetch_add(1, Relaxed);
+    }
+
+    // A partial SSE event cannot spill until we know whether it commits.
+    // Charge large unfinished events in chunks, releasing them at the next
+    // frame boundary. The decoder still enforces its independent event limit.
+    pub(crate) fn track(&mut self, len: usize) -> Result<(), &'static str> {
+        let pages = if len <= BLOCK { 0 } else { len.div_ceil(BLOCK) };
+        self.partial.truncate(pages);
+        while self.partial.len() < pages {
+            let Some(mut claim) = Claim::new(&self.pool, BLOCK as u64) else {
+                self.pool.0.stats.resource_denied.fetch_add(1, Relaxed);
+                return Err(PRECOMMIT_RESOURCE);
+            };
+            claim._reservation.materialize();
+            self.partial.push(claim);
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct Prefix {
     pool: ResponsePool,
     key: u64,
@@ -310,7 +349,7 @@ pub(crate) struct Prefix {
     events: usize,
     groups: usize,
     last_reasoning: bool,
-    partial: Vec<Claim>,
+    partial: FrameBudget,
     memory: VecDeque<Block>,
     file: Option<disk::Spill>,
     discard: VecDeque<Range<usize>>,
@@ -351,21 +390,12 @@ impl Prefix {
         }
     }
 
-    // A partial SSE event cannot spill until we know whether it commits.
-    // Charge large unfinished events in chunks, releasing them at the next
-    // frame boundary. The decoder still enforces its independent event limit.
+    pub(crate) fn frame_budget(&self) -> FrameBudget {
+        FrameBudget::new(&self.pool)
+    }
+
     pub(crate) fn track_partial(&mut self, len: usize) -> Result<(), &'static str> {
-        let pages = if len <= BLOCK { 0 } else { len.div_ceil(BLOCK) };
-        self.partial.truncate(pages);
-        while self.partial.len() < pages {
-            let Some(mut claim) = Claim::new(&self.pool, BLOCK as u64) else {
-                self.pool.0.stats.resource_denied.fetch_add(1, Relaxed);
-                return Err(PRECOMMIT_RESOURCE);
-            };
-            claim._reservation.materialize();
-            self.partial.push(claim);
-        }
-        Ok(())
+        self.partial.track(len)
     }
 
     pub(crate) fn mark(&mut self, range: Range<usize>) {

@@ -1,14 +1,18 @@
 use crate::protocols::chat::stream::{signal_reasoning, KeepaliveUpdates};
+use crate::protocols::sse::{SseDecoder, SseFrame};
 use crate::routing::timeouts::positive_duration;
+use crate::runtime::response_buffer::{FrameBudget, Reader};
 use axum::body::Body;
 use axum::http::{HeaderValue, Response};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use bytes::Bytes;
 use crc32fast::hash as crc32;
-use futures_util::{stream, Stream, StreamExt};
+#[cfg(test)]
+use futures_util::stream;
+use futures_util::{Stream, StreamExt};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::pin::Pin;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -73,8 +77,8 @@ struct StreamTimeouts {
     total: Option<Duration>,
 }
 
-#[derive(Clone)]
 struct TranslationOptions {
+    committed: Option<Box<CommittedResponses>>,
     include_usage: bool,
     require_terminal: bool,
     timeouts: StreamTimeouts,
@@ -136,22 +140,6 @@ impl StreamTiming {
             self.first_output_ms.get_or_insert(elapsed);
         }
     }
-
-    fn observe_sse(&mut self, event: &[u8]) {
-        // Parsing failures are still handled by the existing precommit parser.
-        let Ok(text) = std::str::from_utf8(event) else {
-            return;
-        };
-        let data = text
-            .lines()
-            .filter_map(|line| line.strip_prefix("data:"))
-            .map(str::trim_start)
-            .collect::<Vec<_>>()
-            .join("\n");
-        if let Ok(value) = serde_json::from_str(&data) {
-            self.observe(Protocol::Responses, &value);
-        }
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -188,6 +176,7 @@ pub fn translate(
         total_timeout_seconds,
         false,
         false,
+        None,
         StreamTiming {
             gaps,
             ..StreamTiming::new(observed_from)
@@ -224,6 +213,7 @@ pub(crate) fn translate_compaction(
         total_timeout_seconds,
         false,
         true,
+        None,
         StreamTiming {
             gaps,
             ..StreamTiming::new(observed_from)
@@ -267,131 +257,72 @@ pub async fn translate_responses_to_chat(
         (None, None) => None,
     };
     let idle = positive_duration(idle_timeout_seconds);
-    let mut buffer = Vec::new();
     use crate::protocols::responses::passthrough::local_failure;
     use crate::routing::attempt_policy::{MAX_PRECOMMIT_BYTES, MAX_PRECOMMIT_ITEMS};
     let mut timing = StreamTiming {
         gaps,
         ..StreamTiming::new(observed_from)
     };
-
-    loop {
-        while let Some((end, separator)) = next_event_boundary(&buffer) {
-            let event = buffer.drain(..end).collect::<Vec<_>>();
-            buffer.drain(..separator);
-            let decision = classify_responses_precommit_event(&event)?;
-            timing.observe_sse(&event);
-            match decision {
-                PrecommitDecision::Ignore => {}
-                PrecommitDecision::Retain {
-                    reasoning,
-                    progress,
-                } => {
-                    if progress {
-                        signal_reasoning(&mut reasoning_updates);
-                    }
-                    let mut event = event;
-                    event.extend_from_slice(b"\n\n");
-                    retained
-                        .check(
-                            reasoning,
-                            MAX_PRECOMMIT_ITEMS,
-                            retained.len() + event.len(),
-                            MAX_PRECOMMIT_BYTES,
-                        )
-                        .map_err(local_failure)?;
-                    retained.append(event.into()).await.map_err(local_failure)?;
+    let mut frames = ResponseFrames::new(retained.frame_budget());
+    while let Some(frame) = frames.next(&mut upstream, idle, precommit_deadline).await? {
+        let Some(payload) = parse_precommit_event(frame.raw())? else {
+            continue;
+        };
+        let decision = classify_precommit_payload(&payload, output_protocol)?;
+        timing.observe(Protocol::Responses, &payload);
+        match decision {
+            PrecommitDecision::Ignore => {}
+            PrecommitDecision::Retain {
+                reasoning,
+                progress,
+            } => {
+                if progress {
+                    signal_reasoning(&mut reasoning_updates);
                 }
-                PrecommitDecision::Commit => {
-                    let mut primed = event;
-                    primed.extend_from_slice(b"\n\n");
-                    primed.extend_from_slice(&buffer);
-                    let upstream = replay_response_prefix(retained, primed, upstream);
-                    return Ok(spawn_translation(
-                        status,
-                        content_type,
-                        upstream,
-                        Protocol::Responses,
-                        output_protocol,
-                        model,
-                        include_usage,
-                        idle_timeout_seconds,
-                        crate::routing::timeouts::remaining_timeout(
-                            total_timeout_seconds,
-                            started.elapsed(),
-                        ),
-                        emit_precommit_comment,
-                        false,
-                        timing,
-                    ));
-                }
+                drop(payload);
+                let wire = frame.canonical_wire();
+                retained
+                    .check(
+                        reasoning,
+                        MAX_PRECOMMIT_ITEMS,
+                        retained.len() + wire.len(),
+                        MAX_PRECOMMIT_BYTES,
+                    )
+                    .map_err(local_failure)?;
+                retained.append(wire).await.map_err(local_failure)?;
             }
-        }
-        if buffer.len() > MAX_STREAM_FRAME_BYTES {
-            return Err(PrecommitFailure {
-                failure_reason: Some(crate::protocols::responses::PRECOMMIT_BYTE_LIMIT),
-                status_code: 502,
-                detail: "upstream Responses SSE event exceeded 1 MiB before commit".into(),
-            });
-        }
-        retained
-            .track_partial(buffer.len())
-            .map_err(local_failure)?;
-        let next = next_upstream_chunk(&mut upstream, idle, precommit_deadline)
-            .await
-            .map_err(|detail| PrecommitFailure {
-                failure_reason: Some("transport_error"),
-                status_code: 504,
-                detail,
-            })?;
-        match next {
-            Some(Ok(chunk)) => buffer.extend_from_slice(&chunk),
-            Some(Err(error)) => {
-                return Err(PrecommitFailure {
-                    failure_reason: Some("transport_error"),
-                    status_code: 502,
-                    detail: format!("upstream Responses stream failed before commit: {error}"),
-                });
-            }
-            None => {
-                if !buffer.iter().all(u8::is_ascii_whitespace) {
-                    let decision = classify_responses_precommit_event(&buffer)?;
-                    timing.observe_sse(&buffer);
-                    match decision {
-                        PrecommitDecision::Commit => {
-                            let upstream =
-                                replay_response_prefix(retained, buffer, stream::empty().boxed());
-                            return Ok(spawn_translation(
-                                status,
-                                content_type,
-                                upstream,
-                                Protocol::Responses,
-                                output_protocol,
-                                model,
-                                include_usage,
-                                idle_timeout_seconds,
-                                crate::routing::timeouts::remaining_timeout(
-                                    total_timeout_seconds,
-                                    started.elapsed(),
-                                ),
-                                emit_precommit_comment,
-                                false,
-                                timing,
-                            ));
-                        }
-                        PrecommitDecision::Ignore | PrecommitDecision::Retain { .. } => {}
-                    }
-                }
-                return Err(PrecommitFailure {
-                    failure_reason: Some("protocol_error"),
-                    status_code: 502,
-                    detail:
-                        "upstream Responses stream ended before real output or a completed terminal"
-                            .into(),
-                });
+            PrecommitDecision::Commit => {
+                let committed = CommittedResponses {
+                    replay: retained.into_reader(false),
+                    first: payload,
+                    frames,
+                };
+                return Ok(spawn_translation(
+                    status,
+                    content_type,
+                    upstream,
+                    Protocol::Responses,
+                    output_protocol,
+                    model,
+                    include_usage,
+                    idle_timeout_seconds,
+                    crate::routing::timeouts::remaining_timeout(
+                        total_timeout_seconds,
+                        started.elapsed(),
+                    ),
+                    emit_precommit_comment,
+                    false,
+                    Some(Box::new(committed)),
+                    timing,
+                ));
             }
         }
     }
+    Err(PrecommitFailure {
+        failure_reason: Some("protocol_error"),
+        status_code: 502,
+        detail: "upstream Responses stream ended before real output or a completed terminal".into(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -407,6 +338,7 @@ fn spawn_translation(
     total_timeout_seconds: Option<f64>,
     emit_precommit_comment: bool,
     require_terminal: bool,
+    committed: Option<Box<CommittedResponses>>,
     timing: StreamTiming,
 ) -> Translation {
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(16);
@@ -418,6 +350,7 @@ fn spawn_translation(
             let _ = send_downstream(&tx, Bytes::from_static(b":\n\n"), total_deadline).await;
         }
         let options = TranslationOptions {
+            committed,
             include_usage,
             require_terminal,
             timing,
@@ -569,6 +502,13 @@ async fn run_translation_inner(
     let total_deadline = timeouts
         .total
         .map(|timeout| tokio::time::Instant::now() + timeout);
+    if let Some(committed) = options.committed {
+        committed
+            .forward(&mut stream, &mut state, tx, timeouts.idle, total_deadline)
+            .await?;
+        state.finish_if_needed(tx).await?;
+        return Ok(state.outcome());
+    }
     if protocol == Protocol::AwsBedrock {
         let mut buffer = Vec::new();
         while let Some(chunk) =
@@ -720,37 +660,45 @@ enum PrecommitDecision {
     Commit,
 }
 
+#[cfg(test)]
 fn classify_responses_precommit_event(event: &[u8]) -> Result<PrecommitDecision, PrecommitFailure> {
+    match parse_precommit_event(event)? {
+        Some(payload) => classify_precommit_payload(&payload, OutputProtocol::Chat),
+        None => Ok(PrecommitDecision::Ignore),
+    }
+}
+
+// Most events are one data line. Borrow that slice, especially for Base64
+// images, and only allocate a joined string for multiline SSE.
+fn sse_data(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut lines = text
+        .split(['\r', '\n'])
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(str::trim_start);
+    let mut data: std::borrow::Cow<str> =
+        std::borrow::Cow::Borrowed(lines.next().unwrap_or_default());
+    for line in lines {
+        data.to_mut().push('\n');
+        data.to_mut().push_str(line);
+    }
+    data
+}
+
+fn parse_precommit_event(event: &[u8]) -> Result<Option<Value>, PrecommitFailure> {
     let text = std::str::from_utf8(event).map_err(|_| PrecommitFailure {
         failure_reason: Some("protocol_error"),
         status_code: 502,
         detail: "upstream Responses SSE was not UTF-8 before commit".into(),
     })?;
-    let mut data = String::new();
-    let mut declared_event = None;
-    let mut comment_only = false;
-    for line in text.lines() {
-        if line.starts_with(':') {
-            comment_only = true;
-            continue;
-        }
-        if let Some(value) = line.strip_prefix("event:") {
-            declared_event = Some(value.trim());
-        } else if let Some(value) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push('\n');
-            }
-            data.push_str(value.trim_start());
-        } else if !line.trim().is_empty() {
-            comment_only = false;
-        }
-    }
-    if data.trim().is_empty() && comment_only {
-        return Ok(PrecommitDecision::Ignore);
-    }
+    let data = sse_data(text);
     if data.trim().is_empty() {
-        return Ok(PrecommitDecision::Ignore);
+        return Ok(None);
     }
+    let declared_event = text
+        .split(['\r', '\n'])
+        .filter_map(|line| line.strip_prefix("event:"))
+        .next_back()
+        .map(str::trim);
     if data.trim() == "[DONE]" {
         return Err(PrecommitFailure {
             failure_reason: Some("protocol_error"),
@@ -781,16 +729,24 @@ fn classify_responses_precommit_event(event: &[u8]) -> Result<PrecommitDecision,
             ),
         });
     }
-    if crate::protocols::responses::events::semantic_failure(event_type, &payload) {
-        validate_responses_terminal(event_type, &payload)?;
+    Ok(Some(payload))
+}
+
+fn classify_precommit_payload(
+    payload: &Value,
+    output_protocol: OutputProtocol,
+) -> Result<PrecommitDecision, PrecommitFailure> {
+    let event_type = payload["type"].as_str().expect("validated event type");
+    if crate::protocols::responses::events::semantic_failure(event_type, payload) {
+        validate_responses_terminal(event_type, payload)?;
         let (status_code, detail) =
-            crate::protocols::responses::events::responses_semantic_error(&payload, event_type);
+            crate::protocols::responses::events::responses_semantic_error(payload, event_type);
         return Err(PrecommitFailure {
             failure_reason: Some(if status_code == 400 {
                 "upstream_400"
             } else {
                 crate::routing::health::semantic_reason(
-                    &payload,
+                    payload,
                     status_code,
                     &detail,
                     "upstream_response_failed",
@@ -805,8 +761,8 @@ fn classify_responses_precommit_event(event: &[u8]) -> Result<PrecommitDecision,
             Ok(PrecommitDecision::Ignore)
         }
         "response.completed" => {
-            validate_responses_terminal(event_type, &payload)?;
-            if !responses_completed_is_valid(&payload) {
+            validate_responses_terminal(event_type, payload)?;
+            if !responses_completed_is_valid(payload) {
                 return Err(PrecommitFailure {
                     failure_reason: Some("protocol_error"),
                     status_code: 502,
@@ -817,9 +773,15 @@ fn classify_responses_precommit_event(event: &[u8]) -> Result<PrecommitDecision,
                 .pointer("/response/output")
                 .and_then(Value::as_array)
                 .is_some_and(|items| {
-                    items
-                        .iter()
-                        .any(crate::protocols::responses::events::item_has_output)
+                    items.iter().any(|item| {
+                        if output_protocol == OutputProtocol::Chat
+                            && item["type"] == "image_generation_call"
+                        {
+                            crate::protocols::conversion::response_image(item).is_some()
+                        } else {
+                            crate::protocols::responses::events::item_has_output(item)
+                        }
+                    })
                 })
             {
                 return Err(PrecommitFailure {
@@ -835,7 +797,21 @@ fn classify_responses_precommit_event(event: &[u8]) -> Result<PrecommitDecision,
             status_code: 502,
             detail: "upstream Responses request ended incomplete before commit".into(),
         }),
-        _ => Ok(responses_event_precommit_decision(event_type, &payload)),
+        "response.output_item.added" | "response.output_item.done"
+            if output_protocol == OutputProtocol::Chat
+                && payload["item"]["type"] == "image_generation_call" =>
+        {
+            Ok(
+                if event_type == "response.output_item.done"
+                    && crate::protocols::conversion::response_image(&payload["item"]).is_some()
+                {
+                    PrecommitDecision::Commit
+                } else {
+                    PrecommitDecision::Ignore
+                },
+            )
+        }
+        _ => Ok(responses_event_precommit_decision(event_type, payload)),
     }
 }
 
@@ -978,15 +954,7 @@ async fn process_sse_event(
     tx: &mpsc::Sender<Result<Bytes, io::Error>>,
 ) -> Result<(), String> {
     let text = std::str::from_utf8(event).map_err(|_| "upstream SSE was not UTF-8")?;
-    let mut data = String::new();
-    for line in text.lines() {
-        if let Some(value) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push('\n');
-            }
-            data.push_str(value.trim_start());
-        }
-    }
+    let data = sse_data(text);
     if data.trim() == "[DONE]" {
         if let Some(output) = &mut state.interactions_output {
             output.input_done = true;
@@ -1037,11 +1005,7 @@ async fn process_json_value(
     value: Value,
 ) -> Result<(), String> {
     state.timing.observe(protocol, &value);
-    let chunks = state.convert(protocol, &value);
-    for chunk in chunks {
-        send_wire(tx, &chunk, state.output_protocol).await?;
-    }
-    Ok(())
+    state.send_converted(protocol, &value, tx).await
 }
 
 // Only real upstream body text counts as first text. Role, usage, reasoning,
@@ -1151,28 +1115,149 @@ pub(crate) fn semantic_output_value(protocol: Protocol, value: &Value) -> bool {
     }
 }
 
-// These prefixes are produced by this translation loop, not upstream error
-// payloads (semantic failures have their own explicit outcome).
-fn replay_response_prefix(
-    prefix: crate::runtime::response_buffer::Prefix,
-    first: Vec<u8>,
-    upstream: UpstreamStream,
-) -> UpstreamStream {
-    stream::try_unfold(prefix.into_reader(false), |mut reader| async move {
-        reader
-            .next()
-            .await
-            .map(|chunk| chunk.map(|wire| (wire, reader)))
-            .map_err(|_| io::Error::other("local response replay failed"))
-    })
-    .chain(stream::iter([Ok(first.into())]))
-    .chain(upstream)
-    .boxed()
+// Keep the same decoder and resource claim through commit. In particular a
+// transport read may end halfway through the event *after* the first output.
+struct ResponseFrames {
+    decoder: SseDecoder,
+    budget: FrameBudget,
+    pending: Bytes,
+    eof: bool,
+}
+
+impl ResponseFrames {
+    fn new(budget: FrameBudget) -> Self {
+        Self {
+            decoder: SseDecoder::new(0),
+            budget,
+            pending: Bytes::new(),
+            eof: false,
+        }
+    }
+
+    async fn next(
+        &mut self,
+        stream: &mut UpstreamStream,
+        idle: Option<Duration>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Option<SseFrame>, PrecommitFailure> {
+        use crate::protocols::responses::{passthrough::local_failure, PRECOMMIT_EVENT_LIMIT};
+        loop {
+            // Bound work and uncharged transport bytes between pool checks.
+            let count = self.pending.len().min(64 * 1024);
+            let mut input = &self.pending[..count];
+            let frame = self
+                .decoder
+                .next_frame(&mut input, self.eof)
+                .map_err(|detail| {
+                    self.budget.event_limit();
+                    PrecommitFailure {
+                        status_code: 502,
+                        failure_reason: Some(PRECOMMIT_EVENT_LIMIT),
+                        detail,
+                    }
+                })?;
+            self.pending = self.pending.slice(count - input.len()..);
+            // A tiny suffix split from a large BytesMut otherwise pins the
+            // entire allocation after the corresponding pool claim is released.
+            if frame.as_ref().is_some_and(|f| f.wire.len() > 64 * 1024) {
+                self.decoder.buffer = bytes::BytesMut::from(self.decoder.buffer.as_ref());
+            }
+            self.budget
+                .track(self.decoder.buffer.len() + frame.as_ref().map_or(0, |f| f.wire.len()))
+                .map_err(local_failure)?;
+            if frame.is_some() || self.eof {
+                return Ok(frame);
+            }
+            if self.pending.is_empty() {
+                match next_upstream_chunk(stream, idle, deadline)
+                    .await
+                    .map_err(|detail| PrecommitFailure {
+                        failure_reason: Some("transport_error"),
+                        status_code: 504,
+                        detail,
+                    })? {
+                    Some(Ok(chunk)) => self.pending = chunk,
+                    Some(Err(error)) => {
+                        return Err(PrecommitFailure {
+                            failure_reason: Some("transport_error"),
+                            status_code: 502,
+                            detail: format!("upstream transport error: {error}"),
+                        })
+                    }
+                    None => self.eof = true,
+                }
+            }
+        }
+    }
+}
+
+struct CommittedResponses {
+    replay: Reader,
+    first: Value,
+    frames: ResponseFrames,
+}
+
+const STREAM_EVENT_ERROR: &str =
+    "Responses SSE event exceeds the configured byte limit after output";
+const STREAM_RESOURCE_ERROR: &str = "Local response buffer unavailable after output";
+const REPLAY_ERROR: &str = "Local response replay failed";
+
+impl CommittedResponses {
+    async fn forward(
+        self,
+        stream: &mut UpstreamStream,
+        state: &mut StreamState,
+        tx: &mpsc::Sender<Result<Bytes, io::Error>>,
+        idle: Option<Duration>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), String> {
+        use crate::protocols::responses::{PRECOMMIT_EVENT_LIMIT, PRECOMMIT_RESOURCE};
+        let Self {
+            mut replay,
+            first,
+            mut frames,
+        } = self;
+        let protocol = Protocol::Responses;
+        // Replay only retained events. The first output was already parsed
+        // and observed before commit, so never copy or parse that frame again.
+        let mut decoder = SseDecoder::new(frames.decoder.max_event_bytes);
+        while let Some(chunk) = replay.next().await.map_err(|_| REPLAY_ERROR)? {
+            for frame in decoder.feed(&chunk).map_err(|_| REPLAY_ERROR)? {
+                process_sse_event(frame.raw(), protocol, state, tx).await?;
+            }
+        }
+        for frame in decoder.finish().map_err(|_| REPLAY_ERROR)? {
+            process_sse_event(frame.raw(), protocol, state, tx).await?;
+        }
+        drop(decoder);
+        drop(replay);
+        state.send_converted(protocol, &first, tx).await?;
+        drop(first);
+        while !state.stop_reading(protocol) {
+            let Some(frame) = frames
+                .next(stream, idle, deadline)
+                .await
+                .map_err(|failure| match failure.failure_reason {
+                    Some(PRECOMMIT_EVENT_LIMIT) => STREAM_EVENT_ERROR.to_owned(),
+                    Some(PRECOMMIT_RESOURCE) => STREAM_RESOURCE_ERROR.to_owned(),
+                    _ => failure.detail,
+                })?
+            else {
+                break;
+            };
+            process_sse_event(frame.raw(), protocol, state, tx).await?;
+        }
+        Ok(())
+    }
 }
 
 fn stream_failure_reason(detail: &str) -> &'static str {
-    if detail == "upstream transport error: local response replay failed" {
-        return crate::protocols::responses::PRECOMMIT_RESOURCE;
+    use crate::protocols::responses::{PRECOMMIT_RESOURCE, STREAM_EVENT_LIMIT, STREAM_RESOURCE};
+    match detail {
+        REPLAY_ERROR => return PRECOMMIT_RESOURCE,
+        STREAM_EVENT_ERROR => return STREAM_EVENT_LIMIT,
+        STREAM_RESOURCE_ERROR => return STREAM_RESOURCE,
+        _ => {}
     }
     if detail.starts_with("downstream write timeout") {
         "downstream_write_timeout"
@@ -1337,6 +1422,8 @@ struct StreamState {
     gemini_has_output: bool,
     response_tool_output_indexes: HashMap<u64, usize>,
     response_refusal_emitted: bool,
+    response_parts: HashSet<(u64, u64)>,
+    response_item_parts: HashSet<(String, u64)>,
     prompt_tokens: i64,
     completion_tokens: i64,
     chat_usage: Option<Value>,
@@ -1384,6 +1471,8 @@ impl StreamState {
             gemini_has_output: false,
             response_tool_output_indexes: HashMap::new(),
             response_refusal_emitted: false,
+            response_parts: HashSet::new(),
+            response_item_parts: HashSet::new(),
             prompt_tokens: 0,
             completion_tokens: 0,
             chat_usage: None,
@@ -1620,6 +1709,113 @@ impl StreamState {
             failure_reason: Some("protocol_error"),
         });
         vec![crate::protocols::interactions::stream_error(status, detail)]
+    }
+
+    // Responses repeats output in *.done events and in the terminal snapshot.
+    // Deduplicate by logical position / item, never by keeping image bytes.
+    fn mark_response_part(&mut self, id: &Value, index: Option<u64>, part: u64) -> bool {
+        let id = id.as_str().filter(|id| !id.is_empty() && id.len() <= 256);
+        let index = index.or_else(|| id.is_none().then_some(0));
+        let new_position = index.is_none_or(|i| self.response_parts.insert((i, part)));
+        let new_id = id.is_none_or(|id| self.response_item_parts.insert((id.into(), part)));
+        new_id && new_position
+    }
+
+    // Serialize one slice at a time under downstream backpressure. In
+    // particular, avoid a second image-sized Vec of owned JSON deltas.
+    async fn send_content(
+        &self,
+        mut text: &str,
+        tx: &mpsc::Sender<Result<Bytes, io::Error>>,
+    ) -> Result<(), String> {
+        while !text.is_empty() {
+            let mut end = text.len().min(64 * 1024);
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let chunk = self.chunk(json!({"content":&text[..end]}), None, None);
+            send_wire(tx, &chunk, OutputProtocol::Chat).await?;
+            text = &text[end..];
+        }
+        Ok(())
+    }
+
+    async fn send_response_item(
+        &mut self,
+        item: &Value,
+        index: Option<u64>,
+        tx: &mpsc::Sender<Result<Bytes, io::Error>>,
+    ) -> Result<(), String> {
+        if let Some(parts) = crate::protocols::conversion::response_image(item) {
+            if self.mark_response_part(&item["id"], index, u64::MAX) {
+                for part in parts {
+                    self.send_content(part, tx).await?;
+                }
+            }
+        } else if item["type"] == "message" {
+            for (pos, part) in item["content"].as_array().into_iter().flatten().enumerate() {
+                if let Some(text) = part["text"]
+                    .as_str()
+                    .or_else(|| part["output_text"].as_str())
+                {
+                    if !text.is_empty() && self.mark_response_part(&item["id"], index, pos as u64) {
+                        self.send_content(text, tx).await?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn send_converted(
+        &mut self,
+        protocol: Protocol,
+        value: &Value,
+        tx: &mpsc::Sender<Result<Bytes, io::Error>>,
+    ) -> Result<(), String> {
+        if protocol == Protocol::Responses && self.output_protocol == OutputProtocol::Chat {
+            match value["type"].as_str() {
+                Some("response.output_text.delta" | "response.output_text.done") => {
+                    let delta = value["type"] == "response.output_text.delta";
+                    let text = value[if delta { "delta" } else { "text" }]
+                        .as_str()
+                        .unwrap_or_default();
+                    if !text.is_empty() {
+                        let first = self.mark_response_part(
+                            &value["item_id"],
+                            value["output_index"].as_u64(),
+                            value["content_index"].as_u64().unwrap_or_default(),
+                        );
+                        if delta || first {
+                            self.send_content(text, tx).await?;
+                        }
+                    }
+                    return Ok(());
+                }
+                Some("response.output_item.done") => {
+                    return self
+                        .send_response_item(&value["item"], value["output_index"].as_u64(), tx)
+                        .await;
+                }
+                Some("response.completed") if responses_completed_is_valid(value) => {
+                    for (index, item) in value["response"]["output"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                    {
+                        self.send_response_item(item, Some(index as u64), tx)
+                            .await?;
+                    }
+                    // Fall through for refusal, finish reason and usage.
+                }
+                _ => {}
+            }
+        }
+        for chunk in self.convert(protocol, value) {
+            send_wire(tx, &chunk, self.output_protocol).await?;
+        }
+        Ok(())
     }
 
     fn responses(&mut self, value: &Value) -> Vec<Value> {
@@ -3322,6 +3518,7 @@ mod tests {
             Some(0.01),
             true,
             false,
+            None,
             StreamTiming::new(tokio::time::Instant::now()),
         );
         // Retain the HTTP body without polling it. This also tests that error
@@ -3784,6 +3981,7 @@ mod tests {
             None,
             true,
             false,
+            None,
             StreamTiming::new(tokio::time::Instant::now()),
         );
         let body = axum::body::to_bytes(translation.response.into_body(), usize::MAX)

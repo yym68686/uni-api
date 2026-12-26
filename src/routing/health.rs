@@ -44,6 +44,8 @@ pub(crate) fn local(reason: &str) -> bool {
             reason,
             LOCAL_BODY_LIMIT
                 | LOCAL_COLLECT_LIMIT
+                | crate::protocols::responses::STREAM_EVENT_LIMIT
+                | crate::protocols::responses::STREAM_RESOURCE
                 | "local_collection_after_output"
                 | "gateway_prepare_failed"
                 | "downstream_disconnected"

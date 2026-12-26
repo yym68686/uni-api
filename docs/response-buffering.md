@@ -12,6 +12,7 @@
 
 | 环境变量 | 默认值 | 用途 |
 | --- | --- | --- |
+| `RUST_RESPONSES_MAX_EVENT_BYTES` | 64 MiB | Responses 单条 SSE 事件的原始字节上限，分隔符不计入。Responses 转 Chat 在提交前后使用同一个上限，0 采用默认值 |
 | `RUST_RESPONSE_POOL_BYTES` | cgroup 内存软上限的 1/6，无法读取时取内存后备预算的 1/3 | 自动值限制在 64 KiB 至 300 MiB，可向下调整。分配还须通过共享内存准入 |
 | `RUST_RESPONSE_SPILL_BYTES` | 1 MiB | 单次尝试的正常落盘阈值。最大 16 MiB，0 表示首段即尝试落盘 |
 | `RUST_RESPONSE_SPOOL_DIRECTORY` | 系统临时目录 | 使用可写的本地磁盘。Linux 检测到 tmpfs 时禁用落盘 |
@@ -26,6 +27,20 @@
 内存池占用达到 50%、75%、90% 时，落盘阈值分别压低到最多 256 KiB、64 KiB、0。按渠道、上游模型和处理模式保留最多 512 组前缀大小的指数移动平均值，最新样本权重 1/8。平均值达到 512 KiB 后，该组阈值降到最多 256 KiB。内存分配失败时也可以提前落盘。
 
 文件使用匿名描述符或先创建 0600 文件并在写入前解除目录链接。关闭、取消或进程退出后由系统释放文件。已交给系统的阻塞操作会保留额度直至返回。每次写入检查磁盘空间、inode 和至少 64 MiB 额外余量。多个副本共用磁盘时，应为各副本分配合理配额，给请求体暂存和运行日志留空间。对不允许响应接触磁盘的部署，设置 `RUST_RESPONSE_SPOOL_BYTES=0`。
+
+## Responses 转 Chat 的图片
+
+图片可能出现在单条文本增量、完成的输出项或最终响应中。网关按完整事件检查大小，网络分片方式不影响上限。大事件在提交前后都占用共享响应内存池。触发提交的图片和提交后的完成事件单独解析，不计入待重试的推理前缀。
+
+Chat 使用与 Gemini 转换一致的 Markdown 内嵌图片格式。流式客户端按顺序拼接 `choices[].delta.content` 即可还原内容，每段内容最多 64 KiB。网关忽略预览，按输出项去重，保留不同的最终图片和用量。原生 Responses 继续返回原协议。
+
+| Responses 转 Chat 的失败原因 | 处理 |
+| --- | --- |
+| `responses_precommit_event_byte_limit` | 单个事件在提交前超限，按现有预算最多额外尝试一次 |
+| `responses_precommit_byte_limit` | 私有前缀累计超过 16 MiB，沿用前缀重试策略 |
+| `responses_stream_event_byte_limit`、`responses_stream_resource_limit` | 已提交后单事件过大或内存不足。结束当前流，发送错误，不再重试 |
+
+上述本地限制不触发渠道或密钥冷却。可用 `python3 -B tests/http/verify_responses_chat_images.py target/debug/uni-api-front` 在本地回归。
 
 ## 重试与过载
 
@@ -42,6 +57,6 @@
 - `memory_bytes`、`spool_bytes`、`open_files`、`write_queue_bytes` 反映当前使用量，同时查看各自上限和内存、磁盘峰值。
 - `prefixes`、`events`、`bytes`、`total_ms` 与各项最大值记录已完成或丢弃的前缀。`size_buckets` 的非累积区间上界依次为 4 KiB、64 KiB、256 KiB、1 MiB、8 MiB 和更大。
 - `spills`、`written_bytes`、`read_bytes`、`io_ms` 和 `io_errors` 反映临时文件开销。被放弃的尝试可以只写不读。
-- `item_limit`、`byte_limit`、`resource_denied` 记录前缀检查与分配失败。`retry_allowed` 统计获准的额外尝试，`retry_denied`、`hedge_denied` 和 `slow_clients` 帮助定位过载或下游阻塞。
+- `item_limit`、`byte_limit`、`resource_denied` 记录前缀检查与分配失败。`event_byte_limit` 统计 Responses 转 Chat 的单事件超限次数。`retry_allowed` 统计获准的额外尝试，`retry_denied`、`hedge_denied` 和 `slow_clients` 帮助定位过载或下游阻塞。
 
 本地执行 `cargo build --locked` 和 `python3 -B tests/http/verify_response_pool.py target/debug/uni-api-front`。测试使用回环模拟上游，检查原始字节、失败切换、慢读、并发、额度和清理。上线后先看健康检查、重启次数、请求最终状态、流完成情况与内存趋势，再决定是否调整阈值。

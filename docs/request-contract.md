@@ -42,7 +42,11 @@ execution retains protocol conversion and other endpoint transports.
   retry budget. On success, forward the winning prefix in order. A validated
   reasoning-only terminal remains deliverable. Buffer and timeout limits
   still apply. Long runs of reasoning deltas share the bounded byte budget.
-  Local `responses_precommit_item_limit`, `responses_precommit_byte_limit` and
+  Responses to Chat applies `RUST_RESPONSES_MAX_EVENT_BYTES` to individual
+  SSE events throughout the stream. Image generation results are emitted once
+  as inline Markdown in Chat content. Partial previews stay private.
+  Local `responses_precommit_item_limit`, `responses_precommit_byte_limit`,
+  `responses_precommit_event_byte_limit` and
   `responses_precommit_resource_limit` failures leave the provider and its
   keys available for other requests. They may trigger one extra attempt under
   the existing retry policy and the process-wide [retry budget](response-buffering.md).
